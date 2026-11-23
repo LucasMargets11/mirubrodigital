@@ -7,7 +7,7 @@ Test blocks:
      A2. Valid cashier with open cash session → 201, sale.cash_session set.
      A3. created_by_employee set correctly, created_by is NULL.
      A4. must_change_pin=True blocks access.
-     A5. Suspended employee is rejected.
+     A5. Suspended employee is rejected at authentication (401), no writes.
      A6. Role without can_create_sale (kitchen) is rejected.
      A7. Invalid token is rejected.
      A8. Missing items is rejected.
@@ -122,6 +122,14 @@ def _make_product(business: Business, name: str = 'Producto Test', price: str = 
     )
 
 
+def _set_stock(product: Product, quantity: str = '10.00'):
+    """Saldo en la ubicación principal: la venta POS valida disponibilidad."""
+    stock = ensure_stock_record(product.business, product)
+    stock.quantity = Decimal(quantity)
+    stock.save(update_fields=['quantity', 'updated_at'])
+    return stock
+
+
 def _make_open_session(employee: EmployeeProfile, business: Business) -> CashSession:
     return CashSession.objects.create(
         business=business,
@@ -153,6 +161,7 @@ class PosSaleCreateTests(TestCase):
         self.business = _make_business()
         self.employee = _make_employee(self.business)
         self.product = _make_product(self.business)
+        self.stock = _set_stock(self.product)
         self.client = _employee_client(self.employee, self.business)
 
     def _ensure_settings_allow_no_session(self):
@@ -210,8 +219,21 @@ class PosSaleCreateTests(TestCase):
             emp_status=EmployeeProfile.Status.SUSPENDED,
         )
         client = _employee_client(emp, self.business)
+        self._ensure_settings_allow_no_session()
         resp = client.post(URL_SALES, _sale_payload(self.product), format='json')
-        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        # Contrato de EmployeeTokenAuthentication: solo empleados ACTIVE se
+        # autentican; un token de un suspendido es AuthenticationFailed → 401
+        # (igual que /pos/me y /pos/health en accounts.test_pos_routes).
+        self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        # Rechazo sin escrituras.
+        self.assertFalse(Sale.objects.filter(business=self.business).exists())
+        self.assertFalse(StockMovement.objects.filter(business=self.business).exists())
+        self.assertFalse(Payment.objects.filter(sale__business=self.business).exists())
+        self.assertFalse(
+            AccessAuditLog.objects.filter(action='SALE_CREATED_POS', actor_employee=emp).exists()
+        )
+        self.stock.refresh_from_db()
+        self.assertEqual(self.stock.quantity, Decimal('10.00'))
 
     # A6 —————————————————————————————————————————————————————————————————————
 
@@ -315,6 +337,7 @@ class PosSplitPaymentTests(TestCase):
         self.business = _make_business(name='SplitPayBiz')
         self.employee = _make_employee(self.business, code='EMP-SP01')
         self.product = _make_product(self.business, name='Hamburguesa', price='150.00')
+        self.stock = _set_stock(self.product)
         self.client = _employee_client(self.employee, self.business)
         self._ensure_settings()
 
@@ -432,11 +455,10 @@ class PosSplitPaymentTests(TestCase):
     # C8 —————————————————————————————————————————————————————————————————————
 
     def test_C8_atomicity_no_stock_deducted_on_payment_failure(self):
-        from apps.inventory.models import StockRecord
-        from apps.inventory.services import ensure_stock_record
-        # Ensure stock record exists and note the initial quantity
-        stock = ensure_stock_record(self.business, self.product)
+        # Saldo real del producto (ProductStock en la ubicación principal).
+        stock = self.stock
         initial_qty = stock.quantity
+        self.assertEqual(initial_qty, Decimal('10.00'))
         # Wrong total — sum doesn't match
         payload = self._split_payload([
             {'method': 'cash', 'amount': '999.00'},
@@ -446,8 +468,10 @@ class PosSplitPaymentTests(TestCase):
         # Stock should NOT have changed
         stock.refresh_from_db()
         self.assertEqual(stock.quantity, initial_qty)
-        # No sale should have been created
+        # No sale, stock movement or payment should have been created
         self.assertEqual(Sale.objects.filter(business=self.business).count(), 0)
+        self.assertFalse(StockMovement.objects.filter(business=self.business).exists())
+        self.assertFalse(Payment.objects.filter(sale__business=self.business).exists())
 
     # C9 —————————————————————————————————————————————————————————————————————
 

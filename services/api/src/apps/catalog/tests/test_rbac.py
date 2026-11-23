@@ -11,7 +11,11 @@ from apps.inventory.models import ProductStock, StockLocation
 
 class CatalogRBACTests(APITestCase):
   def setUp(self):
-    self.user = get_user_model().objects.create_user(email='owner@example.com', password='pass1234')
+    self.user = get_user_model().objects.create_user(
+      username='catalog-rbac-owner',
+      email='owner@example.com',
+      password='pass1234',
+    )
 
   def _create_business(self, name: str, plan: str = 'starter') -> Business:
     business = Business.objects.create(name=name)

@@ -220,7 +220,10 @@ class StockWriterLockOrderTests(TransactionTestCase):
                 results['transfer'] = _classify(exc)
             finally:
                 tag.name = None
-                close_old_connections()
+                # Cerrar siempre la conexión del hilo: con CONN_MAX_AGE > 0,
+                # close_old_connections() deja abiertas las sanas y el runner
+                # no puede borrar la base de prueba al final de la corrida.
+                connection.close()
 
         def run_writer():
             prepare('writer')
@@ -236,7 +239,10 @@ class StockWriterLockOrderTests(TransactionTestCase):
                 results['writer'] = _classify(exc)
             finally:
                 tag.name = None
-                close_old_connections()
+                # Cerrar siempre la conexión del hilo: con CONN_MAX_AGE > 0,
+                # close_old_connections() deja abiertas las sanas y el runner
+                # no puede borrar la base de prueba al final de la corrida.
+                connection.close()
 
         patches = [patch.object(module, 'ensure_stock_record', traced_ensure) for module in TRACED_MODULES]
         for p in patches:
@@ -345,6 +351,14 @@ class StockWriterLockOrderTests(TransactionTestCase):
         order = SalesOrder.objects.create(
             business=s.business, number=f'O-{uuid.uuid4().hex[:6]}', customer=customer, status=status,
         )
+        # OrderItem no declara `ordering`: sin ORDER BY, PostgreSQL devuelve
+        # los renglones en orden físico, que cambia con los UPDATE de abajo y
+        # con el espacio libre que dejan otras pruebas de la corrida. Para que
+        # el escritor reciba siempre B, A (al revés del orden de locks), la
+        # prueba fija el orden de entrega por created_at, que el fixture
+        # escalona. Solo cambia el orden en que llegan los renglones; los
+        # locks y el código de producción no se tocan.
+        self.enterContext(patch.object(SalesOrderItem._meta, 'ordering', ['created_at', 'pk']))
         base = timezone.now()
         for offset, product in enumerate((s.B, s.A)):
             item = SalesOrderItem.objects.create(
