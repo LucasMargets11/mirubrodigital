@@ -18,6 +18,7 @@ import type {
     StockMovementPayload,
     TopProductMetric,
     CommercialSettings,
+    SaleRules,
     Quote,
     QuotePayload,
     QuotesFilters,
@@ -180,6 +181,10 @@ export function fetchInventoryValuation(params: InventoryValuationFilters = {}) 
 
 export function fetchCommercialSettings() {
     return apiGet<CommercialSettings>('/api/v1/commercial/settings/');
+}
+
+export function fetchSaleRules() {
+    return apiGet<SaleRules>('/api/v1/commercial/sale-rules/');
 }
 
 export function updateCommercialSettings(payload: Partial<CommercialSettings>) {

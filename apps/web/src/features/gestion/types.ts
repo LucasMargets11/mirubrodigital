@@ -292,6 +292,19 @@ export type CommercialSettings = {
     enable_receipts: boolean;
 };
 
+/**
+ * Reglas que el servidor aplica al crear una venta. GET
+ * /api/v1/commercial/sale-rules/ las expone en lectura a quien puede vender
+ * (`create_sales`), sin el resto de la configuración comercial.
+ */
+export type SaleRules = Pick<
+    CommercialSettings,
+    | 'require_customer_for_sales'
+    | 'block_sales_if_no_open_cash_session'
+    | 'allow_sell_without_stock'
+    | 'allow_negative_price_or_discount'
+>;
+
 // Quotes (Presupuestos)
 export type QuoteStatus = 'draft' | 'sent' | 'accepted' | 'rejected' | 'expired' | 'converted';
 
