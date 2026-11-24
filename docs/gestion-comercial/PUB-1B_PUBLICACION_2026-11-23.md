@@ -4,7 +4,7 @@
 |---|---|
 | **Fecha** | 2026-11-23 |
 | **Rama publicable** | `pub/chascomus-gestion`, creada desde `origin/develop` (`b8c23e8`). Worktree `mirubrodigital-pub` |
-| **Rama de trabajo** | `feat/stock-availability-a`: `ce398e7` al empezar, `43b8110` al terminar. Sin reescritura: solo commits nuevos |
+| **Rama de trabajo** | `feat/stock-availability-a`: `ce398e7` al empezar. Último commit de código: `43b8110`. Después, solo commits de documentación (§3.1). Sin reescritura |
 | **Sin hacer** | Push, PR publicado, merge remoto, despliegue y acceso al servidor |
 | **Reemplaza** | PUB-1A §3.3 (procedimiento del servidor), que no se publica |
 
@@ -128,8 +128,9 @@ escritura parcial y rompía `tsc`. Se apartó (artefacto ignorado) y el dev serv
 |---|---|
 | Origen: `origin/develop` | `b8c23e8` |
 | Rama de trabajo al empezar (PUB-1A) | `ce398e7` |
-| Rama de trabajo al terminar | `43b8110` (+4 commits: `74593ea`, `25b2e58`, `e194530`, `43b8110`) |
-| Rama publicable | `pub/chascomus-gestion`: `1ab88bb`, `56f3a9b`, `eaca3df` y el commit de documentos que agrega este informe |
+| Rama de trabajo, último commit **de código** | `43b8110`. Desde `ce398e7` suma 4 commits de código: `74593ea`, `25b2e58`, `e194530` y `43b8110` |
+| Rama de trabajo, commits **solo de documentación** | `db66fd4` copia este informe (versión inicial) a la rama de trabajo. Le sigue el commit que copia esta revisión del procedimiento. Ninguno toca `apps/` ni `services/`: `git diff 43b8110 db66fd4` es solo este archivo |
+| Rama publicable | `pub/chascomus-gestion`: `1ab88bb`, `56f3a9b`, `eaca3df`, `857e056` (documentos e informe inicial) y el commit que agrega esta revisión del §6 |
 
 ### 3.2 Commits de la rama publicable
 
@@ -138,7 +139,8 @@ escritura parcial y rompía `tsc`. Se apartó (artefacto ignorado) y el dev serv
 | 1 | `1ab88bb` feat(gestion) | `apps/` y `services/` de `ce398e7`, con los seis archivos de prueba ya saneados (§3.4). No contiene documentos |
 | 2 | `56f3a9b` test(pub-1b) | Cherry-pick de `74593ea` (§1) |
 | 3 | `eaca3df` fix(gestion) | Cherry-pick de `25b2e58` (§2) |
-| 4 | docs | Extractos saneados del contrato y del estado, y este informe |
+| 4 | `857e056` docs | Extractos saneados del contrato y del estado, y este informe (versión inicial) |
+| 5 | docs | Revisión del §6: orden del corte, comandos que no migran, copia aislada desde el inicio, guarda de la base efectiva y evidencia del ensayo |
 
 La historia granular (86 commits) queda solo en la rama de trabajo. Esos commits contienen los
 documentos con datos del comercio y las versiones anteriores de los fixtures.
@@ -255,53 +257,254 @@ corrieron de nuevo porque este bloque no toca esos módulos.
 
 ## 6. Procedimiento del servidor (reemplaza PUB-1A §3.3)
 
-Lo ejecuta quien tiene acceso. Se apoya en el runbook `docs/deploy/RELEASE_2026-11-13_TURNOS_PILOT.md`
-y en los modos `precheck`, `migrate` y `postcheck` del entrypoint. `C` es
-`docker compose -f infra/docker-compose.yml`.
+Lo ejecuta quien tiene acceso al servidor. Se apoya en el runbook
+`docs/deploy/RELEASE_2026-11-13_TURNOS_PILOT.md`.
 
-### 6.1 Qué está corriendo de verdad
+**Convenciones**
+
+- `C` es `docker compose -f infra/docker-compose.yml`.
+- `NET` es la red del compose. Se obtiene con
+  `docker inspect mirubro-api --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}'`.
+- `IMG` es la imagen nueva con etiqueta propia (6.0).
+
+La sección 6.7 separa lo que se ensayó en local de lo que solo se puede comprobar en el servidor.
+
+### 6.0 Comandos que pueden migrar y comandos que no
+
+La imagen `runtime` arranca siempre por `docker-entrypoint.sh` (`ENTRYPOINT`).
+
+- **Modos que no migran:** `precheck` y `postcheck`.
+- **Modo que migra:** `migrate`.
+- **Cualquier otro comando** pasa por el bloque `RUN_MIGRATIONS=true` antes de ejecutarse.
+- **Servicio `api` de compose:** su `command` llama siempre a `docker-entrypoint.sh migrate` antes de
+  gunicorn.
+
+**Ensayo local**
+
+- Imagen `runtime` construida desde esta rama.
+- Copia en estado `master` con 71 migraciones pendientes.
+- `RUN_MIGRATIONS=true` forzado en todas las pruebas «seguras».
+
+| Forma | ¿Migra? | Evidencia del ensayo |
+|---|---|---|
+| `docker run --rm --entrypoint python $IMG manage.py showmigrations --plan` | **No** | 200 aplicadas y 71 pendientes, antes y después |
+| `docker run --rm --entrypoint python $IMG manage.py check --deploy --tag security` | **No** | Igual |
+| `docker run --rm $IMG precheck` · `… $IMG postcheck` | **No** | Igual |
+| `docker run --rm $IMG python manage.py showmigrations` (pasa por el entrypoint) | **Sí**, si `RUN_MIGRATIONS=true` | Aplicó las 71 |
+| `$C run --rm api python manage.py …` | **Sí**, si `RUN_MIGRATIONS=true` en el `.env` | Mismo mecanismo que la fila anterior |
+| `$C up -d api` o recrear el servicio `api` | **Siempre**, aunque `RUN_MIGRATIONS=false` | El `command` del servicio aplicó las 71 con `RUN_MIGRATIONS=false` |
+| `docker exec <contenedor> python manage.py …` | No ejecuta el entrypoint | Comportamiento de `docker exec`; no se ensayó aparte |
+| `$C run --rm api migrate` · `docker run $IMG migrate` | **Sí** (es su función) | Copia migrada en 1 min 57 s |
+
+**Reglas que se derivan**
+
+1. **Diagnósticos:**
+   - sobre el contenedor en ejecución: solo `docker exec`;
+   - con la imagen nueva: solo `docker run --rm --entrypoint python … manage.py <comando de lectura>`
+     o los modos `precheck`/`postcheck`;
+   - nunca `$C run api python …`.
+2. **Nada de `$C up` ni de recrear `api` antes de la ventana.** `docker restart` y el
+   `restart: unless-stopped` reusan la imagen vieja del contenedor; no migran con la nueva.
+3. **La imagen nueva se construye con etiqueta propia**, sin pisar `infra-api:latest` hasta la
+   ventana:
+
+   ```bash
+   docker build --target runtime -t infra-api:pub1b services/api
+   IMG=infra-api:pub1b
+   ```
+4. **Toda corrida de la imagen monta `generated/`**, como el compose
+   (`-v "$PWD/generated:/app/generated:ro"`). Sin eso, `manage.py` falla al cargar
+   `pricing.json`, antes de tocar la base.
+
+### 6.1 Qué está corriendo de verdad (producción, solo lectura)
 
 Un 404 en una ruta **no** prueba una versión: puede ser nginx, una ruta renombrada o un permiso.
-Antes de decidir nada, registrar:
 
 ```bash
-git -C <checkout> rev-parse HEAD; git -C <checkout> status --short | head    # código del checkout
-$C ps --format '{{.Service}} {{.Image}} {{.Status}}'                           # servicios y su imagen
+git -C <checkout> rev-parse HEAD; git -C <checkout> status --short | head
+$C ps --format '{{.Service}} {{.Image}} {{.Status}}'
 for s in api web celery-worker celery-beat; do
-  docker inspect "$($C ps -q $s)" --format "$s {{.Image}} {{.Created}}"         # digest de la imagen EN EJECUCIÓN
+  docker inspect "$($C ps -q $s)" --format "$s imagen={{.Image}} creado={{.Created}}"
 done
-docker image inspect infra-api:latest --format '{{.Id}} {{.Created}}'          # ¿coincide con la que corre?
-$C exec -T api python manage.py showmigrations --plan > ~/pub1b-pre.migrations # migraciones APLICADAS
+docker image inspect infra-api:latest --format 'latest={{.Id}} {{.Created}}'
+docker exec mirubro-api python manage.py showmigrations --plan > ~/pub1b-pre.migrations
 grep -c '\[X\]' ~/pub1b-pre.migrations; grep '\[ \]' ~/pub1b-pre.migrations | head
+docker exec mirubro-api sh -c 'echo "RUN_MIGRATIONS=${RUN_MIGRATIONS:-sin definir}"'
 ```
 
 - **Versión real** = imagen en ejecución + migraciones aplicadas. El `HEAD` del checkout puede no
-  coincidir con lo que se construyó.
-- Si el checkout está sucio, o la imagen en ejecución es más vieja que `infra-api:latest`,
-  registrarlo y decidir con ese dato.
-- **Marcadores de versión por migración:**
-  - `merchant_payments 0002` aplicada → los tokens ya están cifrados;
+  ser lo que se construyó.
+- **Marcadores de versión:**
+  - `merchant_payments 0002` → tokens cifrados;
   - `inventory 0011` → stock por ubicación;
   - `appointments` → Turnos.
-- El plan de 71 migraciones solo vale si el estado aplicado es el de `master`. Si no, recalcularlo
+- El plan de 71 migraciones vale solo si el estado aplicado es el de `master`. Si no, se recalcula
   con `showmigrations --plan` y la imagen nueva **sobre la copia** (6.3).
 
-### 6.2 Clave de cifrado de Mercado Pago, sin imprimirla
+### 6.2 Clave de cifrado de Mercado Pago, sin imprimirla ni tocar la base
+
+Se valida sin red (`--network none`): no puede alcanzar ninguna base ni servicio.
 
 ```bash
-# 1. Presencia y formato (no imprime la clave): E001 = falta, E002 = no es Fernet válida
-$C run --rm --no-deps api precheck
+docker run --rm --network none --env-file services/api/.env --entrypoint python $IMG -c "
+import os
+from cryptography.fernet import Fernet
+k = os.environ.get('MP_TOKEN_ENCRYPTION_KEY', '')
+if not k: raise SystemExit('FALTA la clave')
+Fernet(k.encode()); print('clave Fernet válida')"
+# Huella para comparar con la registrada fuera del servidor (8 hex del SHA-256; no es la clave)
+docker run --rm --network none --env-file services/api/.env --entrypoint python $IMG -c \
+  "import hashlib,os; print(hashlib.sha256(os.environ['MP_TOKEN_ENCRYPTION_KEY'].encode()).hexdigest()[:8])"
+```
 
-# 2. Huella para comparar con la copia guardada fuera del servidor (8 hex del SHA-256, no la clave)
-$C run --rm --no-deps api python -c "import hashlib,os; print(hashlib.sha256(os.environ['MP_TOKEN_ENCRYPTION_KEY'].encode()).hexdigest()[:8])"
+**El descifrado de prueba se hace en la copia** (6.3, `mpcheck.py`), que tiene los mismos datos y
+la misma clave. Imprime solo conteos.
 
-# 3. Descifrado de prueba sobre la base (solo conteos; nunca valores)
-$C run --rm --no-deps api python manage.py shell -c "
+| Situación | Qué hacer |
+|---|---|
+| `0002` **sin aplicar** (tokens en claro) | La clave debe existir, ser válida y estar guardada fuera del host **antes** de migrar. Después de migrar la copia: `descifran` = `conexiones` |
+| `0002` **aplicada** y `fallan 0` | La clave es la correcta. No se toca |
+| `fallan > 0` | **No reemplazar la clave.** En el ensayo, otra clave Fernet válida dio `descifran 0 fallan 1`: dejaría los tokens inutilizables. Buscar la original (copia fuera del host, huella) y no desplegar hasta resolverlo |
+
+Una rotación de clave (descifrar con la vieja y cifrar con la nueva) es otro procedimiento. Hoy no
+hay comando para eso.
+
+### 6.3 Respaldo preliminar y copia aislada
+
+**Respaldo preliminar.**
+
+- Se toma con producción funcionando.
+- `pg_dump` solo lee.
+- Sirve **únicamente** para la copia. **No es el respaldo de recuperación** (6.4, paso 3).
+
+```bash
+$C exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > ~/pub1b-preliminar.dump
+docker run --rm -i postgres:16-alpine pg_restore --list < ~/pub1b-preliminar.dump | grep -c 'TABLE DATA'   # > 0
+```
+
+Si la base es RDS, el mismo `pg_dump` se corre con `-h` del RDS desde un contenedor
+`postgres:16-alpine`.
+
+**Aislamiento desde la primera ejecución.** La copia vive en una red `--internal` propia, con su
+**propio** PostgreSQL y su propio Redis. Ningún contenedor de la copia se conecta a la red del
+compose.
+
+```bash
+docker network create --internal pub1b-copia-net
+docker run -d --name pub1b-copia-pg --network pub1b-copia-net --network-alias postgres \
+  -e POSTGRES_USER=copia_admin -e POSTGRES_PASSWORD="$(openssl rand -hex 16)" postgres:16-alpine
+docker run -d --name pub1b-copia-redis --network pub1b-copia-net --network-alias redis redis:7-alpine
+```
+
+**Base de la copia**, con un rol propio que no existe en producción, y la tabla marcadora:
+
+```bash
+COPIA_DB_PASSWORD="$(openssl rand -hex 16)"
+docker exec -i pub1b-copia-pg psql -v ON_ERROR_STOP=1 -U copia_admin -d postgres <<SQL
+create role copia_app login password '$COPIA_DB_PASSWORD';
+create database mirubro_copia_pub1b owner copia_app;
+SQL
+docker exec -i pub1b-copia-pg pg_restore -U copia_admin --no-owner --no-privileges --role=copia_app \
+  --exit-on-error -d mirubro_copia_pub1b < ~/pub1b-preliminar.dump
+docker exec pub1b-copia-pg psql -U copia_app -d mirubro_copia_pub1b -v ON_ERROR_STOP=1 -c \
+  "create table pub1b_copia_marker(created_at timestamptz default now(), origen text);
+   insert into pub1b_copia_marker(origen) values ('respaldo preliminar');"
+```
+
+**`~/copia.env` por lista blanca.** No se combina con el `.env` real. Solo toma de él las claves de
+cifrado, sin mostrarlas. No lleva comentarios ni espacios después de los valores: `--env-file`
+toma todo lo que sigue al `=` (en el ensayo, `URL   # comentario` quedó como valor completo).
+
+```bash
+# make-copia-env.sh <.env real> <salida> <clave de copia_app>
+set -eu; REAL="$1"; OUT="$2"; umask 077
+pick() { grep -E "^$1=" "$REAL" | tail -n 1 || true; }
+{
+  echo "DJANGO_DEBUG=False"
+  echo "DJANGO_ALLOWED_HOSTS=localhost"
+  echo "DJANGO_SECRET_KEY=copia-$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+  pick MP_TOKEN_ENCRYPTION_KEY; pick MFA_ENCRYPTION_KEY; pick AGENT_SECRET_ENCRYPTION_KEY
+  echo "POSTGRES_HOST=postgres"; echo "POSTGRES_PORT=5432"; echo "POSTGRES_DB=mirubro_copia_pub1b"
+  echo "POSTGRES_USER=copia_app"; echo "POSTGRES_PASSWORD=$3"; echo "CONN_MAX_AGE=0"
+  echo "RUN_MIGRATIONS=false"; echo "RUN_COLLECTSTATIC=false"
+  echo "REDIS_URL=redis://redis:6379/0"; echo "CACHE_REDIS_URL=redis://redis:6379/1"
+  echo "CELERY_BROKER_URL=redis://redis:6379/0"; echo "CELERY_RESULT_BACKEND=redis://redis:6379/0"
+  echo "EMAIL_BACKEND=django.core.mail.backends.locmem.EmailBackend"
+  echo "EMAIL_TRANSACTIONAL_ENABLED=false"; echo "EMAIL_MARKETING_ENABLED=false"
+  echo "CUSTOMER_DELIVERY_PROVIDER_EMAIL=fake"
+  echo "AGENT_INTEGRATION_ENABLED=false"; echo "AGENT_TAKEOVER_ENABLED=false"
+  echo "AI_USAGE_METERING_ENABLED=false"; echo "AI_USAGE_BILLING_PROVIDER=disabled"
+} > "$OUT"
+! grep -n -E '^[A-Z_]+=.*[[:space:]]#' "$OUT"
+```
+
+```bash
+sh make-copia-env.sh services/api/.env ~/copia.env "$COPIA_DB_PASSWORD"
+```
+
+**Cómo se resuelve la conexión y por qué no puede apuntar a producción**
+
+- `config/settings.py` arma la conexión solo con `POSTGRES_DB`, `POSTGRES_USER`,
+  `POSTGRES_PASSWORD`, `POSTGRES_HOST` y `POSTGRES_PORT`. Los valores por defecto son `mirubro`,
+  `postgres` y `5432`.
+- `load_dotenv('/app/.env')` completaría variables ausentes, pero no aplica:
+  - en la imagen `runtime` no hay `.env` (`.dockerignore`);
+  - `PYTHON_DOTENV_DISABLED=1` lo desactiva (comprobado: `python-dotenv` 1.2.4 lo respeta).
+- `copia.env` define las cinco variables explícitamente, y `docker run --env-file` no hereda el
+  entorno del shell.
+- Aunque algo se colara, en `pub1b-copia-net` el nombre `postgres` es el PostgreSQL de la copia. Un
+  host de producción (contenedor del compose o RDS) no resuelve ni se alcanza.
+- El rol `copia_app` no existe en producción. En el ensayo, `copia.env` usado por error en la red
+  del compose terminó en «password authentication failed», sin escribir nada.
+
+**Guarda antes de cada escritura.** Se ejecuta en el **mismo** contenedor que escribe y aborta
+(exit 3) si la base efectiva no es la copia marcada:
+
+```python
+# guard.py
+import os, sys, django
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); django.setup()
+from django.db import connection
+expected = os.environ.get('PUB1B_EXPECTED_DB', 'mirubro_copia_pub1b')
+cfg = connection.settings_dict
+with connection.cursor() as c:
+    c.execute("select current_database(), current_user, coalesce(inet_server_addr()::text, 'socket'), "
+              "to_regclass('public.pub1b_copia_marker') is not null")
+    db, user, server, marker = c.fetchone()
+print(f"base={db} usuario={user} host={cfg['HOST']} servidor={server} marcador={'si' if marker else 'NO'}")
+if db != expected or not marker:
+    print('ABORTADO: la conexion efectiva no es la copia marcada', file=sys.stderr); sys.exit(3)
+print('OK: copia confirmada')
+```
+
+**Ejecución sobre la copia**
+
+```bash
+COPIA="docker run --rm --network pub1b-copia-net --env-file $HOME/copia.env \
+  -v $PWD/generated:/app/generated:ro -v $HOME/pub1b-guard:/guard:ro"
+$COPIA --entrypoint python $IMG /guard/guard.py                                  # 1. ¿es la copia?
+$COPIA --entrypoint python $IMG manage.py showmigrations --plan | grep -c '\[ \]' # 2. pendientes (no migra)
+$COPIA $IMG precheck                                                             # 3. no migra
+# conteos «antes» (§6.6) con: docker exec pub1b-copia-pg psql -U copia_app -d mirubro_copia_pub1b
+time $COPIA --entrypoint sh $IMG -c 'python /guard/guard.py && sh docker-entrypoint.sh migrate'   # 4. guarda + migración
+$COPIA --entrypoint python $IMG manage.py showmigrations --plan | grep -c '\[ \]' # 5. 0
+$COPIA $IMG postcheck
+$COPIA --entrypoint python $IMG /guard/mpcheck.py                                # 6. descifrado (solo conteos)
+# conteos «después» y backfills (§6.6)
+```
+
+`guard.py` y `mpcheck.py` van en `~/pub1b-guard/` (fuera del repositorio). `mpcheck.py` cuenta
+conexiones, cifradas, `descifran` y `fallan`, sin imprimir valores:
+
+```python
+# mpcheck.py
+import os, django
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); django.setup()
 from django.db import connection
 from apps.merchant_payments.crypto import MPTokenEncryptionError
 from apps.merchant_payments.models import MercadoPagoConnection as M
 with connection.cursor() as c:
-    c.execute(\"select count(*), count(*) filter (where access_token like 'gAAAA%') from menu_mercadopagoconnection\")
+    c.execute("select count(*), count(*) filter (where access_token like 'gAAAA%') from menu_mercadopagoconnection")
     total, cifrados = c.fetchone()
 ok = err = 0
 for pk in M.objects.values_list('pk', flat=True):
@@ -310,150 +513,157 @@ for pk in M.objects.values_list('pk', flat=True):
     except MPTokenEncryptionError:
         err += 1
 print('conexiones', total, 'cifradas', cifrados, 'descifran', ok, 'fallan', err)
-"
 ```
 
-**Interpretación**
+**Qué garantiza el aislamiento** (ensayado desde el contenedor de la aplicación)
 
-| Situación | Qué hacer |
+| Destino | Resultado |
 |---|---|
-| `merchant_payments 0002` **sin aplicar** (tokens en claro) | El paso 3 no aplica todavía: dará `cifradas 0`. La clave debe existir, ser válida y estar guardada fuera del host **antes** de migrar. Se genera una sola vez (runbook) |
-| `0002` **aplicada** y `fallan 0` | La clave del `.env` es la correcta. No se toca |
-| `0002` aplicada y `fallan > 0` | **No reemplazar la clave.** Una clave nueva no descifra los tokens existentes y los deja inutilizables. Buscar la clave original (copia fuera del servidor, huella del paso 2) antes de seguir. No desplegar hasta resolverlo |
-| Huella distinta de la registrada fuera del host | Mismo criterio: identificar cuál es la correcta con el paso 3 sobre la copia, nunca por descarte |
+| `postgres:5432` y `redis:6379` (los de la copia) | Alcanzables |
+| Mercado Pago, SES, una IP pública | Bloqueados (sin DNS ni ruta) |
+| PostgreSQL del compose | Bloqueado (no resuelve) |
 
-Una rotación de clave es un procedimiento aparte: descifrar con la vieja y cifrar con la nueva. Hoy
-no hay comando para eso, y no entra en este despliegue.
+- **Sin tareas programadas:** no hay worker ni beat de la copia. Lo que se encole queda en el
+  Redis aislado.
+- **Sin mensajes ni cobros:**
+  - el correo queda en memoria;
+  - los envíos a clientes usan el proveedor falso;
+  - no hay credenciales de plataforma de Mercado Pago;
+  - aunque las hubiera, no hay salida.
+- **Humo de pantalla sobre la copia:** levantar la API **en la misma red interna**, sin publicar
+  puertos al exterior. No se prueban el checkout de Turnos ni el OAuth de Mercado Pago.
 
-### 6.3 Copia de producción aislada
-
-La copia tiene datos reales: clientes con email y teléfono, conexiones de Mercado Pago, webhooks y
-suscripciones. Nada que corra contra ella puede enviar, cobrar ni llamar afuera.
-
-**Respaldo y restauración en una base nueva y vacía**, en el mismo PostgreSQL, sin tocar la operativa
-(si la base es RDS, el mismo flujo con `-h` del RDS y además un snapshot):
-
-```bash
-$C exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > ~/pub1b-pre.dump
-docker run --rm -i postgres:16-alpine pg_restore --list < ~/pub1b-pre.dump | grep -c 'TABLE DATA'   # > 0
-DB=mirubro_copia_pub1b
-$C exec -T postgres sh -c "createdb -U \"\$POSTGRES_USER\" $DB"   # falla si ya existe: nunca se reutiliza
-$C exec -T postgres sh -c "pg_restore -U \"\$POSTGRES_USER\" --no-owner --no-privileges --exit-on-error -d $DB" < ~/pub1b-pre.dump
-```
-
-Los conteos «antes» se toman sobre la copia, con las consultas de §6.6.
-
-**Entorno de la copia.** Un archivo `~/copia.env` propio. Los comandos sobre la copia usan
-`docker run` con la imagen nueva y los dos archivos de entorno: el segundo gana sobre el `.env` real.
-No se usa `compose run`, que toma el `env_file` del servicio:
-
-```
-POSTGRES_DB=mirubro_copia_pub1b
-CELERY_BROKER_URL=redis://127.0.0.1:1/15      # broker inexistente: .delay() falla y no encola
-CELERY_RESULT_BACKEND=redis://127.0.0.1:1/15
-REDIS_URL=redis://127.0.0.1:1/15
-CACHE_REDIS_URL=redis://127.0.0.1:1/15
-EMAIL_BACKEND=django.core.mail.backends.locmem.EmailBackend
-EMAIL_TRANSACTIONAL_ENABLED=false
-EMAIL_MARKETING_ENABLED=false
-CUSTOMER_DELIVERY_PROVIDER_EMAIL=fake
-AWS_SES_FROM_EMAIL=
-AGENT_INTEGRATION_ENABLED=false
-AGENT_TAKEOVER_ENABLED=false
-AI_USAGE_METERING_ENABLED=false
-AI_USAGE_BILLING_PROVIDER=disabled
-MP_ACCESS_TOKEN=
-MP_CLIENT_SECRET=
-MP_WEBHOOK_SECRET=
-BASE_PUBLIC_URL=
-```
-
-`MP_TOKEN_ENCRYPTION_KEY` **no** se cambia en la copia: es la misma clave, para poder probar el
-descifrado (6.2).
-
-```bash
-COPIA="docker run --rm --network <red_del_compose> --env-file services/api/.env --env-file $HOME/copia.env infra-api:<imagen_nueva>"
-$COPIA printenv POSTGRES_DB CELERY_BROKER_URL    # confirmar que apunta a la copia ANTES de migrar
-$COPIA precheck
-$COPIA migrate                                   # medir la duración
-$COPIA python manage.py showmigrations --plan | grep -c '\[ \]'   # 0
-$COPIA postcheck
-# conteos «después», backfills y 6.2 paso 3 con $COPIA python manage.py shell -c "..."
-```
-
-- **Sin tareas programadas:** nunca `up` de `celery-worker` ni `celery-beat` con la copia. Comprobar
-  que ningún worker apunte a ella: `docker ps` muestra solo los servicios de producción, y su
-  `POSTGRES_DB` es el operativo.
-- **Sin mensajes ni cobros:** con el broker inexistente, una tarea encolada falla en el proceso que
-  la encola y no sale nada. El correo queda en memoria, los envíos a clientes usan el proveedor
-  falso, y Mercado Pago no tiene credenciales de plataforma ni URL pública para webhooks.
-- **Sin llamadas externas:** si hace falta levantar la API contra la copia (humo de pantalla),
-  hacerlo en otro puerto solo local, sin nginx, y en una red de Docker sin salida a internet
-  (`docker network create --internal copia-net` con PostgreSQL conectado), o bloqueando la salida.
-  No probar en la copia el checkout de Turnos ni la conexión OAuth de Mercado Pago: usan los tokens
-  reales de los negocios.
-- **Al terminar:** `dropdb` de la copia y borrar `copia.env`. El dump queda fuera del servidor.
-
-**Si falla** la migración de la copia:
+**Si falla la migración de la copia:**
 
 1. leer el error;
-2. si es la clave, corregir y repetir (vía adelante);
-3. si no, **borrar la copia y restaurar otra vez en una base vacía nueva**.
+2. si es la clave, corregir `copia.env` y repetir;
+3. si no, **borrar la base de la copia y restaurar otra vez en una base vacía nueva** (nunca en el
+   lugar, ver 6.5).
 
 Producción no se toca hasta que la copia migre limpia y con conteos idénticos.
 
-### 6.4 Producción
+**Al terminar**
 
-Ventana acordada (F5). Mismo orden que el runbook:
+```bash
+docker rm -f pub1b-copia-pg pub1b-copia-redis
+docker network rm pub1b-copia-net
+rm -f ~/copia.env
+```
 
-- registrar la versión (6.1);
-- respaldo final verificado con `pg_restore --list`;
-- drenar escritores:
-  - `celery-beat` y `celery-worker`;
-  - `api` y `web`;
-  - sin comandos ni cron que escriban stock (corte de `inventory 0010/0011`);
-- `run --rm api migrate` una sola vez;
-- comprobaciones de 6.2 y de backfill;
-- levantar servicios en orden;
-- humos:
-  - `/api/v1/inventory/transfers/` → 401 sin sesión;
-  - Caja abre y cierra;
-  - venta de prueba con su ingreso en Tesorería;
-  - Caja vende a Consumidor Final con la regla apagada.
+El respaldo preliminar se borra del servidor o se guarda con la política de respaldos. Nunca en el
+repositorio.
+
+### 6.4 Corte en producción
+
+Ventana acordada (F5). **El orden importa:** primero se detiene y se drena todo escritor, después se
+toma el respaldo final, se verifica y recién entonces se migra.
+
+1. **Antes de la ventana**
+   - la copia migró limpia (6.3);
+   - la clave está validada (6.2);
+   - la imagen `infra-api:pub1b` está construida;
+   - el estado previo quedó registrado (runbook, paso 0, que retaguea las imágenes actuales como
+     `:pre-<fecha>`).
+2. **Detener y drenar escritores**, en este orden:
+
+   ```bash
+   $C stop celery-beat          # no se programan tareas nuevas
+   $C stop celery-worker        # termina las tareas en curso y se detiene
+   $C stop web api              # sin requests: POS, ventas, stock, webhooks (MP reintenta después)
+   ```
+
+   - Sin cron ni comandos manuales que escriban (stock, importaciones).
+   - **Comprobar** que no quedan conexiones de la aplicación:
+
+     ```bash
+     $C exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select usename,
+       application_name, state, count(*) from pg_stat_activity where datname = current_database()
+       and pid <> pg_backend_pid() group by 1,2,3"'
+     ```
+
+     Debe salir vacío, o solo conexiones identificadas que no son de la aplicación.
+   - Conteos de §6.6 **después** del drenaje: son la referencia del «antes».
+3. **Respaldo final = respaldo de recuperación.** Se toma con los escritores detenidos y se verifica
+   antes de seguir:
+
+   ```bash
+   $C exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > ~/pub1b-final.dump
+   ls -l ~/pub1b-final.dump; sha256sum ~/pub1b-final.dump | tee ~/pub1b-final.sha256
+   docker run --rm -i postgres:16-alpine pg_restore --list < ~/pub1b-final.dump | grep -c 'TABLE DATA'
+   ```
+
+   - **Verificación de contenido**, si la ventana lo permite y se recomienda: restaurarlo en una
+     base **vacía** del PostgreSQL aislado de 6.3 y comparar los conteos de §6.6 con los del paso 2.
+   - Copiarlo fuera del servidor y comprobar el `sha256` en destino.
+   - Sin respaldo verificado no se migra.
+4. **Confirmar la base efectiva y migrar** (una sola vez, con la imagen nueva):
+
+   ```bash
+   docker tag infra-api:pub1b infra-api:latest
+   $C run --rm --no-deps --entrypoint python api -c "import django,os;os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings');django.setup();from django.db import connection as c;cur=c.cursor();cur.execute('select current_database(), inet_server_addr()');print(cur.fetchone())"
+   $C run --rm --no-deps api migrate
+   ```
+
+   La primera línea solo lee e imprime la base y el servidor efectivos; deben ser los de
+   producción. `migrate` corre los checks de base al final.
+5. **Después de migrar**
+   - `showmigrations` sin `[ ]`;
+   - conteos y backfills de §6.6 iguales al paso 2;
+   - descifrado (`fallan 0`), con la imagen ya migrada y solo lectura:
+
+     ```bash
+     docker run --rm --network $NET --env-file services/api/.env -v "$PWD/generated:/app/generated:ro" \
+       -v "$HOME/pub1b-guard:/guard:ro" --entrypoint python infra-api:latest /guard/mpcheck.py
+     ```
+6. **Levantar en orden:** `api` (su `command` vuelve a migrar: ya no hay pendientes), `web`,
+   `celery-worker` y `celery-beat`.
+7. **Humos**
+   - `/api/v1/inventory/transfers/` → 401 sin sesión;
+   - Caja abre y cierra;
+   - venta de prueba con su ingreso en Tesorería;
+   - Caja vende a Consumidor Final con la regla apagada;
+   - una sola `celery-beat`.
 
 ### 6.5 Recuperación
 
+Se usa el **respaldo final** de 6.4, paso 3. Nunca el preliminar, que no tiene lo escrito hasta el
+corte.
+
 **Preferida: restaurar en una base vacía separada y verificarla antes de cambiar la conexión.**
 
-1. `createdb mirubro_restore_<fecha>` (nueva, vacía) y `pg_restore --no-owner --exit-on-error` del
-   respaldo final.
-2. Verificar sobre la base restaurada:
-   - conteos de §6.6 iguales al «antes»;
-   - `showmigrations` igual a `~/pub1b-pre.migrations`;
-   - 6.2 paso 3 con la clave **anterior** al despliegue, si `0002` ya estaba aplicada.
-3. Con servicios detenidos, cambiar `POSTGRES_DB` del `.env` a la base restaurada y volver a
-   imágenes y código anteriores (runbook, reversión).
+1. Con los servicios detenidos, crear una base **nueva y vacía** (`createdb mirubro_restore_<fecha>`)
+   y `pg_restore --no-owner --exit-on-error` del respaldo final.
+2. Verificar sobre ella:
+   - conteos de §6.6 iguales a los del paso 2 de 6.4;
+   - `django_migrations` igual a `~/pub1b-pre.migrations`;
+   - si `0002` ya estaba aplicada antes del corte, `mpcheck.py` con la clave anterior.
+3. Cambiar `POSTGRES_DB` del `.env` a la base restaurada y volver a imágenes y código anteriores
+   (runbook, reversión).
 4. Conservar la base fallida, renombrada, para diagnóstico. Borrarla después.
 
-**Por qué no `pg_restore --clean --if-exists` sobre la base migrada.** `--clean` solo elimina los
-objetos **que están en el dump**. Las tablas, secuencias, índices y tipos que crearon las migraciones
-nuevas no están en el respaldo previo, así que sobreviven. Además, los `DROP` pueden fallar por
-dependencias de esos objetos nuevos. El resultado sería una base mezclada, con el registro de
-`django_migrations` del dump y tablas de una versión posterior. Si no hay otra opción que la base
-original, primero hay que borrarla y recrearla vacía (`dropdb` + `createdb`), no limpiarla en el
-lugar.
+**Ensayado:** el respaldo restaurado en una base vacía separada dio conteos idénticos y 200
+migraciones (estado `master`).
+
+**No usar `pg_restore --clean --if-exists` sobre la base migrada.** Ensayado sobre una copia ya
+migrada con el respaldo en estado `master`:
+
+- terminó con **exit 1 y 44 errores**;
+- `django_migrations` volvió a 200 (estado `master`);
+- **sobrevivieron 32 tablas creadas por las migraciones nuevas**, además de la tabla marcadora.
+
+Pasa porque `--clean` solo borra los objetos que están en el respaldo: queda una base mezclada que
+el código anterior no espera. Si hay que reutilizar el nombre de la base original, primero
+`dropdb` y `createdb` vacía, y recién entonces restaurar.
 
 Revertir migraciones una por una tampoco es la vía:
 
 - `inventory` no vuelve atrás con stock en dos ubicaciones;
 - `merchant_payments` < 0002 deja los tokens en claro.
 
-
 ### 6.6 Consultas de control (antes y después, en la copia y en producción)
 
 ```sql
--- conteos: negocios, usuarios, productos, clientes, saldos, movimientos, ventas, pagos,
--- sesiones de caja, Tesorería y facturas; mismas cifras antes y después
+-- conteos: mismas cifras antes y después
 select 'ventas', count(*), sum(total) from sales_sale;
 select 'pagos', count(*), sum(amount) from cash_payment;
 select 'tesoreria', count(*), sum(case when lower(direction)='in' then amount else -amount end) from treasury_transaction;
@@ -465,6 +675,43 @@ select count(distinct business_id) from inventory_productstock ps where not exis
 select treasury_circuit, count(*) from sales_sale group by 1;                                -- histórico = legacy_total
 select count(*) from menu_mercadopagoconnection where access_token not like 'gAAAA%';        -- 0 después de 0002
 ```
+
+### 6.7 Qué quedó probado y qué requiere el servidor
+
+**Ensayo local**
+
+- Imagen `runtime` construida desde `pub/chascomus-gestion`.
+- Copia en red `--internal` propia, con PostgreSQL y Redis propios.
+- Respaldo en estado `master` con datos de demostración, ninguno real.
+- Un `.env` simulado del servidor con valores falsos y peligrosos: `RUN_MIGRATIONS=true`, SES,
+  `MP_ACCESS_TOKEN` y el host del compose.
+- Una conexión de Mercado Pago ficticia con token en claro.
+
+| Comprobación | Resultado local |
+|---|---|
+| Diagnósticos seguros de 6.0 con `RUN_MIGRATIONS=true` | No migran (200/71 sin cambios) |
+| `python manage.py …` por el entrypoint; `command` del servicio `api` | Migran (71 aplicadas en cada caso) |
+| `copia.env` por lista blanca | 25 variables, ninguna heredada peligrosa; claves de cifrado iguales a las del `.env` (comparadas sin mostrarlas); sin comentarios en valores |
+| Guarda | Copia: OK. `.env` simulado contra la base «producción»: exit 3 y sin cambios en sus migraciones. `copia.env` en la red equivocada: falla la autenticación |
+| Aislamiento desde el contenedor de la aplicación | Solo `postgres` y `redis` de la copia |
+| Migración guardada de la copia | 71 migraciones en 1 min 57 s; 0 pendientes; checks OK; conteos idénticos; backfills en 0; histórico `legacy_total` |
+| Clave | Válida y huella sin mostrarla; `descifran 1 fallan 0`; con otra clave válida, `descifran 0 fallan 1` |
+| Recuperación | Base vacía separada: conteos idénticos. `--clean` en el lugar: 44 errores y 32 tablas nuevas sobrevivientes |
+
+**Requiere el servidor (no ensayable acá)**
+
+- Versión real: imagen en ejecución, `HEAD` y `showmigrations` (6.1).
+- La clave real, su huella registrada fuera del host y el estado real de las conexiones de Mercado
+  Pago (6.2).
+- Si la base es el contenedor del compose o RDS. Con RDS, el respaldo sale con `-h` y además se
+  toma un snapshot.
+- Volumen real:
+  - duración del respaldo, la restauración y la migración;
+  - espacio en disco para el respaldo y la copia;
+  - memoria del contenedor de PostgreSQL de la copia.
+- Que no haya cron ni procesos fuera del compose que escriban (6.4, paso 2).
+- El drenaje real: tareas largas del worker y reintentos de webhooks de Mercado Pago.
+- La ventana con el comercio y los humos sobre producción.
 
 ---
 
@@ -520,5 +767,6 @@ aceptadas: PUB-1B §5.
 | 1 | Autorizar el push de `pub/chascomus-gestion` y abrir el PR con §7 | Mi Rubro |
 | 2 | §6.1 y §6.2 en el servidor: versión real y clave | Quien tiene el servidor |
 | 3 | §6.3: migración sobre la copia aislada, con conteos y duración | Quien tiene el servidor |
+| 3b | Lo que §6.7 marca como «requiere el servidor» | Quien tiene el servidor |
 | 4 | Decisiones del comercio y carga real (contrato §18.10 y §19.9) | Comercio |
 | 5 | Opcional: publicar el diseño de ubicaciones saneado | Mi Rubro |
