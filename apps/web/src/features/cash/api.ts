@@ -1,4 +1,4 @@
-import { apiGet, apiPost } from '@/lib/api/client';
+import { apiGet, apiPatch, apiPost } from '@/lib/api/client';
 
 import type {
   CashMovement,
@@ -29,6 +29,25 @@ function buildQuery(params: Record<string, string | undefined>) {
 
 export function getRegisters() {
   return apiGet<CashRegister[]>('/api/v1/cash/registers/');
+}
+
+// Administración de cajas físicas (A13, `manage_settings`). Una caja es el
+// puesto de cobro: no es una ubicación de stock ni cambia de dónde sale la
+// mercadería.
+export function createRegister(name: string) {
+  return apiPost<CashRegister>('/api/v1/cash/registers/', { name });
+}
+
+export function renameRegister(id: string, name: string) {
+  return apiPatch<CashRegister>(`/api/v1/cash/registers/${id}/`, { name });
+}
+
+export function deactivateRegister(id: string) {
+  return apiPost<CashRegister>(`/api/v1/cash/registers/${id}/deactivate/`);
+}
+
+export function reactivateRegister(id: string) {
+  return apiPost<CashRegister>(`/api/v1/cash/registers/${id}/reactivate/`);
 }
 
 export function getCurrentSession(params: { registerId?: string | null } = {}) {

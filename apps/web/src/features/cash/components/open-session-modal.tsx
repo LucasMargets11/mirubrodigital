@@ -3,7 +3,7 @@
 import { FormEvent, useMemo, useState } from 'react';
 
 import { Modal } from '@/components/ui/modal';
-import { ApiError } from '@/lib/api/client';
+import { stockApiErrorText } from '@/features/gestion/stock-locations/format';
 
 import { useCashRegisters, useOpenCashSession } from '../hooks';
 import { formatCurrency } from '../utils';
@@ -26,6 +26,10 @@ export function OpenCashModal({ open, onClose, canManage }: OpenCashModalProps) 
     const [error, setError] = useState<string>('');
 
     const activeRegisters: CashRegister[] = useMemo(() => registers.filter((register) => register.is_active), [registers]);
+    // Misma regla que el POS, resuelta en el servidor: 0 activas → sin caja;
+    // 1 → esa (no hace falta mandarla); varias → hay que elegir.
+    const singleRegister = activeRegisters.length === 1 ? activeRegisters[0] : null;
+    const mustChoose = activeRegisters.length > 1;
 
     const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
         event.preventDefault();
@@ -42,19 +46,24 @@ export function OpenCashModal({ open, onClose, canManage }: OpenCashModalProps) 
             return;
         }
 
+        if (mustChoose && !selectedRegister) {
+            setError('Elegí la caja en la que vas a trabajar.');
+            return;
+        }
+
         try {
             await mutation.mutateAsync({
-                register_id: selectedRegister || null,
+                ...(mustChoose ? { register_id: selectedRegister } : {}),
                 opening_cash_amount: amountValue,
-                opened_by_name: openedByName.trim() || null,
+                // El servidor no acepta null: sin nombre, el campo se omite.
+                ...(openedByName.trim() ? { opened_by_name: openedByName.trim() } : {}),
             });
             setOpeningAmount('0');
             setSelectedRegister('');
             setOpenedByName('');
             onClose();
         } catch (err) {
-            const apiError = err as ApiError;
-            setError(apiError.message ?? 'No pudimos abrir la caja.');
+            setError(stockApiErrorText(err, 'No pudimos abrir la caja.'));
         }
     };
 
@@ -66,23 +75,34 @@ export function OpenCashModal({ open, onClose, canManage }: OpenCashModalProps) 
                         No pudimos cargar las cajas disponibles.
                     </p>
                 ) : null}
-                {activeRegisters.length > 1 ? (
+                {registersQuery.isLoading ? (
+                    <p className="text-sm text-slate-500">Cargando cajas…</p>
+                ) : mustChoose ? (
                     <label className="block text-sm text-slate-600">
-                        Seleccioná una caja
+                        Caja
                         <select
                             className="mt-1 w-full rounded-2xl border border-slate-200 px-4 py-2 text-base text-slate-700"
                             value={selectedRegister}
                             onChange={(event) => setSelectedRegister(event.target.value)}
                         >
-                            <option value="">Caja principal</option>
+                            <option value="">Elegí una caja…</option>
                             {activeRegisters.map((register) => (
-                                <option key={register.id} value={register.id}>
-                                    {register.name}
+                                <option key={register.id} value={register.id} disabled={register.in_use}>
+                                    {register.in_use ? `${register.name} (en uso)` : register.name}
                                 </option>
                             ))}
                         </select>
                     </label>
-                ) : null}
+                ) : singleRegister ? (
+                    <p className="text-sm text-slate-600">
+                        Caja: <span className="font-medium">{singleRegister.name}</span>
+                        {singleRegister.in_use ? ' (en uso por otra sesión)' : ''}
+                    </p>
+                ) : registersQuery.isError ? null : (
+                    <p className="text-sm text-slate-500">
+                        El negocio no tiene cajas configuradas: la sesión queda sin caja física.
+                    </p>
+                )}
                 <label className="block text-sm text-slate-600">
                     ¿Quién abre la caja?
                     <input

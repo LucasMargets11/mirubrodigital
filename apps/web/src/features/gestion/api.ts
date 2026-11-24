@@ -169,8 +169,11 @@ export function fetchInventoryValuation(params: InventoryValuationFilters = {}) 
         q: params.search,
         status: params.status,
         sort: params.sort,
-        only_in_stock: params.onlyInStock ? 'true' : undefined,
-        active: activeParam === 'all' ? undefined : activeParam,
+        hide_zero: params.hideZero ? 'true' : undefined,
+        active: activeParam,
+        location_id: params.locationId || undefined,
+        limit: params.limit ? String(params.limit) : undefined,
+        offset: params.offset ? String(params.offset) : undefined,
     });
     return apiGet<InventoryValuationResponse>(`/api/v1/inventory/valuation/${query}`);
 }

@@ -1,7 +1,15 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 
-import { applyInventoryImport, getInventoryImport, previewInventoryImport, uploadInventoryImport } from './api';
+import { applyInventoryImport, getInventoryImport, getInventoryImportAvailability, previewInventoryImport, uploadInventoryImport } from './api';
 import type { InventoryImportJob, InventoryImportPreviewResponse } from './types';
+
+/** P13: si este negocio puede usar el importador XLSX (el servidor lo valida igual). */
+export function useInventoryImportAvailability() {
+    return useQuery({
+        queryKey: ['inventory-imports', 'availability'],
+        queryFn: getInventoryImportAvailability,
+    });
+}
 
 export function useUploadInventoryImport() {
     return useMutation({

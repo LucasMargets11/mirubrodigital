@@ -7,6 +7,8 @@ from .views import (
     DashboardFinanceSummaryView, ExpenseDocumentViewSet
 )
 
+from .sale_issue_views import SaleTreasuryIssueListView, SaleTreasuryIssueRecoverView
+
 router = DefaultRouter()
 router.register(r'accounts', AccountViewSet)
 router.register(r'categories', TransactionCategoryViewSet)
@@ -23,5 +25,8 @@ router.register(r'dashboard', DashboardFinanceSummaryView, basename='treasury-da
 router.register(r'expense-documents', ExpenseDocumentViewSet)
 
 urlpatterns = [
+    # T2.1: ventas con Tesorería incompleta y su recuperación.
+    path('sale-issues/', SaleTreasuryIssueListView.as_view(), name='treasury-sale-issues'),
+    path('sale-issues/<uuid:sale_id>/recover/', SaleTreasuryIssueRecoverView.as_view(), name='treasury-sale-issue-recover'),
     path('', include(router.urls)),
 ]

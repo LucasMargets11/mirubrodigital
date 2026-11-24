@@ -7,7 +7,13 @@ GESTION_PERMISSIONS: Set[str] = {
   'view_products',
   'manage_products',
   'view_stock',
+  # Ajustes, salidas y mermas manuales, e importación de inventario.
   'manage_stock',
+  # Permisos operativos de stock (bloque B). Ver STOCK_OPERATION_PERMISSIONS
+  # para su valor cuando el negocio no guardó un override explícito.
+  'receive_stock',           # entrada física (IN) manual
+  'transfer_stock',          # confirmar traslados entre ubicaciones
+  'manage_stock_locations',  # crear, renombrar y desactivar ubicaciones
   'view_purchases',
   'manage_purchases',
   'view_sales',
@@ -345,6 +351,7 @@ def permissions_for_service(service: str, role: str, business=None) -> Dict[str,
     baseline[perm] = True
   
   # Apply business-specific overrides if business is provided
+  explicit: Set[str] = set()
   if business:
     from apps.accounts.models import RolePermissionOverride
     overrides = RolePermissionOverride.objects.filter(
@@ -354,8 +361,43 @@ def permissions_for_service(service: str, role: str, business=None) -> Dict[str,
     )
     for override in overrides:
       baseline[override.permission] = override.enabled
-  
+      explicit.add(override.permission)
+
+  if service == 'gestion':
+    _apply_stock_operation_transition(baseline, allowed, explicit)
+
   return baseline
+
+
+# Transición de permisos operativos de stock (bloque B).
+#
+# Antes de B, `manage_stock` habilitaba entradas, salidas, ajustes, mermas,
+# importación y traslados. Los permisos nuevos separan esas tareas sin
+# cambiar lo que hoy puede hacer cada negocio:
+#
+#   - Un override explícito del permiso nuevo siempre manda (concede o niega).
+#   - Sin override explícito, el permiso nuevo vale lo mismo que el
+#     `manage_stock` efectivo (defaults + overrides) del rol:
+#       * True  = hereda también la concesión: quien hoy tiene `manage_stock`
+#         (por defecto o por un override, p. ej. un staff habilitado)
+#         conserva entradas y traslados.
+#       * False = solo los roles que lo traen por defecto (owner/admin/
+#         manager); un override que niega `manage_stock` también lo quita.
+#         Administrar ubicaciones es una capacidad nueva: no se concede por
+#         un override de `manage_stock` a roles que antes no la tenían.
+STOCK_OPERATION_PERMISSIONS: Dict[str, bool] = {
+  'receive_stock': True,
+  'transfer_stock': True,
+  'manage_stock_locations': False,
+}
+
+
+def _apply_stock_operation_transition(baseline: Dict[str, bool], role_defaults: Set[str], explicit: Set[str]) -> None:
+  manage_stock = bool(baseline.get('manage_stock'))
+  for permission, inherits_grant in STOCK_OPERATION_PERMISSIONS.items():
+    if permission in explicit:
+      continue
+    baseline[permission] = manage_stock and (inherits_grant or permission in role_defaults)
 
 
 def list_permissions() -> Iterable[str]:

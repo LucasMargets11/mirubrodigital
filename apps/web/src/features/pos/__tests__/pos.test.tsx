@@ -457,6 +457,8 @@ function makePosCashSession(overrides: Partial<PosCashSession> = {}): PosCashSes
       total_sales: '0.00',
       total_in: '0.00',
       total_out: '0.00',
+      cash_in: '0.00',
+      cash_out: '0.00',
       cash_expected_total: '500.00',
       cash_in_from_sales: '0.00',
     },

@@ -118,7 +118,23 @@ describe('SplitPaymentPanel', () => {
     expect(toApiPaymentLineMethod('credito')).toBe('credit');
     expect(toApiPaymentLineMethod('transferencia')).toBe('transfer');
     expect(toApiPaymentLineMethod('mercadopago')).toBe('wallet');
-    expect(toApiPaymentLineMethod('otro')).toBe('account');
+    // Bloque OT: «Otro» tiene su propio medio; nunca «Cuenta corriente».
+    expect(toApiPaymentLineMethod('otro')).toBe('other');
+    const uiMethods = ['efectivo', 'debito', 'credito', 'transferencia', 'mercadopago', 'otro'] as const;
+    expect(uiMethods.map(toApiPaymentLineMethod)).not.toContain('account');
+  });
+
+  it('SP6b: efectivo + Otro — el vuelto se calcula solo sobre el efectivo', () => {
+    const lines = [createPaymentLine('600', 'efectivo'), createPaymentLine('400', 'otro')];
+    renderPanel({ lines, total: 1000, cashReceived: '1000' });
+    // Recibido 1.000 en efectivo para cubrir 600: vuelto 400 (el «Otro» no es efectivo).
+    expect(screen.getAllByText('Vuelto').length).toBeGreaterThan(0);
+    expect(document.body.textContent).toMatch(/Vuelto\s*\$\s*400/);
+  });
+
+  it('SP6c: solo «Otro» no ofrece vuelto', () => {
+    renderPanel({ lines: [createPaymentLine('1000', 'otro')], total: 1000 });
+    expect(screen.queryByText('Calcular vuelto')).toBeNull();
   });
 
   // ── SP7. Auto-fill remaining ────────────────────────────────────────────────

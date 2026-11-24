@@ -224,6 +224,7 @@ export function ReportsFilters({
                             <option value="transfer">Transferencia</option>
                             <option value="wallet">Billetera</option>
                             <option value="account">Cuenta corriente</option>
+                            <option value="other">Otro</option>
                         </select>
                     </label>
                 )}

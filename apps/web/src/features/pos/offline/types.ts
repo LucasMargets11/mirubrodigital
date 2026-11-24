@@ -8,6 +8,8 @@
  * passwords, customers, sales, payments, orders, tables or kitchen state.
  */
 
+import type { PosLocationStock } from '@/types/pos-cash';
+
 export interface OfflineBusiness {
   id: string;
   name: string;
@@ -68,7 +70,18 @@ export interface OfflineProduct {
   category_id: string | null;
   price: string;
   stock_min: string;
+  /** Físico en la ubicación principal (sin cambios). */
   current_stock: string;
+  /**
+   * Bloque A: vendible = max(físico − reservado, 0). Ausente en snapshots
+   * descargados antes del cambio: se usa current_stock como antes.
+   */
+  available_stock?: string;
+  /**
+   * Bloque F: igual que `PosProduct.location_stock`. La clave ausente
+   * (snapshot anterior) significa «sin información de otras ubicaciones».
+   */
+  location_stock?: PosLocationStock | null;
   is_active: boolean;
 }
 

@@ -570,6 +570,12 @@ class StockWriterLockOrderTests(TransactionTestCase):
 
     @skipUnlessDBFeature('has_select_for_update')
     def test_inventory_import_vs_transfer(self):
+        # P13 bloquea el importador XLSX en negocios con varias ubicaciones
+        # (import_guard). Esta prueba verifica el orden de bloqueos interno
+        # del importador frente a un traslado, así que desactiva el bloqueo.
+        guard = patch('apps.inventory.importer.legacy_xlsx_import_block_reasons', return_value=[])
+        guard.start()
+        self.addCleanup(guard.stop)
         s = self._scenario()
         job = InventoryImportJob.objects.create(
             business=s.business,

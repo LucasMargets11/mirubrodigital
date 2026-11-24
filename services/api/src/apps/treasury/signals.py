@@ -62,6 +62,12 @@ def create_transaction_from_sale(sender, instance, created, **kwargs):
     sale = instance
     if sale.status != Sale.Status.COMPLETED:
         return
+    # T2/T2b: las ventas del circuito nuevo registran su ingreso al cobrar,
+    # por línea de pago (treasury.sale_postings.post_sale_payments). Esta
+    # señal queda solo para el circuito anterior (una transacción por el
+    # total al vender): ventas históricas y módulo de pedidos.
+    if sale.treasury_circuit == Sale.TreasuryCircuit.PER_PAYMENT:
+        return
 
     # Idempotency: skip if a Transaction already exists for this sale
     if Transaction.objects.filter(reference_type='sale', reference_id=str(sale.id)).exists():

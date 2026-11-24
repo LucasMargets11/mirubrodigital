@@ -147,7 +147,10 @@ describe('isSyncableSale', () => {
     expect(isSyncableSale(makeSale({ status: 'failed', retryable: false }))).toBe(false);
     expect(isSyncableSale(makeSale({ status: 'synced' }))).toBe(false);
     expect(isSyncableSale(makeSale({ status: 'conflict' }))).toBe(false);
-    expect(isSyncableSale(makeSale({ status: 'syncing' }))).toBe(false);
+    // Bloque TJ.1: un envío vivo (toma vigente) no se toca; uno abandonado sí.
+    const live = { owner: 'otra-pestana', until: new Date(Date.now() + 60_000).toISOString() };
+    expect(isSyncableSale(makeSale({ status: 'syncing', sync_lease: live }))).toBe(false);
+    expect(isSyncableSale(makeSale({ status: 'syncing', updated_at: new Date().toISOString() }))).toBe(false);
   });
 
   it('excludes sales with no items, no payments or zero total', () => {

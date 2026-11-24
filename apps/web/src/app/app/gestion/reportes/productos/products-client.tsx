@@ -8,7 +8,7 @@ import { useReportsProducts } from '@/features/reports/hooks';
 import { todayDateString, dateOffsetFromToday } from '@/lib/dates';
 import { HorizontalRankChart } from '@/lib/charts';
 
-import { ReportsFilters, type ReportsFiltersValue } from '@/modules/reports/components/filters';
+import { ReportsFilters, operatorQueryParams, type ReportsFiltersValue } from '@/modules/reports/components/filters';
 import { ReportsPagination } from '@/modules/reports/components/pagination';
 
 const defaultRange = getDefaultRange();
@@ -34,7 +34,7 @@ export function ReportsProductsClient() {
             to: filters.to,
             status: filters.status,
             payment_method: filters.paymentMethod,
-            user_id: filters.userId,
+            ...operatorQueryParams(filters.operator),
             q: search || undefined,
             limit,
             offset,
@@ -91,7 +91,7 @@ export function ReportsProductsClient() {
 
     return (
         <div className="space-y-6">
-            <ReportsFilters value={filters} onChange={setFilters} showStatus showPaymentMethod showUser />
+            <ReportsFilters value={filters} onChange={setFilters} showStatus showPaymentMethod showUser operatorLabel="Registró la venta" />
 
             <section className="rounded-3xl border border-slate-200 bg-white/80 p-4 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-4">

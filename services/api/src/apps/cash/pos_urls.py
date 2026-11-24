@@ -10,6 +10,7 @@ from .pos_views import (
     PosCashCurrentView,
     PosCashMovementView,
     PosCashOpenView,
+    PosCashRegistersView,
 )
 
 urlpatterns = [
@@ -18,4 +19,5 @@ urlpatterns = [
     path('current/close/',     PosCashCurrentCloseView.as_view(), name='pos-cash-current-close'),
     path('current/movements/', PosCashMovementView.as_view(),     name='pos-cash-movement-create'),
     path('current/sales/',     PosCashCurrentSalesView.as_view(), name='pos-cash-current-sales'),
+    path('registers/',         PosCashRegistersView.as_view(),    name='pos-cash-registers'),
 ]

@@ -518,7 +518,9 @@ function toNumber(value: string | number | null | undefined) {
 }
 
 function getAvailableQuantity(product: Product) {
-    return Math.max(0, toNumber(product.stock_quantity));
+    // Bloque A: lo vendible (físico − reservado, piso 0); si la API no lo
+    // envía, el físico como antes. El servidor valida igual bajo lock.
+    return Math.max(0, toNumber(product.sellable_quantity ?? product.stock_quantity));
 }
 
 function getStockMeta(

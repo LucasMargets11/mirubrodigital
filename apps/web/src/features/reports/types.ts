@@ -85,7 +85,10 @@ export type ReportsFilters = {
   group_by?: 'day' | 'week' | 'month';
   status?: string;
   payment_method?: string;
+  /** Usuario de Gestión (id numérico). */
   user_id?: string;
+  /** Empleado del POS (UUID). No es intercambiable con user_id. */
+  employee_id?: string;
   register_id?: string;
   method?: string;
   limit?: string | number;
@@ -144,16 +147,47 @@ export type ReportPayment = {
     id: string;
     name: string;
   } | null;
+  /** Terminal de la sesión (modelo Phase 2A), si quedó registrada. */
+  terminal?: {
+    id: string;
+    code: string;
+    name: string;
+  } | null;
+  /** Sesión de caja. `opened_by_name` identifica la sesión, no a quien cobró. */
+  cash_session?: {
+    id: string;
+    origin: 'pos' | 'gestion';
+    opened_at: string | null;
+    opened_by_name: string | null;
+  } | null;
   method: string;
   method_label: string;
   amount: string;
   reference: string;
   created_at: string;
+  /** Solo usuario de Gestión (`created_by`). Usar `operator`. */
   cashier: {
     id: string;
     name: string;
     email: string;
   } | null;
+  /** Quien registró el pago según evidencia persistida; null = no registrado. */
+  operator?: ReportOperator | null;
+};
+
+/** Actor con evidencia persistida: usuario de Gestión o empleado POS. */
+export type ReportOperator = {
+  kind: 'user' | 'employee';
+  id: string;
+  name: string;
+  code: string | null;
+};
+
+/** GET /api/v1/reports/filter-options/ — opciones de «Caja» y «Operador». */
+export type ReportFilterOptions = {
+  registers: Array<{ id: string; name: string; is_active: boolean }>;
+  users: Array<{ id: string; name: string }>;
+  employees: Array<{ id: string; name: string; code: string; is_active: boolean }>;
 };
 
 export type ReportPaymentsResponse = {
@@ -183,6 +217,8 @@ export type CashClosure = {
   note: string;
   opened_by: CashClosureUser | null;
   closed_by: CashClosureUser | null;
+  /** Quien cerró: usuario de Gestión o empleado POS; null = sin evidencia («No registrado»). */
+  closed_by_actor?: ReportOperator | null;
   opened_by_name?: string | null;
 };
 
@@ -239,8 +275,9 @@ export type CashClosureDetail = CashClosure & {
   expected_breakdown: {
     saldo_inicial: string;
     cash_sales_total: string;
-    movements_in_total: string;
-    movements_out_total: string;
+    // Solo movimientos manuales en efectivo: los términos suman expected_cash.
+    cash_movements_in_total: string;
+    cash_movements_out_total: string;
     expected_cash: string;
   };
   payments_summary: {

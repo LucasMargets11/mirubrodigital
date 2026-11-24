@@ -46,3 +46,15 @@ export type InventoryImportJob = {
     result_url?: string | null;
     errors?: string[] | null;
 };
+
+/**
+ * P13: el importador XLSX anterior está bloqueado para negocios con catálogo
+ * preparado desde el sistema anterior o con varias ubicaciones de stock. El
+ * servidor lo aplica igual (409 `LEGACY_XLSX_IMPORT_BLOCKED`).
+ */
+export type InventoryImportAvailability = {
+    available: boolean;
+    detail: string;
+    code: 'LEGACY_XLSX_IMPORT_BLOCKED' | null;
+    reasons: { code: 'sh_catalog' | 'multiple_locations'; message: string }[];
+};
