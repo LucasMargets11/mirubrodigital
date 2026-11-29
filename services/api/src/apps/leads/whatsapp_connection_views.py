@@ -2,7 +2,9 @@
 
   GET  /api/v1/platform-admin/clients/<business_id>/whatsapp-connections/
        PROD-08E1 (+10C1 aditivo: `meta_verification` por canal). Superadmin u
-       operations. Solo lectura, sin auditoría.
+       operations. Solo lectura, sin auditoría. PROD-10D3: `access_scope`
+       (`full` | `restrictive_only`); superadmin lee también un HQ sin
+       Recepcionista vigente si tiene canales registrados (emergencia).
   POST /api/v1/platform-admin/clients/<business_id>/whatsapp-connections/
        PROD-10C1: vinculación asistida. Solo superadmin. Body exacto
        `{waba_id, phone_number_id, access_token, reason}`; delega todo en
@@ -50,6 +52,11 @@ from .services.whatsapp_restrictions import (
 from .services.whatsapp_verification import (
     reverify_whatsapp_channel, rotate_verified_whatsapp_authorization, subscribe_whatsapp_webhook,
 )
+
+# PROD-10D3: `access_scope` del GET (aditivo). `restrictive_only` = Recepcionista
+# sin acceso comercial vigente: solo revocar y desactivar.
+ACCESS_FULL = 'full'
+ACCESS_RESTRICTIVE_ONLY = 'restrictive_only'
 
 LINK_FIELDS = ('waba_id', 'phone_number_id', 'access_token', 'reason')
 ROTATE_FIELDS = ('access_token', 'reason')
@@ -108,6 +115,11 @@ def _error(status: int, code: str, detail: str, field: str | None = None, retrya
     return _no_store({'code': code, 'detail': detail, 'field': field, 'retryable': retryable}, status)
 
 
+def _is_superadmin(user) -> bool:
+    profile = getattr(user, 'account_profile', None)
+    return bool(profile and profile.is_platform_staff and profile.internal_role == 'superadmin')
+
+
 def _client_not_found() -> Response:
     return _error(404, 'client_not_found', 'Cliente no encontrado.')
 
@@ -156,10 +168,19 @@ class AdminClientWhatsAppConnectionsView(APIView):
         return [WhatsAppLinkThrottle()] if self.request.method == 'POST' else []
 
     def get(self, request, business_id: int):
-        business = admin_reception_business(business_id)
+        business, scope = admin_reception_business(business_id), ACCESS_FULL
+        if business is None and _is_superadmin(request.user):
+            # PROD-10D3: lectura de emergencia. Solo superadmin y solo si el HQ
+            # tiene canales registrados: alcanza para revocar/desactivar
+            # (las únicas operaciones con el gate restrictivo). El resto de
+            # operaciones y roles siguen con `admin_reception_business`.
+            business = admin_restrictive_business(business_id)
+            if business is not None and not AgentChannel.objects.filter(business=business).exists():
+                business = None
+            scope = ACCESS_RESTRICTIVE_ONLY
         if business is None:
             return _client_not_found()
-        return _no_store(admin_whatsapp_connections(business))
+        return _no_store({**admin_whatsapp_connections(business), 'access_scope': scope})
 
     def post(self, request, business_id: int):
         business = admin_reception_business(business_id)

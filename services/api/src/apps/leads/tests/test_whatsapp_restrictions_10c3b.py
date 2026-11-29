@@ -232,9 +232,17 @@ class OperationalTests(_Base):
         self.ok(self.deactivate())
         SubscriptionV2.objects.filter(pk=self.subscription.pk).update(status=SubscriptionV2.Status.CANCELED)
         self.ok(self.revoke())
-        # La excepción es solo para las restrictivas: el GET y vincular siguen con el gate normal.
+        # PROD-10D3: superadmin lee las conexiones en modo restrictivo; operations y
+        # el resto de operaciones (vincular incluido) siguen con el gate normal.
         response = self.admin.get(f'/api/v1/platform-admin/clients/{self.business.pk}/whatsapp-connections/')
-        self.assertEqual(response.status_code, 404)
+        self.assertEqual((response.status_code, response.json()['access_scope']), (200, 'restrictive_only'))
+        operations = staff_client('operations').get(
+            f'/api/v1/platform-admin/clients/{self.business.pk}/whatsapp-connections/')
+        self.assertEqual(operations.status_code, 404)
+        link = self.admin.post(f'/api/v1/platform-admin/clients/{self.business.pk}/whatsapp-connections/',
+                               {'waba_id': WABA, 'phone_number_id': '5491100999', 'access_token': TOKEN_2, 'reason': 'x'},
+                               format='json')
+        self.assertEqual(link.status_code, 404)
 
     def test_branch_or_missing_business(self):
         branch = _business()
