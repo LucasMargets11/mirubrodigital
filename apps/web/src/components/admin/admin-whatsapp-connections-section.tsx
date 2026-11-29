@@ -2,6 +2,7 @@
 
 import { RefreshCw } from 'lucide-react';
 
+import { AdminWhatsAppLink } from '@/components/admin/admin-whatsapp-link';
 import { EmptyState } from '@/components/admin/empty-state';
 import { ErrorState } from '@/components/admin/error-state';
 import { LoadingState } from '@/components/admin/loading-state';
@@ -9,7 +10,8 @@ import { SectionCard } from '@/components/admin/section-card';
 import { StatusBadge } from '@/components/admin/status-badge';
 import { Button } from '@/components/ui/button';
 import { useAdminWhatsAppConnections } from '@/features/reception/hooks';
-import type { AdminWhatsAppChannel, AdminWhatsAppConnections } from '@/features/reception/types';
+import type { AttentionState } from '@/features/reception/receptionist-config-form';
+import type { AdminWhatsAppChannel, AdminWhatsAppConnections, WhatsAppMetaVerification } from '@/features/reception/types';
 import { ApiError } from '@/lib/api/client';
 import { formatDateTimeAR } from '@/lib/dates';
 
@@ -44,6 +46,65 @@ function localStatus(code: string) {
 
 function date(value: string | null | undefined): string {
     return value ? formatDateTimeAR(value) : 'Sin dato';
+}
+
+/**
+ * PROD-10D1 — Evidencia de Meta (`meta_verification`, PROD-10C1/10C2). Una
+ * evidencia `valid` es una observación histórica: nunca se presenta como
+ * conectividad actual. Ausente (contrato anterior) o desconocida = sin
+ * evidencia, nunca positiva.
+ */
+const EVIDENCE: Record<string, { label: string; color: string }> = {
+    valid: { label: 'Recursos verificados en Meta', color: OK },
+    missing: { label: 'Sin verificación en Meta', color: NEUTRAL },
+    invalidated: { label: 'Verificación anterior ya no vigente', color: WARN },
+    rejected: { label: 'Meta rechazó la última verificación', color: BAD },
+};
+
+function observed(value: boolean | null | undefined, yes: string, no: string): string {
+    if (value === true) return yes;
+    if (value === false) return no;
+    return 'Sin dato';
+}
+
+type ValidEvidence = Extract<WhatsAppMetaVerification, { status: 'valid' }>;
+type RejectedEvidence = Extract<WhatsAppMetaVerification, { status: 'rejected' }>;
+
+function Evidence({ evidence }: { evidence: WhatsAppMetaVerification | undefined }) {
+    const status = evidence?.status ?? 'missing';
+    const badge = EVIDENCE[status] ?? { label: 'Verificación no reconocida', color: NEUTRAL };
+    const valid = status === 'valid' ? (evidence as ValidEvidence) : null;
+    const rejected = status === 'rejected' ? (evidence as RejectedEvidence) : null;
+    return (
+        <div className="space-y-2 rounded-md bg-slate-50 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge label={badge.label} colorClass={badge.color} />
+                {valid ? <span className="text-xs text-slate-500">Observado el {date(valid.verified_at)}</span> : null}
+                {rejected ? (
+                    <span className="text-xs text-slate-500">
+                        Comprobado el {date(rejected.checked_at)}{rejected.code ? ` · ${rejected.code}` : ''}
+                    </span>
+                ) : null}
+            </div>
+            {valid ? (
+                <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <Field label="Número">{valid.phone?.display_phone_number ?? 'Sin dato'}</Field>
+                    <Field label="Nombre verificado">{valid.phone?.verified_name ?? 'Sin dato'}</Field>
+                    <Field label="Plataforma">{valid.phone?.platform_type ?? 'Sin dato'}</Field>
+                    <Field label="Calidad">{valid.phone?.quality_rating ?? 'Sin dato'}</Field>
+                    <Field label="App de Mi Rubro en la WABA">
+                        {observed(valid.app_subscribed_observed, 'Suscripta (observado)', 'No suscripta (observado)')}
+                    </Field>
+                    <Field label="Callback alternativo">
+                        {observed(valid.override_callback_observed, 'Configurado (observado)', 'No configurado (observado)')}
+                    </Field>
+                </dl>
+            ) : null}
+            <p className="text-xs text-slate-500">
+                Funcionamiento real sin comprobar: no confirma mensajes recibidos, webhook activo ni respuestas del agente.
+            </p>
+        </div>
+    );
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -92,6 +153,7 @@ function ChannelItem({ channel }: { channel: AdminWhatsAppChannel }) {
                 {auth?.revoked_at ? <Field label="Revocada">{date(auth.revoked_at)}</Field> : null}
                 <Field label="Alta del canal">{date(channel.created_at)}</Field>
             </dl>
+            <Evidence evidence={channel.meta_verification} />
         </li>
     );
 }
@@ -124,11 +186,23 @@ function errorMessage(error: unknown): string {
     return 'No pudimos cargar las conexiones WhatsApp. Intentá nuevamente en unos minutos.';
 }
 
+type SectionProps = {
+    businessId: number;
+    /** PROD-10D1: solo superadmin ve «Vincular número» (el backend decide). */
+    canLink?: boolean;
+    businessName?: string;
+    /** Atención automática según la configuración ya leída por el bloque. */
+    attention?: AttentionState;
+};
+
 /**
  * PROD-08E2 — Canales y autorizaciones WhatsApp del cliente: estado local
- * de PROD-08E1, solo lectura. Sin polling; «Actualizar» vuelve a consultar.
+ * de PROD-08E1 y evidencia de Meta (10D1). Sin polling; «Actualizar» vuelve
+ * a consultar. Vincular (superadmin) usa el POST de PROD-10C1.
  */
-export function AdminWhatsAppConnectionsSection({ businessId }: { businessId: number }) {
+export function AdminWhatsAppConnectionsSection({
+    businessId, canLink = false, businessName = '', attention = 'unknown',
+}: SectionProps) {
     const query = useAdminWhatsAppConnections(businessId);
 
     let body: React.ReactNode;
@@ -140,8 +214,17 @@ export function AdminWhatsAppConnectionsSection({ businessId }: { businessId: nu
     return (
         <SectionCard
             title="Conexiones WhatsApp"
-            description="Canales y autorizaciones registrados en Mi Rubro. No se administran desde acá."
+            description="Canales y autorizaciones registrados en Mi Rubro, con la última verificación observada en Meta."
             actions={(
+                <div className="flex flex-wrap items-start gap-2">
+                {canLink ? (
+                    <AdminWhatsAppLink
+                        key={businessId}
+                        businessId={businessId}
+                        businessName={businessName}
+                        attention={attention}
+                    />
+                ) : null}
                 <Button
                     type="button"
                     variant="outline"
@@ -152,6 +235,7 @@ export function AdminWhatsAppConnectionsSection({ businessId }: { businessId: nu
                     <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                     {query.isFetching && !query.isLoading ? 'Actualizando…' : 'Actualizar'}
                 </Button>
+                </div>
             )}
         >
             {body}

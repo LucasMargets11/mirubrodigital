@@ -47,9 +47,13 @@ type Props = {
   canExtendValidity?: boolean;
   /** PROD-09E: sesión superadmin (resuelta en el servidor). */
   canAddReception?: boolean;
+  /** PROD-10D1: superadmin puede vincular números de WhatsApp. */
+  canLinkWhatsApp?: boolean;
 };
 
-export function ClienteDetailContent({ client, canExtendValidity = false, canAddReception = false }: Props) {
+export function ClienteDetailContent({
+  client, canExtendValidity = false, canAddReception = false, canLinkWhatsApp = false,
+}: Props) {
   const [noteBody, setNoteBody] = useState('');
   const [noteSubmitting, setNoteSubmitting] = useState(false);
   const [notes, setNotes] = useState(client.notes);
@@ -243,6 +247,7 @@ export function ClienteDetailContent({ client, canExtendValidity = false, canAdd
             owner={client.owner}
             canExtendValidity={canExtendValidity}
             canAddReception={canAddReception}
+            canLinkWhatsApp={canLinkWhatsApp}
             clientStatus={client.status}
           />
         </div>

@@ -2,7 +2,7 @@ import { apiGet, apiPost } from '@/lib/api/client';
 
 import type {
     AIUsageSummary, AdminAIUsageOverview, AdminSubscriptionExtension, AdminSubscriptionExtensionResponse,
-    AdminWhatsAppConnections, OperationalMetrics,
+    AdminWhatsAppConnections, AdminWhatsAppLinkBody, AdminWhatsAppLinkResponse, OperationalMetrics,
 } from './types';
 
 /** Consumo comercial de IA del negocio activo (403 `ai_service_not_contracted` sin fuente IA). */
@@ -44,4 +44,12 @@ export function extendAdminReceptionSubscription(
 /** PROD-08E2 — Estado local de canales y autorizaciones WhatsApp (solo lectura). */
 export function getAdminWhatsAppConnections(businessId: number) {
     return apiGet<AdminWhatsAppConnections>(`/api/v1/platform-admin/clients/${businessId}/whatsapp-connections/`);
+}
+
+/**
+ * PROD-10D1 — Vinculación asistida (PROD-10C1, solo superadmin). El token va
+ * únicamente en este body: nunca en la URL, en caches ni en logs.
+ */
+export function linkAdminWhatsAppChannel(businessId: number, body: AdminWhatsAppLinkBody) {
+    return apiPost<AdminWhatsAppLinkResponse>(`/api/v1/platform-admin/clients/${businessId}/whatsapp-connections/`, body);
 }

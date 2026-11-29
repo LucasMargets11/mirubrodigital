@@ -11,6 +11,7 @@ import { ReceptionistReadinessSection } from '@/components/admin/receptionist-re
 import { SectionCard } from '@/components/admin/section-card';
 import {
     ReceptionistConfigForm,
+    attentionStateOf,
     isClientWithoutReception,
     useReceptionistConfig,
 } from '@/features/reception/receptionist-config-form';
@@ -26,6 +27,8 @@ type Props = {
     canExtendValidity?: boolean;
     /** PROD-09E: superadmin puede agregar Recepcionista a un cliente sin ella. */
     canAddReception?: boolean;
+    /** PROD-10D1: superadmin puede vincular números de WhatsApp. */
+    canLinkWhatsApp?: boolean;
     /** Estado global del cliente (detalle), para no ofrecer el alta a uno no elegible. */
     clientStatus?: string;
 };
@@ -50,7 +53,8 @@ export function ReceptionistAdminCard(props: Props) {
 }
 
 function ReceptionistAdminSections({
-    businessId, businessName, owner, canExtendValidity = false, canAddReception = false, clientStatus = '',
+    businessId, businessName, owner, canExtendValidity = false, canAddReception = false, canLinkWhatsApp = false,
+    clientStatus = '',
 }: Props) {
     const target = useMemo<ReceptionistConfigTarget>(() => ({ kind: 'platform_admin', businessId }), [businessId]);
     const { adapter, query } = useReceptionistConfig(target);
@@ -84,7 +88,12 @@ function ReceptionistAdminSections({
             >
                 <ReceptionistConfigForm target={target} businessName={`${businessName} (ID ${businessId})`} canEdit />
             </SectionCard>
-            <AdminWhatsAppConnectionsSection businessId={businessId} />
+            <AdminWhatsAppConnectionsSection
+                businessId={businessId}
+                canLink={canLinkWhatsApp}
+                businessName={`${businessName} (ID ${businessId})`}
+                attention={attentionStateOf(query.data?.config)}
+            />
             <AdminAIUsageSection
                 businessId={businessId}
                 businessName={`${businessName} (ID ${businessId})`}

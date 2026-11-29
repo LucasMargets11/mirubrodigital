@@ -243,6 +243,56 @@ export type AdminWhatsAppChannel = {
         updated_at: string | null;
     } | null;
     local_status: WhatsAppLocalStatus | string;
+    /** PROD-10C1/10C2 (aditivo). Ausente en respuestas anteriores: se trata como `missing`. */
+    meta_verification?: WhatsAppMetaVerification;
+};
+
+/**
+ * Evidencia de Meta del canal, según `channel_meta_verification` (backend).
+ * `valid` es una observación histórica: nunca conectividad actual.
+ */
+export type WhatsAppMetaVerification =
+    | { status: 'missing' }
+    | { status: 'invalidated' }
+    | { status: 'rejected'; checked_at: string | null; code: string | null }
+    | {
+        status: 'valid';
+        verified_at: string | null;
+        source: string | null;
+        operation?: string | null;
+        resources_verified: boolean;
+        waba_id: string | null;
+        phone_number_id: string | null;
+        app_subscribed_observed: boolean | null;
+        override_callback_observed: boolean | null;
+        phone: {
+            display_phone_number: string | null;
+            verified_name: string | null;
+            code_verification_status: string | null;
+            quality_rating: string | null;
+            platform_type: string | null;
+        };
+        legal_ownership_verified: false;
+    }
+    | { status: string };
+
+/** PROD-10C1 — Body exacto del POST de vinculación (el origen lo fija el backend). */
+export type AdminWhatsAppLinkBody = {
+    waba_id: string;
+    phone_number_id: string;
+    access_token: string;
+    reason: string;
+};
+
+export type AdminWhatsAppLinkResponse = {
+    contract_version: number;
+    business_id: number;
+    outcome: 'linked' | 'already_linked' | string;
+    created_channel: boolean;
+    created_authorization: boolean;
+    automatic_attention_enabled: boolean;
+    evaluated_at: string;
+    channel: AdminWhatsAppChannel;
 };
 
 export type AdminWhatsAppConnections = {

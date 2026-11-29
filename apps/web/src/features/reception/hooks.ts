@@ -43,10 +43,15 @@ export function useAdminOperationalMetrics(businessId: number, range: MetricsRan
     });
 }
 
+/** Misma key para la sección de conexiones y el checklist (PROD-10D1 la invalida tras vincular). */
+export function adminWhatsAppConnectionsKey(businessId: number) {
+    return ['platform-admin', 'whatsapp-connections', businessId] as const;
+}
+
 /** PROD-08E2 — Sin polling: se actualiza solo a pedido (`refetch`). */
 export function useAdminWhatsAppConnections(businessId: number) {
     return useQuery({
-        queryKey: ['platform-admin', 'whatsapp-connections', businessId],
+        queryKey: adminWhatsAppConnectionsKey(businessId),
         queryFn: () => getAdminWhatsAppConnections(businessId),
         ...ADMIN_READ,
     });

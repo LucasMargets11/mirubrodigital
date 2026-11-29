@@ -31,6 +31,7 @@ export default async function AdminClienteDetailPage({ params }: Props) {
         client={client}
         canExtendValidity={session?.internal_role === 'superadmin'}
         canAddReception={session?.internal_role === 'superadmin'}
+        canLinkWhatsApp={session?.internal_role === 'superadmin'}
       />
     </div>
   );
