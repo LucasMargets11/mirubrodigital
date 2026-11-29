@@ -2,7 +2,8 @@ import { apiGet, apiPost } from '@/lib/api/client';
 
 import type {
     AIUsageSummary, AdminAIUsageOverview, AdminSubscriptionExtension, AdminSubscriptionExtensionResponse,
-    AdminWhatsAppConnections, AdminWhatsAppLinkBody, AdminWhatsAppLinkResponse, OperationalMetrics,
+    AdminWhatsAppChannelOperationResponse, AdminWhatsAppConnections, AdminWhatsAppLinkBody, AdminWhatsAppLinkResponse,
+    AdminWhatsAppRotationBody, AdminWhatsAppRotationResponse, OperationalMetrics,
 } from './types';
 
 /** Consumo comercial de IA del negocio activo (403 `ai_service_not_contracted` sin fuente IA). */
@@ -52,4 +53,27 @@ export function getAdminWhatsAppConnections(businessId: number) {
  */
 export function linkAdminWhatsAppChannel(businessId: number, body: AdminWhatsAppLinkBody) {
     return apiPost<AdminWhatsAppLinkResponse>(`/api/v1/platform-admin/clients/${businessId}/whatsapp-connections/`, body);
+}
+
+const connectionsPath = (businessId: number) => `/api/v1/platform-admin/clients/${businessId}/whatsapp-connections`;
+
+/** PROD-10D2 — Reverificación con la credencial guardada (PROD-10C2). Body vacío. */
+export function verifyAdminWhatsAppChannel(businessId: number, channelId: string) {
+    return apiPost<AdminWhatsAppChannelOperationResponse>(
+        `${connectionsPath(businessId)}/${encodeURIComponent(channelId)}/verify/`, {},
+    );
+}
+
+/** PROD-10D2 — Suscripción de la app central a la WABA (PROD-10C2). Body vacío. */
+export function subscribeAdminWhatsAppWebhook(businessId: number, channelId: string) {
+    return apiPost<AdminWhatsAppChannelOperationResponse>(
+        `${connectionsPath(businessId)}/${encodeURIComponent(channelId)}/subscribe-webhook/`, {},
+    );
+}
+
+/** PROD-10D2 — Rotación verificada (PROD-10C3A). El token va solo en este body. */
+export function rotateAdminWhatsAppAuthorization(businessId: number, authorizationId: string, body: AdminWhatsAppRotationBody) {
+    return apiPost<AdminWhatsAppRotationResponse>(
+        `${connectionsPath(businessId)}/authorizations/${encodeURIComponent(authorizationId)}/rotate/`, body,
+    );
 }

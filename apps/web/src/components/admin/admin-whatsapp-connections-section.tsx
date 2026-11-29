@@ -1,7 +1,9 @@
 'use client';
 
+import { useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 
+import { AdminWhatsAppChannelActions } from '@/components/admin/admin-whatsapp-channel-actions';
 import { AdminWhatsAppLink } from '@/components/admin/admin-whatsapp-link';
 import { EmptyState } from '@/components/admin/empty-state';
 import { ErrorState } from '@/components/admin/error-state';
@@ -116,7 +118,16 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
     );
 }
 
-function ChannelItem({ channel }: { channel: AdminWhatsAppChannel }) {
+type Manage = {
+    businessId: number;
+    businessName: string;
+    attention: AttentionState;
+    channels: AdminWhatsAppChannel[];
+    busy: boolean;
+    setBusy: (busy: boolean) => void;
+};
+
+function ChannelItem({ channel, manage }: { channel: AdminWhatsAppChannel; manage: Manage | null }) {
     const status = localStatus(channel.local_status);
     const auth = channel.authorization;
     const instance = channel.agent_instance;
@@ -154,11 +165,22 @@ function ChannelItem({ channel }: { channel: AdminWhatsAppChannel }) {
                 <Field label="Alta del canal">{date(channel.created_at)}</Field>
             </dl>
             <Evidence evidence={channel.meta_verification} />
+            {manage ? (
+                <AdminWhatsAppChannelActions
+                    businessId={manage.businessId}
+                    businessName={manage.businessName}
+                    channel={channel}
+                    channels={manage.channels}
+                    attention={manage.attention}
+                    disabled={manage.busy}
+                    onBusyChange={manage.setBusy}
+                />
+            ) : null}
         </li>
     );
 }
 
-function Body({ data }: { data: AdminWhatsAppConnections }) {
+function Body({ data, manage }: { data: AdminWhatsAppConnections; manage: Omit<Manage, 'channels'> | null }) {
     return (
         <div className="space-y-4">
             <p className="text-xs text-slate-500">
@@ -174,7 +196,13 @@ function Body({ data }: { data: AdminWhatsAppConnections }) {
                 />
             ) : (
                 <ul className="space-y-3">
-                    {data.channels.map((channel) => <ChannelItem key={channel.id} channel={channel} />)}
+                    {data.channels.map((channel) => (
+                        <ChannelItem
+                            key={channel.id}
+                            channel={channel}
+                            manage={manage ? { ...manage, channels: data.channels } : null}
+                        />
+                    ))}
                 </ul>
             )}
         </div>
@@ -188,7 +216,7 @@ function errorMessage(error: unknown): string {
 
 type SectionProps = {
     businessId: number;
-    /** PROD-10D1: solo superadmin ve «Vincular número» (el backend decide). */
+    /** PROD-10D1/10D2: solo superadmin vincula, verifica, suscribe y rota (el backend decide). */
     canLink?: boolean;
     businessName?: string;
     /** Atención automática según la configuración ya leída por el bloque. */
@@ -204,12 +232,15 @@ export function AdminWhatsAppConnectionsSection({
     businessId, canLink = false, businessName = '', attention = 'unknown',
 }: SectionProps) {
     const query = useAdminWhatsAppConnections(businessId);
+    // PROD-10D2: una operación administrativa a la vez en toda la sección.
+    const [busy, setBusy] = useState(false);
+    const manage = canLink ? { businessId, businessName, attention, busy, setBusy } : null;
 
     let body: React.ReactNode;
     if (query.isLoading) body = <LoadingState message="Cargando conexiones…" className="py-8" />;
     else if (query.isError || !query.data) {
         body = <ErrorState title="Conexiones no disponibles" message={errorMessage(query.error)} retry={() => void query.refetch()} />;
-    } else body = <Body data={query.data} />;
+    } else body = <Body data={query.data} manage={manage} />;
 
     return (
         <SectionCard
@@ -223,6 +254,8 @@ export function AdminWhatsAppConnectionsSection({
                         businessId={businessId}
                         businessName={businessName}
                         attention={attention}
+                        disabled={busy}
+                        onBusyChange={setBusy}
                     />
                 ) : null}
                 <Button

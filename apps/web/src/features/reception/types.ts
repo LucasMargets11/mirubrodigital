@@ -295,6 +295,29 @@ export type AdminWhatsAppLinkResponse = {
     channel: AdminWhatsAppChannel;
 };
 
+/** PROD-10C2 — Respuesta de verify/ y subscribe-webhook/ (200). */
+export type AdminWhatsAppChannelOperationResponse = {
+    contract_version: number;
+    business_id: number;
+    outcome: 'verified' | 'subscribed' | 'already_subscribed' | string;
+    automatic_attention_enabled: boolean;
+    evaluated_at: string;
+    channel: AdminWhatsAppChannel;
+};
+
+/** PROD-10C3A — Body exacto de la rotación verificada. */
+export type AdminWhatsAppRotationBody = { access_token: string; reason: string };
+
+export type AdminWhatsAppRotationResponse = {
+    contract_version: number;
+    business_id: number;
+    outcome: 'rotated' | string;
+    authorization_id: string;
+    automatic_attention_enabled: boolean;
+    evaluated_at: string;
+    channels: AdminWhatsAppChannel[];
+};
+
 export type AdminWhatsAppConnections = {
     contract_version: number;
     business_id: number;
