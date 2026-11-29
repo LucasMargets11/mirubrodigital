@@ -8,6 +8,11 @@
        `{waba_id, phone_number_id, access_token, reason}`; delega todo en
        `link_whatsapp_channel` (origen `assisted`, fijado acá). 201 alta nueva,
        200 repetición equivalente.
+  POST .../whatsapp-connections/<channel_id>/verify/
+  POST .../whatsapp-connections/<channel_id>/subscribe-webhook/
+       PROD-10C2: reverificación y suscripción del webhook con la credencial
+       guardada (`services/whatsapp_verification.py`). Solo superadmin, body
+       vacío, 200 con la fila del canal.
 
 Mismo acceso y resolución que la configuración de Recepcionista: cliente HQ
 con Recepcionista no cancelada, Business solo por la ruta. Siempre
@@ -31,6 +36,7 @@ from .services.whatsapp_authorizations import (
     admin_whatsapp_connections,
 )
 from .services.whatsapp_link import OUTCOME_LINKED, SOURCE_ASSISTED, link_whatsapp_channel
+from .services.whatsapp_verification import reverify_whatsapp_channel, subscribe_whatsapp_webhook
 
 LINK_FIELDS = ('waba_id', 'phone_number_id', 'access_token', 'reason')
 LINK_FIELD_MAX_LENGTH = 4096  # cota de tamaño; el servicio valida cada formato
@@ -45,8 +51,14 @@ LOCAL_ERRORS = {
     'whatsapp_credential_unreadable': (503, None),
     'phone_platform_not_supported': (422, 'phone_number_id'),
     'whatsapp_authorization_expired': (422, 'access_token'),
+    # PROD-10C2
+    'channel_not_found': (404, None),
+    'webhook_subscription_unconfirmed': (502, None),
+    'webhook_subscribed_not_recorded': (502, None),
 }
-RETRYABLE_LOCAL = frozenset({'channel_changed_concurrently'})
+RETRYABLE_LOCAL = frozenset({
+    'channel_changed_concurrently', 'webhook_subscription_unconfirmed', 'webhook_subscribed_not_recorded',
+})
 
 # Errores de Meta (ya normalizados por 10B1) → (HTTP, campo, detalle fijo).
 META_ERRORS = {
@@ -98,6 +110,17 @@ def _parse_link_body(data) -> tuple[dict | None, Response | None]:
     return {field: data[field] for field in LINK_FIELDS}, None
 
 
+def _service_error(exc, *, with_fields: bool = True) -> Response:
+    """Errores del servicio → respuesta estable. Sin body (10C2) no se informa campo."""
+    if isinstance(exc, MetaGraphError):
+        status, field, detail = META_ERRORS.get(exc.code, (502, None, 'Error de Meta.'))
+        return _error(status, exc.code, detail, field if with_fields else None, exc.transient)
+    if exc.code == 'client_not_eligible':
+        return _client_not_found()
+    status, field = LOCAL_ERRORS.get(exc.code, (409, None))
+    return _error(status, exc.code, str(exc), field if with_fields else None, exc.code in RETRYABLE_LOCAL)
+
+
 class WhatsAppLinkThrottle(ScopedRateThrottle):
     """Throttle por usuario solo para el POST (el GET no lo consume)."""
     scope_attr = 'link_throttle_scope'
@@ -134,14 +157,8 @@ class AdminClientWhatsAppConnectionsView(APIView):
                 business=business, waba_id=body['waba_id'], phone_number_id=body['phone_number_id'],
                 token=body['access_token'], actor=request.user, reason=body['reason'], source=SOURCE_ASSISTED,
             )
-        except WhatsAppAuthorizationError as exc:
-            if exc.code == 'client_not_eligible':
-                return _client_not_found()
-            status, field = LOCAL_ERRORS.get(exc.code, (409, None))
-            return _error(status, exc.code, str(exc), field, exc.code in RETRYABLE_LOCAL)
-        except MetaGraphError as exc:
-            status, field, detail = META_ERRORS.get(exc.code, (502, None, 'Error de Meta.'))
-            return _error(status, exc.code, detail, field, exc.transient)
+        except (WhatsAppAuthorizationError, MetaGraphError) as exc:
+            return _service_error(exc)
         now = timezone.now()
         channel = AgentChannel.objects.select_related('agent_instance', 'whatsapp_authorization').get(
             pk=result.channel.pk,
@@ -156,3 +173,53 @@ class AdminClientWhatsAppConnectionsView(APIView):
             'evaluated_at': now.isoformat(),
             'channel': admin_whatsapp_channel(channel, now),
         }, 201 if result.outcome == OUTCOME_LINKED else 200)
+
+
+def _channel_response(business, result) -> Response:
+    now = timezone.now()
+    channel = AgentChannel.objects.select_related('agent_instance', 'whatsapp_authorization').get(pk=result.channel.pk)
+    return _no_store({
+        'contract_version': ADMIN_WHATSAPP_CONNECTIONS_CONTRACT_VERSION,
+        'business_id': business.pk,
+        'outcome': result.outcome,
+        'automatic_attention_enabled': result.automatic_attention_enabled,
+        'evaluated_at': now.isoformat(),
+        'channel': admin_whatsapp_channel(channel, now),
+    })
+
+
+class _AdminChannelOperationView(APIView):
+    """PROD-10C2: operación externa sobre un canal ya vinculado. Solo superadmin,
+    body vacío (la credencial es la guardada), mismo throttle que vincular."""
+    http_method_names = ['post', 'options']
+    permission_classes = [IsAuthenticated, IsPlatformStaff, HasInternalRole]
+    allowed_internal_roles = ['superadmin']
+    throttle_classes = [WhatsAppLinkThrottle]
+    link_throttle_scope = 'admin_whatsapp_link'
+    operation = None
+
+    def post(self, request, business_id: int, channel_id):
+        business = admin_reception_business(business_id)
+        if business is None:
+            return _client_not_found()
+        data = request.data
+        if not isinstance(data, dict):
+            return _error(400, 'invalid_request', 'El cuerpo debe ser un objeto JSON vacío.')
+        if data:
+            fields = sorted(data)
+            return _error(400, 'unexpected_fields', f'Campos no admitidos: {", ".join(fields)}.', fields[0])
+        try:
+            result = type(self).operation(business=business, channel_id=channel_id, actor=request.user)
+        except (WhatsAppAuthorizationError, MetaGraphError) as exc:
+            return _service_error(exc, with_fields=False)
+        return _channel_response(business, result)
+
+
+class AdminClientWhatsAppChannelVerifyView(_AdminChannelOperationView):
+    """POST .../whatsapp-connections/<channel_id>/verify/"""
+    operation = staticmethod(reverify_whatsapp_channel)
+
+
+class AdminClientWhatsAppChannelSubscribeView(_AdminChannelOperationView):
+    """POST .../whatsapp-connections/<channel_id>/subscribe-webhook/"""
+    operation = staticmethod(subscribe_whatsapp_webhook)

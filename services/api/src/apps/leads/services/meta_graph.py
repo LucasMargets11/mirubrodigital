@@ -218,17 +218,23 @@ def _classify_error(status: int, data) -> MetaGraphError:
 
 
 class MetaGraphClient:
-    """Lecturas de Graph API. Un intento por llamada; nunca loguea secretos ni respuestas."""
+    """Graph API: lecturas y la única escritura `subscribe_app` (PROD-10C2).
+
+    Un intento por llamada; nunca loguea secretos ni respuestas.
+    """
 
     def __init__(self, *, session: requests.Session | None = None):
         self._config = _config()
         self._http = session or requests
 
     def _get(self, path: str, *, bearer: str, params: dict | None = None) -> dict:
+        return self._request('GET', path, bearer=bearer, params=params)
+
+    def _request(self, method: str, path: str, *, bearer: str, params: dict | None = None) -> dict:
         url = f'{GRAPH_HOST}/{self._config.version}/{path}'
         try:
             response = self._http.request(
-                'GET', url, params=params or None,
+                method, url, params=params or None,
                 headers={'Authorization': f'Bearer {bearer}', 'Accept': 'application/json'},
                 timeout=self._config.timeout, allow_redirects=False, stream=True,
             )
@@ -301,6 +307,18 @@ class MetaGraphClient:
         _validate_id(waba_id, _WABA_RE, 'waba_id')
         _validate_token(token)
         return self._paginate(f'{waba_id}/subscribed_apps', bearer=token, params={})
+
+    # Escritura (PROD-10C2) ──────────────────────────────────────────────────
+
+    def subscribe_app(self, waba_id: str, token: str) -> bool:
+        """`POST /{WABA}/subscribed_apps` sin parámetros: suscribe la app del
+        token (la central) con su callback por defecto. Nunca envía
+        `override_callback_uri`. Idempotente en Meta. `True` solo con
+        `{"success": true}`; no prueba la suscripción: el llamador la confirma
+        con una lectura posterior."""
+        _validate_id(waba_id, _WABA_RE, 'waba_id')
+        _validate_token(token)
+        return self._request('POST', f'{waba_id}/subscribed_apps', bearer=token).get('success') is True
 
 
 # ── Verificación de recursos ──────────────────────────────────────────────────

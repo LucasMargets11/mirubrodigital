@@ -160,10 +160,15 @@ def _iso(value: dt.datetime | None) -> str | None:
 
 
 def _evidence(verification: WhatsAppResourceVerification, *, phone_number_id: str,
-              authorization: WhatsAppAuthorization, source: str) -> dict:
+              authorization: WhatsAppAuthorization, source: str | None, operation: str = 'link',
+              subscription=None) -> dict:
+    """`subscription` (10C2): la confirmación leída después de suscribir, si la hubo."""
     phone, token = verification.phone_number, verification.token
+    subscription = subscription or verification.subscription
     return {
         'version': EVIDENCE_VERSION,
+        'result': wa.EVIDENCE_VERIFIED,
+        'operation': operation,
         'verified_at': _iso(verification.verified_at),
         'source': source,
         # Ligadura: si cambia cualquiera, la evidencia deja de valer.
@@ -171,8 +176,8 @@ def _evidence(verification: WhatsAppResourceVerification, *, phone_number_id: st
         'authorization_updated_at': _iso(authorization.updated_at),
         'waba_id': verification.waba_id,
         'phone_number_id': phone_number_id,
-        'app_subscribed': verification.subscription.app_subscribed,
-        'override_callback_configured': verification.subscription.override_callback_configured,
+        'app_subscribed': subscription.app_subscribed,
+        'override_callback_configured': subscription.override_callback_configured,
         'phone': {
             'display_phone_number': phone.display_phone_number,
             'verified_name': phone.verified_name,

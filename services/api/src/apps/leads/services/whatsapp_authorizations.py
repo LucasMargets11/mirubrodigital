@@ -262,6 +262,10 @@ def channel_credential_problem(channel: AgentChannel | None, now: dt.datetime) -
 # `whatsapp_link.link_whatsapp_channel`). Vive acá para que la lectura de
 # Platform Admin y la vinculación usen la misma regla sin import circular.
 EVIDENCE_VERSION = 1
+# PROD-10C2: una reverificación con negativa definitiva confirmada reemplaza
+# la evidencia por un registro `result=rejected` (nunca vigente).
+EVIDENCE_VERIFIED = 'verified'
+EVIDENCE_REJECTED = 'rejected'
 
 
 def channel_meta_verification(channel: AgentChannel | None, now: dt.datetime | None = None) -> dict | None:
@@ -285,6 +289,7 @@ def channel_meta_verification(channel: AgentChannel | None, now: dt.datetime | N
         return None
     if (
         evidence.get('version') != EVIDENCE_VERSION
+        or evidence.get('result', EVIDENCE_VERIFIED) != EVIDENCE_VERIFIED
         or evidence.get('authorization_id') != str(authorization.pk)
         or bound_updated_at != authorization.updated_at
         or evidence.get('waba_id') != channel.waba_id
@@ -407,12 +412,25 @@ def _verification_block(channel: AgentChannel, now: dt.datetime) -> dict:
     """
     evidence = channel_meta_verification(channel, now)
     if evidence is None:
-        return {'status': 'invalidated' if channel.meta_verification else 'missing'}
+        recorded = channel.meta_verification
+        if not recorded:
+            return {'status': 'missing'}
+        # PROD-10C2: negativa definitiva de Meta en la última reverificación,
+        # mientras siga ligada a la credencial, WABA y número actuales.
+        if (
+            recorded.get('result') == EVIDENCE_REJECTED
+            and recorded.get('authorization_id') == str(channel.whatsapp_authorization_id)
+            and recorded.get('waba_id') == channel.waba_id
+            and recorded.get('phone_number_id') == channel.phone_number_id
+        ):
+            return {'status': 'rejected', 'checked_at': recorded.get('checked_at'), 'code': recorded.get('code')}
+        return {'status': 'invalidated'}
     phone = evidence.get('phone') or {}
     return {
         'status': 'valid',
         'verified_at': evidence.get('verified_at'),
         'source': evidence.get('source'),
+        'operation': evidence.get('operation', 'link'),
         'resources_verified': True,
         'waba_id': evidence.get('waba_id'),
         'phone_number_id': evidence.get('phone_number_id'),

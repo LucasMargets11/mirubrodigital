@@ -75,7 +75,9 @@ from apps.blog.admin_views import (
     AdminBlogCategoryUpdateView,
 )
 from apps.leads.receptionist_config_views import AdminClientReceptionistConfigView
-from apps.leads.whatsapp_connection_views import AdminClientWhatsAppConnectionsView
+from apps.leads.whatsapp_connection_views import (
+    AdminClientWhatsAppChannelSubscribeView, AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
+)
 
 urlpatterns = [
     # ── Auth (Phase 1.1 hardening) ───────────────────────────────────────
@@ -114,6 +116,15 @@ urlpatterns = [
     path(
         'clients/<int:business_id>/whatsapp-connections/', AdminClientWhatsAppConnectionsView.as_view(),
         name='platform-admin-client-whatsapp-connections',
+    ),
+    # PROD-10C2: reverificación y suscripción del webhook de un canal vinculado.
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/verify/',
+        AdminClientWhatsAppChannelVerifyView.as_view(), name='platform-admin-client-whatsapp-channel-verify',
+    ),
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/subscribe-webhook/',
+        AdminClientWhatsAppChannelSubscribeView.as_view(), name='platform-admin-client-whatsapp-channel-subscribe',
     ),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),
