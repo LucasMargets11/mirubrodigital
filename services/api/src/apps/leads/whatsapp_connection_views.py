@@ -13,6 +13,11 @@
   POST .../whatsapp-connections/authorizations/<authorization_id>/rotate/
        PROD-10C3A: rotación verificada contra todos los canales activos de la
        autorización. Body exacto `{access_token, reason}`.
+  POST .../whatsapp-connections/authorizations/<authorization_id>/revoke/
+  POST .../whatsapp-connections/<channel_id>/deactivate/
+       PROD-10C3B: revocación LOCAL y desactivación, body exacto `{reason}`.
+       Restrictivas y de emergencia: sin exigir pausa ni Recepcionista
+       vigente (`admin_restrictive_business`).
        PROD-10C2: reverificación y suscripción del webhook con la credencial
        guardada (`services/whatsapp_verification.py`). Solo superadmin, body
        vacío, 200 con la fila del canal.
@@ -33,18 +38,22 @@ from apps.accounts.platform_permissions import HasInternalRole, IsPlatformStaff
 
 from .models import AgentChannel
 from .services.meta_graph import MetaGraphError
-from .services.receptionist_config import admin_reception_business
+from .services.receptionist_config import admin_reception_business, admin_restrictive_business
 from .services.whatsapp_authorizations import (
     ADMIN_WHATSAPP_CONNECTIONS_CONTRACT_VERSION, WhatsAppAuthorizationError, admin_whatsapp_channel,
     admin_whatsapp_connections,
 )
 from .services.whatsapp_link import OUTCOME_LINKED, SOURCE_ASSISTED, link_whatsapp_channel
+from .services.whatsapp_restrictions import (
+    OUTCOME_DEACTIVATED, OUTCOME_REVOKED, deactivate_whatsapp_channel, revoke_business_whatsapp_authorization,
+)
 from .services.whatsapp_verification import (
     reverify_whatsapp_channel, rotate_verified_whatsapp_authorization, subscribe_whatsapp_webhook,
 )
 
 LINK_FIELDS = ('waba_id', 'phone_number_id', 'access_token', 'reason')
 ROTATE_FIELDS = ('access_token', 'reason')
+REASON_FIELDS = ('reason',)
 LINK_FIELD_MAX_LENGTH = 4096  # cota de tamaño; el servicio valida cada formato
 
 # Errores locales → (HTTP, campo). Los no listados (conflictos) son 409.
@@ -267,3 +276,76 @@ class AdminClientWhatsAppAuthorizationRotateView(APIView):
             'evaluated_at': now.isoformat(),
             'channels': [admin_whatsapp_channel(channel, now) for channel in channels],
         })
+
+
+def _rows(channels, now):
+    pks = [c.pk for c in channels]
+    rows = AgentChannel.objects.select_related('agent_instance', 'whatsapp_authorization').filter(pk__in=pks)
+    return [admin_whatsapp_channel(c, now) for c in rows.order_by('created_at', 'id')]
+
+
+class _AdminRestrictionView(APIView):
+    """PROD-10C3B: superadmin, body `{reason}`, sin llamadas a Meta ni throttle externo."""
+    http_method_names = ['post', 'options']
+    permission_classes = [IsAuthenticated, IsPlatformStaff, HasInternalRole]
+    allowed_internal_roles = ['superadmin']
+
+    def run(self, business, request, **kwargs):
+        raise NotImplementedError
+
+    def post(self, request, business_id: int, **kwargs):
+        business = admin_restrictive_business(business_id)
+        if business is None:
+            return _client_not_found()
+        body, invalid = _parse_link_body(request.data, REASON_FIELDS)
+        if invalid is not None:
+            return invalid
+        try:
+            result = self.run(business, request.user, reason=body['reason'], **kwargs)
+        except WhatsAppAuthorizationError as exc:
+            return _service_error(exc)
+        now = timezone.now()
+        return _no_store({
+            'contract_version': ADMIN_WHATSAPP_CONNECTIONS_CONTRACT_VERSION,
+            'business_id': business.pk,
+            'evaluated_at': now.isoformat(),
+            **self.describe(result),
+            'channels': _rows(result.channels, now),
+        })
+
+
+class AdminClientWhatsAppAuthorizationRevokeView(_AdminRestrictionView):
+    """POST .../whatsapp-connections/authorizations/<authorization_id>/revoke/"""
+
+    def run(self, business, actor, *, reason, authorization_id):
+        return revoke_business_whatsapp_authorization(
+            business=business, authorization_id=authorization_id, actor=actor, reason=reason,
+        )
+
+    @staticmethod
+    def describe(result) -> dict:
+        return {
+            'outcome': result.outcome,
+            'changed': result.outcome == OUTCOME_REVOKED,
+            'authorization_id': str(result.authorization.pk),
+            'revocation': {'scope': 'local', 'meta_revocation': 'not_performed'},
+        }
+
+
+class AdminClientWhatsAppChannelDeactivateView(_AdminRestrictionView):
+    """POST .../whatsapp-connections/<channel_id>/deactivate/"""
+
+    def run(self, business, actor, *, reason, channel_id):
+        return deactivate_whatsapp_channel(business=business, channel_id=channel_id, actor=actor, reason=reason)
+
+    @staticmethod
+    def describe(result) -> dict:
+        return {
+            'outcome': result.outcome,
+            'changed': result.outcome == OUTCOME_DEACTIVATED,
+            'channel_id': str(result.channels[0].pk),
+            'effects': {
+                'credential_delivery': 'blocked', 'authorization_revoked': False,
+                'meta_webhook_unsubscribed': False,
+            },
+        }

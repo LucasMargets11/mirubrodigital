@@ -76,7 +76,8 @@ from apps.blog.admin_views import (
 )
 from apps.leads.receptionist_config_views import AdminClientReceptionistConfigView
 from apps.leads.whatsapp_connection_views import (
-    AdminClientWhatsAppAuthorizationRotateView, AdminClientWhatsAppChannelSubscribeView,
+    AdminClientWhatsAppAuthorizationRevokeView, AdminClientWhatsAppAuthorizationRotateView,
+    AdminClientWhatsAppChannelDeactivateView, AdminClientWhatsAppChannelSubscribeView,
     AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
 )
 
@@ -132,6 +133,16 @@ urlpatterns = [
         'clients/<int:business_id>/whatsapp-connections/authorizations/<uuid:authorization_id>/rotate/',
         AdminClientWhatsAppAuthorizationRotateView.as_view(),
         name='platform-admin-client-whatsapp-authorization-rotate',
+    ),
+    # PROD-10C3B: revocación local y desactivación (restrictivas, de emergencia).
+    path(
+        'clients/<int:business_id>/whatsapp-connections/authorizations/<uuid:authorization_id>/revoke/',
+        AdminClientWhatsAppAuthorizationRevokeView.as_view(),
+        name='platform-admin-client-whatsapp-authorization-revoke',
+    ),
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/deactivate/',
+        AdminClientWhatsAppChannelDeactivateView.as_view(), name='platform-admin-client-whatsapp-channel-deactivate',
     ),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),

@@ -194,8 +194,11 @@ def rotate_whatsapp_authorization(
     return authorization
 
 
-def revoke_whatsapp_authorization(*, authorization_id, actor) -> WhatsAppAuthorization:
-    """Revocación LOCAL: deja de resolverse para todos sus canales. Idempotente."""
+def revoke_whatsapp_authorization(*, authorization_id, actor, reason: str | None = None) -> WhatsAppAuthorization:
+    """Revocación LOCAL: deja de resolverse para todos sus canales. Idempotente.
+
+    `reason` (PROD-10C3B): motivo del superadmin, solo en la auditoría.
+    """
     _require_admin(actor)
     with transaction.atomic():
         authorization = _locked_authorization(authorization_id)
@@ -208,6 +211,7 @@ def revoke_whatsapp_authorization(*, authorization_id, actor) -> WhatsAppAuthori
         _audit(
             'WHATSAPP_AUTHORIZATION_REVOKED', authorization=authorization, actor=actor,
             previous_status=previous_status, meta_revocation=META_REVOCATION_NOT_PERFORMED,
+            **({'reason': reason} if reason is not None else {}),
         )
     return authorization
 

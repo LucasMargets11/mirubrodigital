@@ -341,3 +341,14 @@ def admin_reception_business(business_id: int) -> Business | None:
         .exclude(status=SubscriptionV2.Status.CANCELED).exists()
     )
     return business if has_reception else None
+
+
+def admin_restrictive_business(business_id: int) -> Business | None:
+    """PROD-10C3B: cliente HQ para operaciones RESTRICTIVAS de WhatsApp
+    (revocar, desactivar), sin exigir Recepcionista vigente: deben servir de
+    emergencia aunque la suscripción esté suspendida, vencida o cancelada.
+    Solo actúan sobre recursos propios del negocio. No amplía vincular,
+    rotar, reverificar, suscribir ni habilitar, que siguen con
+    `admin_reception_business`.
+    """
+    return Business.objects.filter(pk=business_id, parent__isnull=True).first()
