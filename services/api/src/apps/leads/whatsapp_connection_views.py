@@ -10,6 +10,9 @@
        200 repetición equivalente.
   POST .../whatsapp-connections/<channel_id>/verify/
   POST .../whatsapp-connections/<channel_id>/subscribe-webhook/
+  POST .../whatsapp-connections/authorizations/<authorization_id>/rotate/
+       PROD-10C3A: rotación verificada contra todos los canales activos de la
+       autorización. Body exacto `{access_token, reason}`.
        PROD-10C2: reverificación y suscripción del webhook con la credencial
        guardada (`services/whatsapp_verification.py`). Solo superadmin, body
        vacío, 200 con la fila del canal.
@@ -36,9 +39,12 @@ from .services.whatsapp_authorizations import (
     admin_whatsapp_connections,
 )
 from .services.whatsapp_link import OUTCOME_LINKED, SOURCE_ASSISTED, link_whatsapp_channel
-from .services.whatsapp_verification import reverify_whatsapp_channel, subscribe_whatsapp_webhook
+from .services.whatsapp_verification import (
+    reverify_whatsapp_channel, rotate_verified_whatsapp_authorization, subscribe_whatsapp_webhook,
+)
 
 LINK_FIELDS = ('waba_id', 'phone_number_id', 'access_token', 'reason')
+ROTATE_FIELDS = ('access_token', 'reason')
 LINK_FIELD_MAX_LENGTH = 4096  # cota de tamaño; el servicio valida cada formato
 
 # Errores locales → (HTTP, campo). Los no listados (conflictos) son 409.
@@ -53,6 +59,7 @@ LOCAL_ERRORS = {
     'whatsapp_authorization_expired': (422, 'access_token'),
     # PROD-10C2
     'channel_not_found': (404, None),
+    'authorization_not_found': (404, None),
     'webhook_subscription_unconfirmed': (502, None),
     'webhook_subscribed_not_recorded': (502, None),
 }
@@ -96,18 +103,18 @@ def _client_not_found() -> Response:
     return _error(404, 'client_not_found', 'Cliente no encontrado.')
 
 
-def _parse_link_body(data) -> tuple[dict | None, Response | None]:
-    """Body exacto: solo los cuatro campos, todos texto. Los errores nunca repiten valores."""
+def _parse_link_body(data, fields=LINK_FIELDS) -> tuple[dict | None, Response | None]:
+    """Body exacto: solo `fields`, todos texto. Los errores nunca repiten valores."""
     if not isinstance(data, dict):
         return None, _error(400, 'invalid_request', 'El cuerpo debe ser un objeto JSON.')
-    unexpected = sorted(set(data) - set(LINK_FIELDS))
+    unexpected = sorted(set(data) - set(fields))
     if unexpected:
         return None, _error(400, 'unexpected_fields', f'Campos no admitidos: {", ".join(unexpected)}.', unexpected[0])
-    for field in LINK_FIELDS:
+    for field in fields:
         value = data.get(field)
         if not isinstance(value, str) or not value or len(value) > LINK_FIELD_MAX_LENGTH:
             return None, _error(400, 'invalid_field', 'Campo requerido o inválido.', field)
-    return {field: data[field] for field in LINK_FIELDS}, None
+    return {field: data[field] for field in fields}, None
 
 
 def _service_error(exc, *, with_fields: bool = True) -> Response:
@@ -223,3 +230,40 @@ class AdminClientWhatsAppChannelVerifyView(_AdminChannelOperationView):
 class AdminClientWhatsAppChannelSubscribeView(_AdminChannelOperationView):
     """POST .../whatsapp-connections/<channel_id>/subscribe-webhook/"""
     operation = staticmethod(subscribe_whatsapp_webhook)
+
+
+class AdminClientWhatsAppAuthorizationRotateView(APIView):
+    """POST .../whatsapp-connections/authorizations/<authorization_id>/rotate/ (PROD-10C3A)."""
+    http_method_names = ['post', 'options']
+    permission_classes = [IsAuthenticated, IsPlatformStaff, HasInternalRole]
+    allowed_internal_roles = ['superadmin']
+    throttle_classes = [WhatsAppLinkThrottle]
+    link_throttle_scope = 'admin_whatsapp_link'
+
+    def post(self, request, business_id: int, authorization_id):
+        business = admin_reception_business(business_id)
+        if business is None:
+            return _client_not_found()
+        body, invalid = _parse_link_body(request.data, ROTATE_FIELDS)
+        if invalid is not None:
+            return invalid
+        try:
+            result = rotate_verified_whatsapp_authorization(
+                business=business, authorization_id=authorization_id, token=body['access_token'],
+                actor=request.user, reason=body['reason'],
+            )
+        except (WhatsAppAuthorizationError, MetaGraphError) as exc:
+            return _service_error(exc)
+        now = timezone.now()
+        channels = AgentChannel.objects.select_related('agent_instance', 'whatsapp_authorization').filter(
+            pk__in=[c.pk for c in result.channels],
+        ).order_by('created_at', 'id')
+        return _no_store({
+            'contract_version': ADMIN_WHATSAPP_CONNECTIONS_CONTRACT_VERSION,
+            'business_id': business.pk,
+            'outcome': result.outcome,
+            'authorization_id': str(result.authorization.pk),
+            'automatic_attention_enabled': result.automatic_attention_enabled,
+            'evaluated_at': now.isoformat(),
+            'channels': [admin_whatsapp_channel(channel, now) for channel in channels],
+        })

@@ -76,7 +76,8 @@ from apps.blog.admin_views import (
 )
 from apps.leads.receptionist_config_views import AdminClientReceptionistConfigView
 from apps.leads.whatsapp_connection_views import (
-    AdminClientWhatsAppChannelSubscribeView, AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
+    AdminClientWhatsAppAuthorizationRotateView, AdminClientWhatsAppChannelSubscribeView,
+    AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
 )
 
 urlpatterns = [
@@ -125,6 +126,12 @@ urlpatterns = [
     path(
         'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/subscribe-webhook/',
         AdminClientWhatsAppChannelSubscribeView.as_view(), name='platform-admin-client-whatsapp-channel-subscribe',
+    ),
+    # PROD-10C3A: rotación verificada de una autorización del cliente.
+    path(
+        'clients/<int:business_id>/whatsapp-connections/authorizations/<uuid:authorization_id>/rotate/',
+        AdminClientWhatsAppAuthorizationRotateView.as_view(),
+        name='platform-admin-client-whatsapp-authorization-rotate',
     ),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),

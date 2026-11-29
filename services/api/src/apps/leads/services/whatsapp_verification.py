@@ -307,3 +307,121 @@ def subscribe_whatsapp_webhook(*, business: Business, channel_id, actor, session
         raise _fail(
             'webhook_subscribed_not_recorded', 'Meta confirmó la suscripción pero no se registró; reverificar.',
         ) from None
+
+
+# ── PROD-10C3A: rotación verificada ──────────────────────────────────────────
+
+OPERATION_ROTATE = 'rotate'
+OUTCOME_ROTATED = 'rotated'
+
+
+@dataclass(frozen=True)
+class WhatsAppAuthorizationRotation:
+    """Resultado sin secretos."""
+    authorization: WhatsAppAuthorization
+    channels: tuple[AgentChannel, ...]
+    outcome: str
+    automatic_attention_enabled: bool
+
+
+def _rotation_channels(authorization: WhatsAppAuthorization, *, lock: bool = False) -> list[AgentChannel]:
+    qs = AgentChannel.objects.filter(whatsapp_authorization=authorization, is_active=True)
+    if lock:
+        qs = qs.select_for_update(of=('self',))
+    return list(qs.select_related('agent_instance').order_by('created_at', 'id'))
+
+
+def _channel_key(channels) -> tuple:
+    return tuple(sorted((str(c.pk), c.business_id, c.waba_id, c.phone_number_id) for c in channels))
+
+
+def rotate_verified_whatsapp_authorization(
+    *, business: Business, authorization_id, token: str, actor, reason: str, session=None,
+) -> WhatsAppAuthorizationRotation:
+    """Reemplaza el token de una autorización del comercio tras verificarlo en
+    Meta contra TODOS sus canales activos.
+
+    Mismo `authorization_id` (reutiliza `rotate_whatsapp_authorization`): los
+    canales, instancias, conversaciones e historial no cambian. Recupera
+    autorizaciones vencidas o inválidas; nunca reactiva revocadas. Exige la
+    atención automática pausada. Ante cualquier falla de Meta (definitiva,
+    transitoria o en un solo canal) la credencial anterior queda intacta.
+    """
+    wl._require_superadmin(actor)
+    reason = wl._clean_reason(reason)
+    wa._validate_token(token)
+    business = wl._eligible_business(business)
+    # Solo autorizaciones propias del comercio: las de plataforma (sin dueño) no
+    # se encuentran por esta vía, y las de otro negocio tampoco.
+    authorization = WhatsAppAuthorization.objects.filter(pk=authorization_id, owner_business=business).first()
+    if authorization is None:
+        raise _fail('authorization_not_found', 'Autorización inexistente para este cliente.')
+    if authorization.status == WhatsAppAuthorization.Status.REVOKED:
+        raise _fail('whatsapp_authorization_revoked', 'Autorización revocada: no se rota ni se reactiva.')
+    channels = _rotation_channels(authorization)
+    if not channels:
+        raise _fail('authorization_without_active_channels', 'La autorización no tiene canales activos que verificar.')
+    if any(not c.waba_id for c in channels):
+        raise _fail('whatsapp_waba_missing', 'Un canal de la autorización no tiene WABA asociada.')
+    if wl._attention_enabled(business):
+        raise _fail(*wl._PAUSE_REQUIRED)
+    snapshot_updated_at, snapshot_channels = authorization.updated_at, _channel_key(channels)
+
+    # Meta, sin transacción: el token nuevo debe servir para CADA canal.
+    verifications = {}
+    for channel in channels:
+        verification = mg.verify_whatsapp_resources(
+            token=token, waba_id=channel.waba_id, phone_number_id=channel.phone_number_id, session=session,
+        )
+        wl._require_cloud_api(verification)
+        verifications[channel.pk] = verification
+    expiries = [e for e in (wl._effective_expiry(v) for v in verifications.values()) if e is not None]
+    expires_at = min(expiries) if expiries else None
+
+    with transaction.atomic():
+        Business.objects.select_for_update(no_key=True).filter(pk=business.pk).first()
+        business = wl._eligible_business(business)
+        if wl._attention_enabled(business, lock=True):
+            raise _fail(*wl._PAUSE_REQUIRED)
+        locked = wa._locked_authorization(authorization.pk)
+        current = _rotation_channels(locked, lock=True)
+        if (
+            locked.owner_business_id != business.pk
+            or locked.status == WhatsAppAuthorization.Status.REVOKED
+            or locked.updated_at != snapshot_updated_at
+            or _channel_key(current) != snapshot_channels
+        ):
+            raise _fail('channel_changed_concurrently', 'La autorización o sus canales cambiaron; reintentar.')
+        previous_status, previous_expiry = locked.status, locked.expires_at
+        if expires_at is not None and expires_at <= timezone.now():
+            raise _fail('whatsapp_authorization_expired', 'El token nuevo venció durante la verificación.')
+        rotated = wa.rotate_whatsapp_authorization(
+            authorization_id=locked.pk, token=token, actor=actor, expires_at=expires_at,
+        )
+        del token
+        for channel in current:
+            previous = channel.meta_verification if isinstance(channel.meta_verification, dict) else {}
+            source = previous.get('source') if previous.get('source') in wl.LINK_SOURCES else None
+            channel.meta_verification = wl._evidence(
+                verifications[channel.pk], phone_number_id=channel.phone_number_id, authorization=rotated,
+                source=source, operation=OPERATION_ROTATE,
+            )
+            channel.save(update_fields=['meta_verification'])
+            channel.whatsapp_authorization = rotated
+        record_platform_action(
+            action='WHATSAPP_AUTHORIZATION_ROTATION_VERIFIED', actor=actor, business=business,
+            entity_type='whatsapp_authorization', entity_id=str(rotated.pk),
+            details={
+                'reason': reason, 'operation': OPERATION_ROTATE,
+                'channel_ids': [str(c.pk) for c in current], 'waba_ids': sorted({c.waba_id for c in current}),
+                'previous_status': previous_status, 'expires_at_before': wl._iso(previous_expiry),
+                'expires_at': wl._iso(rotated.expires_at), 'verified_channels': len(current),
+                'meta_revocation': wa.META_REVOCATION_NOT_PERFORMED, 'automatic_attention_enabled': False,
+                'legal_ownership_verified': False,
+            },
+        )
+    logger.info('whatsapp_rotation ok business_id=%s authorization_id=%s channels=%s',
+                business.pk, rotated.pk, len(current))
+    return WhatsAppAuthorizationRotation(
+        authorization=rotated, channels=tuple(current), outcome=OUTCOME_ROTATED, automatic_attention_enabled=False,
+    )
