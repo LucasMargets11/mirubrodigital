@@ -125,6 +125,7 @@ type Manage = {
     channels: AdminWhatsAppChannel[];
     busy: boolean;
     setBusy: (busy: boolean) => void;
+    restrictiveOnly: boolean;
 };
 
 function ChannelItem({ channel, manage }: { channel: AdminWhatsAppChannel; manage: Manage | null }) {
@@ -174,15 +175,23 @@ function ChannelItem({ channel, manage }: { channel: AdminWhatsAppChannel; manag
                     attention={manage.attention}
                     disabled={manage.busy}
                     onBusyChange={manage.setBusy}
+                    restrictiveOnly={manage.restrictiveOnly}
                 />
             ) : null}
         </li>
     );
 }
 
-function Body({ data, manage }: { data: AdminWhatsAppConnections; manage: Omit<Manage, 'channels'> | null }) {
+function Body({ data, manage }: { data: AdminWhatsAppConnections; manage: Omit<Manage, 'channels' | 'restrictiveOnly'> | null }) {
+    const restrictiveOnly = data.access_scope === 'restrictive_only';
     return (
         <div className="space-y-4">
+            {restrictiveOnly ? (
+                <p role="status" className="rounded-md bg-amber-50 p-3 text-sm text-amber-800">
+                    Acceso de emergencia: este cliente no tiene Recepcionista IA con acceso comercial vigente. Solo se
+                    permiten operaciones restrictivas (desactivar canales y revocar autorizaciones).
+                </p>
+            ) : null}
             <p className="text-xs text-slate-500">
                 Estado local registrado en Mi Rubro, evaluado el {date(data.evaluated_at)}.{' '}
                 {data.external_verification.performed
@@ -200,7 +209,7 @@ function Body({ data, manage }: { data: AdminWhatsAppConnections; manage: Omit<M
                         <ChannelItem
                             key={channel.id}
                             channel={channel}
-                            manage={manage ? { ...manage, channels: data.channels } : null}
+                            manage={manage ? { ...manage, channels: data.channels, restrictiveOnly } : null}
                         />
                     ))}
                 </ul>
@@ -221,6 +230,11 @@ type SectionProps = {
     businessName?: string;
     /** Atención automática según la configuración ya leída por el bloque. */
     attention?: AttentionState;
+    /**
+     * PROD-10D3: montaje de emergencia (cliente sin Recepcionista vigente). Sin
+     * conexiones accesibles (404) no se muestra nada; cualquier otro error sí.
+     */
+    emergency?: boolean;
 };
 
 /**
@@ -229,12 +243,15 @@ type SectionProps = {
  * a consultar. Vincular (superadmin) usa el POST de PROD-10C1.
  */
 export function AdminWhatsAppConnectionsSection({
-    businessId, canLink = false, businessName = '', attention = 'unknown',
+    businessId, canLink = false, businessName = '', attention = 'unknown', emergency = false,
 }: SectionProps) {
     const query = useAdminWhatsAppConnections(businessId);
     // PROD-10D2: una operación administrativa a la vez en toda la sección.
     const [busy, setBusy] = useState(false);
     const manage = canLink ? { businessId, businessName, attention, busy, setBusy } : null;
+
+    const restrictiveOnly = query.data?.access_scope === 'restrictive_only';
+    if (emergency && (query.isLoading || (query.error instanceof ApiError && query.error.status === 404))) return null;
 
     let body: React.ReactNode;
     if (query.isLoading) body = <LoadingState message="Cargando conexiones…" className="py-8" />;
@@ -248,7 +265,7 @@ export function AdminWhatsAppConnectionsSection({
             description="Canales y autorizaciones registrados en Mi Rubro, con la última verificación observada en Meta."
             actions={(
                 <div className="flex flex-wrap items-start gap-2">
-                {canLink ? (
+                {canLink && !restrictiveOnly && !emergency ? (
                     <AdminWhatsAppLink
                         key={businessId}
                         businessId={businessId}

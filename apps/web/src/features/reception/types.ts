@@ -318,10 +318,40 @@ export type AdminWhatsAppRotationResponse = {
     channels: AdminWhatsAppChannel[];
 };
 
+/** PROD-10C3B — Revocación local (terminal) de una autorización. */
+export type AdminWhatsAppRevokeResponse = {
+    contract_version: number;
+    business_id: number;
+    evaluated_at: string;
+    outcome: 'revoked' | 'already_revoked' | string;
+    changed: boolean;
+    authorization_id: string;
+    revocation: { scope: 'local' | string; meta_revocation: string };
+    channels: AdminWhatsAppChannel[];
+};
+
+/** PROD-10C3B — Desactivación de un canal. */
+export type AdminWhatsAppDeactivateResponse = {
+    contract_version: number;
+    business_id: number;
+    evaluated_at: string;
+    outcome: 'deactivated' | 'already_inactive' | string;
+    changed: boolean;
+    channel_id: string;
+    effects: { credential_delivery: string; authorization_revoked: boolean; meta_webhook_unsubscribed: boolean };
+    channels: AdminWhatsAppChannel[];
+};
+
 export type AdminWhatsAppConnections = {
     contract_version: number;
     business_id: number;
     evaluated_at: string;
+    /**
+     * PROD-10D3 (aditivo). `restrictive_only`: Recepcionista sin acceso
+     * comercial vigente, lectura de emergencia solo para revocar/desactivar.
+     * Ausente = respuesta anterior (acceso completo).
+     */
+    access_scope?: 'full' | 'restrictive_only' | string;
     channels: AdminWhatsAppChannel[];
     external_verification: { performed: boolean; meta_connectivity: string; detail: string };
 };

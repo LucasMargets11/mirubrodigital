@@ -3,7 +3,8 @@ import { apiGet, apiPost } from '@/lib/api/client';
 import type {
     AIUsageSummary, AdminAIUsageOverview, AdminSubscriptionExtension, AdminSubscriptionExtensionResponse,
     AdminWhatsAppChannelOperationResponse, AdminWhatsAppConnections, AdminWhatsAppLinkBody, AdminWhatsAppLinkResponse,
-    AdminWhatsAppRotationBody, AdminWhatsAppRotationResponse, OperationalMetrics,
+    AdminWhatsAppDeactivateResponse, AdminWhatsAppRevokeResponse, AdminWhatsAppRotationBody,
+    AdminWhatsAppRotationResponse, OperationalMetrics,
 } from './types';
 
 /** Consumo comercial de IA del negocio activo (403 `ai_service_not_contracted` sin fuente IA). */
@@ -75,5 +76,19 @@ export function subscribeAdminWhatsAppWebhook(businessId: number, channelId: str
 export function rotateAdminWhatsAppAuthorization(businessId: number, authorizationId: string, body: AdminWhatsAppRotationBody) {
     return apiPost<AdminWhatsAppRotationResponse>(
         `${connectionsPath(businessId)}/authorizations/${encodeURIComponent(authorizationId)}/rotate/`, body,
+    );
+}
+
+/** PROD-10D3 — Revocación LOCAL y terminal (PROD-10C3B). Body exacto `{reason}`. */
+export function revokeAdminWhatsAppAuthorization(businessId: number, authorizationId: string, reason: string) {
+    return apiPost<AdminWhatsAppRevokeResponse>(
+        `${connectionsPath(businessId)}/authorizations/${encodeURIComponent(authorizationId)}/revoke/`, { reason },
+    );
+}
+
+/** PROD-10D3 — Desactivación de un canal (PROD-10C3B). Body exacto `{reason}`. */
+export function deactivateAdminWhatsAppChannel(businessId: number, channelId: string, reason: string) {
+    return apiPost<AdminWhatsAppDeactivateResponse>(
+        `${connectionsPath(businessId)}/${encodeURIComponent(channelId)}/deactivate/`, { reason },
     );
 }

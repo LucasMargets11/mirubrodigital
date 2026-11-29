@@ -162,16 +162,18 @@ describe('Disponibilidad de acciones', () => {
         ] } });
         render(<ClienteDetailContent client={client()} canLinkWhatsApp />);
         const names = async (phone: string) => within(await item(phone)).queryAllByRole('button').map((b) => b.textContent);
-        expect(await names(PHONE)).toEqual(['Verificar en Meta', 'Suscribir webhook', 'Rotar credencial']);
+        // PROD-10D3 suma las restrictivas (desactivar / revocar), disponibles también con credencial inválida o vencida.
+        const RESTRICT = ['Desactivar canal', 'Revocar autorización'];
+        expect(await names(PHONE)).toEqual(['Verificar en Meta', 'Suscribir webhook', 'Rotar credencial', ...RESTRICT]);
         for (const phone of ['2001', '2002']) {
-            expect(await names(phone)).toEqual(['Rotar credencial']);
+            expect(await names(phone)).toEqual(['Rotar credencial', ...RESTRICT]);
             expect(within(await item(phone)).getByText(/rotala para recuperarla/)).toBeInTheDocument();
         }
-        expect(await names('2003')).toEqual([]);
-        expect(await names('2004')).toEqual([]);
+        expect(await names('2003')).toEqual(['Desactivar canal']); // revocada: terminal
+        expect(await names('2004')).toEqual(['Desactivar canal']); // plataforma: no se revoca desde acá
         expect(within(await item('2004')).getByText(/Autorización de plataforma/)).toBeInTheDocument();
-        expect(await names('2005')).toEqual([]);
-        expect(await names('2006')).toEqual(['Verificar en Meta', 'Rotar credencial']);
+        expect(await names('2005')).toEqual(['Revocar autorización']); // canal ya desactivado
+        expect(await names('2006')).toEqual(['Verificar en Meta', 'Rotar credencial', ...RESTRICT]);
     });
 });
 

@@ -4,12 +4,14 @@ import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
 import {
-    CredentialFields, validateCredential, whatsAppFailure, type CredentialValues, type FieldErrors,
+    CredentialFields, ReasonField, validateCredential, validateReason, whatsAppFailure, type CredentialValues,
+    type FieldErrors,
 } from '@/components/admin/whatsapp-admin-shared';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import {
-    rotateAdminWhatsAppAuthorization, subscribeAdminWhatsAppWebhook, verifyAdminWhatsAppChannel,
+    deactivateAdminWhatsAppChannel, revokeAdminWhatsAppAuthorization, rotateAdminWhatsAppAuthorization,
+    subscribeAdminWhatsAppWebhook, verifyAdminWhatsAppChannel,
 } from '@/features/reception/api';
 import { adminWhatsAppConnectionsKey } from '@/features/reception/hooks';
 import type { AttentionState } from '@/features/reception/receptionist-config-form';
@@ -27,21 +29,30 @@ type Props = {
     /** Otra operación de la sección en curso: una a la vez. */
     disabled: boolean;
     onBusyChange: (busy: boolean) => void;
+    /** PROD-10D3: acceso de emergencia (`access_scope: restrictive_only`): solo revocar y desactivar. */
+    restrictiveOnly?: boolean;
 };
+
+type Kind = 'verify' | 'subscribe' | 'rotate' | 'revoke' | 'deactivate';
 
 const EMPTY: CredentialValues = { access_token: '', reason: '' };
 const NOT_REAL = 'No confirma que el número reciba mensajes ni que el agente responda.';
 
-/** Qué ofrece cada canal. Guía visual: el backend (10C2/10C3A) decide. */
-export function channelActions(channel: AdminWhatsAppChannel) {
+/** Qué ofrece cada canal. Guía visual: el backend (10C2/10C3A/10C3B) decide. */
+export function channelActions(channel: AdminWhatsAppChannel, restrictiveOnly = false) {
     const auth = channel.authorization;
     const own = !!auth && auth.kind === 'business';
     const usable = own && auth.status === 'active' && !auth.expired;
+    const maintain = !restrictiveOnly;
     return {
-        verify: channel.is_active && usable,
-        subscribe: channel.is_active && usable && channel.agent_instance.is_enabled,
-        rotate: channel.is_active && own && auth.status !== 'revoked',
-        recoverable: channel.is_active && own && auth.status !== 'revoked' && (auth.status === 'invalid' || auth.expired),
+        verify: maintain && channel.is_active && usable,
+        subscribe: maintain && channel.is_active && usable && channel.agent_instance.is_enabled,
+        rotate: maintain && channel.is_active && own && auth.status !== 'revoked',
+        recoverable: maintain && channel.is_active && own && auth.status !== 'revoked'
+            && (auth.status === 'invalid' || auth.expired),
+        // Restrictivas (10C3B): también con la autorización inválida o vencida.
+        revoke: own && auth.status !== 'revoked',
+        deactivate: channel.is_active,
         platform: !!auth && auth.kind === 'platform',
     };
 }
@@ -68,23 +79,25 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
  * nunca toca el estado visible de otro cliente.
  */
 export function AdminWhatsAppChannelActions({
-    businessId, businessName, channel, channels, attention, disabled, onBusyChange,
+    businessId, businessName, channel, channels, attention, disabled, onBusyChange, restrictiveOnly = false,
 }: Props) {
     const queryClient = useQueryClient();
-    const allowed = channelActions(channel);
+    const allowed = channelActions(channel, restrictiveOnly);
     const auth = channel.authorization;
-    const [pending, setPending] = useState<'verify' | 'subscribe' | 'rotate' | null>(null);
+    const [pending, setPending] = useState<Kind | null>(null);
     const pendingRef = useRef(false);
     const [notice, setNotice] = useState<Notice>(null);
-    const [modal, setModal] = useState<'subscribe' | 'rotate' | null>(null);
+    const [modal, setModal] = useState<Exclude<Kind, 'verify'> | null>(null);
     const [values, setValues] = useState(EMPTY);
+    const [reason, setReason] = useState('');
+    const [reasonError, setReasonError] = useState<string | undefined>(undefined);
     const [errors, setErrors] = useState<FieldErrors>({});
     const [modalError, setModalError] = useState<string | null>(null);
 
     const sharing = auth ? channels.filter((c) => c.authorization?.id === auth.id) : [];
     const waba = channel.waba_id ?? 'Sin WABA';
 
-    const run = async <T,>(kind: 'verify' | 'subscribe' | 'rotate', call: () => Promise<T>) => {
+    const run = async <T,>(kind: Kind, call: () => Promise<T>) => {
         if (pendingRef.current) return null;
         pendingRef.current = true;
         setPending(kind);
@@ -120,7 +133,52 @@ export function AdminWhatsAppChannelActions({
         setModal(null);
         setValues(EMPTY);
         setErrors({});
+        setReason('');
+        setReasonError(undefined);
         setModalError(null);
+    };
+
+    const openModal = (kind: Exclude<Kind, 'verify'>) => {
+        setNotice(null);
+        setValues(EMPTY);
+        setErrors({});
+        setReason('');
+        setReasonError(undefined);
+        setModalError(null);
+        setModal(kind);
+    };
+
+    /** Revocar / desactivar (10C3B): body exacto `{reason}`, sin exigir la pausa. */
+    const restrict = async (kind: 'revoke' | 'deactivate') => {
+        if (pendingRef.current) return;
+        const found = validateReason(reason);
+        setReasonError(found);
+        setModalError(null);
+        if (found || (kind === 'revoke' && !auth)) return;
+        const trimmed = reason.trim();
+        const result = await run(kind, () => (kind === 'revoke'
+            ? revokeAdminWhatsAppAuthorization(businessId, auth!.id, trimmed)
+            : deactivateAdminWhatsAppChannel(businessId, channel.id, trimmed)));
+        if (!result) return;
+        if (result.ok) {
+            setModal(null);
+            setReason('');
+            const outcome = result.value.outcome;
+            const count = result.value.channels.length;
+            const texts: Record<string, string> = {
+                revoked: `Autorización revocada localmente: ${count} ${count === 1 ? 'canal deja' : 'canales dejan'} de `
+                    + 'recibir la credencial. El token sigue válido en Meta hasta que se revoque allí.',
+                already_revoked: 'La autorización ya estaba revocada: no se cambió nada.',
+                deactivated: `Canal ${channel.phone_number_id} desactivado: deja de recibir la credencial. `
+                    + 'La autorización y el webhook no se tocaron.',
+                already_inactive: 'El canal ya estaba desactivado: no se cambió nada.',
+            };
+            setNotice({ tone: 'success', text: texts[outcome] ?? 'Operación registrada.' });
+        } else {
+            const failure = whatsAppFailure(result.error);
+            setModalError(failure.text);
+            if (failure.fields?.reason) setReasonError(failure.fields.reason);
+        }
     };
 
     const subscribe = async () => {
@@ -166,11 +224,13 @@ export function AdminWhatsAppChannelActions({
         }
     };
 
-    if (!allowed.verify && !allowed.subscribe && !allowed.rotate) {
-        return allowed.platform ? (
-            <p className="text-xs text-slate-500">Autorización de plataforma: no se opera desde Platform Admin.</p>
-        ) : null;
-    }
+    const any = allowed.verify || allowed.subscribe || allowed.rotate || allowed.revoke || allowed.deactivate;
+    const platformNote = allowed.platform ? (
+        <p className="text-xs text-slate-500">
+            Autorización de plataforma: no se verifica, rota ni revoca desde Platform Admin.
+        </p>
+    ) : null;
+    if (!any) return platformNote;
 
     const attentionWarning = attention === 'enabled' ? (
         <p role="alert" className="mt-3 rounded-md bg-amber-50 p-3 text-sm text-amber-800">
@@ -188,18 +248,27 @@ export function AdminWhatsAppChannelActions({
                     </Button>
                 ) : null}
                 {allowed.subscribe ? (
-                    <Button type="button" size="sm" variant="outline" disabled={disabled}
-                        onClick={() => { setNotice(null); setModalError(null); setModal('subscribe'); }}>
+                    <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => openModal('subscribe')}>
                         Suscribir webhook
                     </Button>
                 ) : null}
                 {allowed.rotate ? (
-                    <Button type="button" size="sm" variant="outline" disabled={disabled}
-                        onClick={() => { setNotice(null); setValues(EMPTY); setErrors({}); setModalError(null); setModal('rotate'); }}>
+                    <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => openModal('rotate')}>
                         Rotar credencial
                     </Button>
                 ) : null}
+                {allowed.deactivate ? (
+                    <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => openModal('deactivate')}>
+                        Desactivar canal
+                    </Button>
+                ) : null}
+                {allowed.revoke ? (
+                    <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => openModal('revoke')}>
+                        Revocar autorización
+                    </Button>
+                ) : null}
             </div>
+            {platformNote}
             {allowed.recoverable ? (
                 <p className="text-xs text-amber-800">Credencial inválida o vencida: rotala para recuperarla.</p>
             ) : null}
@@ -285,6 +354,77 @@ export function AdminWhatsAppChannelActions({
                             setErrors((prev) => ({ ...prev, [field]: undefined }));
                         }}
                     />
+                </fieldset>
+                {modalError ? <p role="alert" className="mt-3 text-sm text-rose-700">{modalError}</p> : null}
+            </Modal>
+
+            <Modal
+                open={modal === 'deactivate'}
+                title="Desactivar canal"
+                eyebrow={null}
+                onClose={closeModal}
+                footer={
+                    <div className="flex justify-end gap-2">
+                        <Button type="button" variant="outline" disabled={pending !== null} onClick={closeModal}>Cancelar</Button>
+                        <Button type="button" disabled={pending !== null} onClick={() => restrict('deactivate')}>
+                            {pending === 'deactivate' ? 'Desactivando…' : 'Desactivar canal'}
+                        </Button>
+                    </div>
+                }
+            >
+                <dl className="grid gap-2 sm:grid-cols-3">
+                    <Detail label="Comercio">{businessName}</Detail>
+                    <Detail label="Phone Number ID"><span className="font-mono">{channel.phone_number_id}</span></Detail>
+                    <Detail label="WABA ID"><span className="font-mono">{waba}</span></Detail>
+                </dl>
+                <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-700">
+                    <li>El canal deja de recibir la credencial; los demás canales no cambian.</li>
+                    <li>Se conserva todo el historial. No revoca la autorización, aunque sea compartida.</li>
+                    <li>No desuscribe el webhook en Meta.</li>
+                    <li>El número <strong>no podrá volver a vincularse</strong> con el alta normal.</li>
+                </ul>
+                <fieldset disabled={pending !== null} className="mt-4">
+                    <ReasonField prefix="whatsapp-deactivate" value={reason} error={reasonError}
+                        onChange={(value) => { setReason(value); setReasonError(undefined); }} />
+                </fieldset>
+                {modalError ? <p role="alert" className="mt-3 text-sm text-rose-700">{modalError}</p> : null}
+            </Modal>
+
+            <Modal
+                open={modal === 'revoke'}
+                title="Revocar autorización"
+                eyebrow={null}
+                onClose={closeModal}
+                footer={
+                    <div className="flex justify-end gap-2">
+                        <Button type="button" variant="outline" disabled={pending !== null} onClick={closeModal}>Cancelar</Button>
+                        <Button type="button" disabled={pending !== null} onClick={() => restrict('revoke')}>
+                            {pending === 'revoke' ? 'Revocando…' : 'Revocar autorización'}
+                        </Button>
+                    </div>
+                }
+            >
+                <dl className="grid gap-2 sm:grid-cols-2">
+                    <Detail label="Comercio">{businessName}</Detail>
+                    <Detail label="Autorización"><span className="font-mono">{auth?.id}</span></Detail>
+                </dl>
+                <p className="mt-3 text-sm text-slate-700">Todos los canales que la usan dejan de recibir la credencial:</p>
+                <ul className="mt-2 space-y-1 text-sm">
+                    {sharing.map((c) => (
+                        <li key={c.id} className="font-mono text-slate-700">
+                            {c.phone_number_id} · WABA {c.waba_id ?? 'sin dato'}
+                            <span className="font-sans text-xs text-slate-500">{c.is_active ? '' : ' · desactivado'}</span>
+                        </li>
+                    ))}
+                </ul>
+                <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-700">
+                    <li>Es <strong>terminal</strong>: la autorización no se puede rotar ni reactivar después.</li>
+                    <li>Es <strong>local</strong>: no revoca el token en Meta. Revocalo allí para cortarlo del todo.</li>
+                    <li>Se conservan la autorización, los canales y el historial.</li>
+                </ul>
+                <fieldset disabled={pending !== null} className="mt-4">
+                    <ReasonField prefix="whatsapp-revoke" value={reason} error={reasonError}
+                        onChange={(value) => { setReason(value); setReasonError(undefined); }} />
                 </fieldset>
                 {modalError ? <p role="alert" className="mt-3 text-sm text-rose-700">{modalError}</p> : null}
             </Modal>

@@ -102,14 +102,20 @@ export function whatsAppFailure(error: unknown, texts: FailureTexts = {}): Failu
     return { text: texts.fallback ?? 'No se pudo completar la operación. No se cambió nada.' };
 }
 
+export function validateReason(value: string, missingReason = 'Indicá el motivo.'): string | undefined {
+    const reason = value.trim();
+    if (!reason) return missingReason;
+    if (reason.length > REASON_MAX) return `Máximo ${REASON_MAX} caracteres.`;
+    return undefined;
+}
+
 export function validateCredential(values: CredentialValues, missingReason = 'Indicá el motivo.'): FieldErrors {
     const result: FieldErrors = {};
     if (!TOKEN_PATTERN.test(values.access_token)) {
         result.access_token = 'Pegá el token completo: sin espacios, al menos 20 caracteres.';
     }
-    const reason = values.reason.trim();
-    if (!reason) result.reason = missingReason;
-    else if (reason.length > REASON_MAX) result.reason = `Máximo ${REASON_MAX} caracteres.`;
+    const reason = validateReason(values.reason, missingReason);
+    if (reason) result.reason = reason;
     return result;
 }
 
@@ -124,6 +130,24 @@ export function describedBy(id: string, error?: string) {
     return error ? { 'aria-describedby': `${id}-error`, 'aria-invalid': true } : {};
 }
 
+/** Motivo obligatorio (1 a 255), compartido por todas las operaciones con auditoría. */
+export function ReasonField({ prefix, value, error, onChange }: {
+    prefix: string;
+    value: string;
+    error?: string;
+    onChange: (value: string) => void;
+}) {
+    const id = `${prefix}-reason`;
+    return (
+        <div>
+            <label htmlFor={id} className={LABEL_CLASS}>Motivo</label>
+            <textarea id={id} className={INPUT_CLASS} rows={2} maxLength={REASON_MAX + 50} value={value}
+                onChange={(e) => onChange(e.target.value)} {...describedBy(id, error)} />
+            <FieldMessage id={id} error={error} />
+        </div>
+    );
+}
+
 /** Token (`password`, sin autocompletado) y motivo. El valor nunca sale del estado del llamador. */
 export function CredentialFields({ prefix, values, errors, onChange }: {
     prefix: string;
@@ -132,7 +156,6 @@ export function CredentialFields({ prefix, values, errors, onChange }: {
     onChange: (field: 'access_token' | 'reason', value: string) => void;
 }) {
     const token = `${prefix}-access_token`;
-    const reason = `${prefix}-reason`;
     return (
         <>
             <div>
@@ -142,12 +165,8 @@ export function CredentialFields({ prefix, values, errors, onChange }: {
                     {...describedBy(token, errors.access_token)} />
                 <FieldMessage id={token} error={errors.access_token} />
             </div>
-            <div>
-                <label htmlFor={reason} className={LABEL_CLASS}>Motivo</label>
-                <textarea id={reason} className={INPUT_CLASS} rows={2} maxLength={REASON_MAX + 50} value={values.reason}
-                    onChange={(e) => onChange('reason', e.target.value)} {...describedBy(reason, errors.reason)} />
-                <FieldMessage id={reason} error={errors.reason} />
-            </div>
+            <ReasonField prefix={prefix} value={values.reason} error={errors.reason}
+                onChange={(value) => onChange('reason', value)} />
         </>
     );
 }

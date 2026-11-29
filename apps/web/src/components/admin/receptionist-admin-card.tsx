@@ -64,13 +64,27 @@ function ReceptionistAdminSections({
     // Sin Recepcionista no cancelada (principal o adicional): solo la incorporación
     // (PROD-09E, superadmin). Tras el alta la query se invalida y aparece el bloque.
     if (query.isError && isClientWithoutReception(query.error)) {
-        return canAddReception ? (
-            <AddReceptionServiceSection
-                businessId={businessId}
-                businessName={`${businessName} (ID ${businessId})`}
-                clientStatus={clientStatus}
-            />
-        ) : null;
+        return (
+            <>
+                {canAddReception ? (
+                    <AddReceptionServiceSection
+                        businessId={businessId}
+                        businessName={`${businessName} (ID ${businessId})`}
+                        clientStatus={clientStatus}
+                    />
+                ) : null}
+                {/* PROD-10D3: acceso de emergencia (superadmin) a conexiones de un cliente sin
+                    Recepcionista vigente, solo para revocar/desactivar. Sin conexiones: nada. */}
+                {canLinkWhatsApp ? (
+                    <AdminWhatsAppConnectionsSection
+                        businessId={businessId}
+                        canLink
+                        businessName={`${businessName} (ID ${businessId})`}
+                        emergency
+                    />
+                ) : null}
+            </>
+        );
     }
 
     return (
