@@ -1,8 +1,8 @@
-# PROD-10E2C — Registro controlado del número de prueba (procedimiento)
+# PROD-10E2C — Registro controlado del número de prueba
 
 Fecha: 2026-11-30. Rama `feat/recepcionista`. Bot sin cambios (`de7e932`).
 
-**Estado: preparado, NO ejecutado.** Se ejecutaron solo lecturas: verificaciones previas con GET. El `POST /register` espera la autorización explícita del administrador.
+**Estado: registro ejecutado una única vez por el administrador, con éxito, y validado después solo por lectura** (secciones 6 a 8). No hubo reintentos.
 
 No se modificaron:
 - código funcional, `.env` ni credenciales;
@@ -123,6 +123,81 @@ En todos los escenarios la salida sin fugas incluye el PIN.
 - `platform_type = CLOUD_API`, con lo que `link_rule_10c1_passes` pasa a `true`;
 - `health_status` de PHONE_NUMBER distinto de `BLOCKED`.
 
-## 6. HEAD
+## 6. Resultado del registro (reportado por el administrador)
+
+Una única ejecución con `--ejecutar`:
+
+```json
+{"register": {"ok": true, "success": true},
+ "after": {"status": "CONNECTED", "platform_type": "CLOUD_API", "is_pin_enabled": false, "last_onboarded_time": "ausente"}}
+```
+
+## 7. Validación posterior (solo GET; diagnósticos de 10E2A y 10E2B reutilizados)
+
+Se volvieron a ejecutar los mismos diagnósticos, con las mismas protecciones. No hubo POST, el registro no se repitió y no se tocaron credenciales, pagos ni webhooks.
+
+| Verificación | Antes del registro (10E2B) | Ahora |
+|---|---|---|
+| `status` | `PENDING` | **`CONNECTED`** ✅ |
+| `platform_type` / `host_platform` | `NOT_APPLICABLE` | **`CLOUD_API`** / **`CLOUD_API`** ✅ |
+| `throughput.level` | `NOT_APPLICABLE` | `STANDARD` |
+| `messaging_limit_tier` | no informado | `TIER_250` |
+| `quality_rating` | `UNKNOWN` | `GREEN` |
+| **141000** (número no vinculado) | presente | **resuelto: ya no aparece** ✅ |
+| `is_pin_enabled` | `false` | `false` (ver la nota) |
+| `last_onboarded_time` | ausente | ausente |
+| Token | `SYSTEM_USER` válido, app central, permisos de WhatsApp | sin cambios ✅ |
+| Pertenencia a la WABA | 1 número, coincide | sin cambios ✅ |
+| **Regla 10C1** (`verify_whatsapp_resources`) | `link_rule_10c1_passes: false` | **`link_rule_10c1_passes: true`** ✅ |
+| `subscribed_apps` | 1 app: la de primera parte de Meta; central no suscrita; sin override | **sin cambios**: la app central sigue **sin** suscribir |
+
+**Estado de salud por entidad (ahora):**
+
+| Entidad | Estado | Códigos |
+|---|---|---|
+| PHONE_NUMBER | **AVAILABLE** (antes BLOCKED) | 138024: SIP sin habilitar; solo afecta llamadas |
+| WABA | **BLOCKED** | **141006 persiste**: error del método de pago. Según Meta, bloquea las conversaciones **iniciadas por el negocio** |
+| BUSINESS | LIMITED | 141010: empresa no verificada |
+| APP | AVAILABLE | 138025: SIP sin servidor; solo afecta llamadas |
+| **Global** | **BLOCKED** | Por la WABA |
+
+**Nota sobre el PIN y la fecha de alta:**
+- Meta sigue informando `is_pin_enabled: false` y no devuelve `last_onboarded_time`.
+- La documentación dice que, sin verificación en dos pasos activa, el PIN enviado al registrar pasa a ser el nuevo PIN. Lo observado no lo refleja, y la diferencia **no se puede resolver por lectura**.
+- Conviene igualmente conservar el PIN usado en el gestor de contraseñas. También conviene revisar en WhatsApp Manager si figura la verificación en dos pasos. Si no figura, activarla desde ahí es una decisión aparte.
+- La ausencia de `last_onboarded_time` no afecta ni a Mi Rubro ni a la regla 10C1.
+
+## 8. Decisión
+
+### 8.1 Vinculación desde Platform Admin: **GO técnico**
+
+- Del lado de Meta se cumple todo lo que verifica la vinculación:
+  - token de usuario del sistema válido, de la app central, con alcance sobre la WABA;
+  - el número pertenece a la WABA;
+  - `platform_type = CLOUD_API`, con lo que la regla 10C1 pasa.
+- Mi Rubro no requiere cambios de código.
+- **Precondiciones de Mi Rubro** en el entorno donde se vincule (10C1, 10E1):
+  - el cliente tiene Recepcionista vigente;
+  - la atención automática está pausada;
+  - el número no tiene historia en Mi Rubro;
+  - `WHATSAPP_APP_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_GRAPH_VERSION` y `WHATSAPP_LINK_AGENT_INSTANCE_ID` están configurados en ese entorno;
+  - opera un superadmin.
+- **Inmediatamente después de vincular,** hay que suscribir la app central con el flujo explícito de 10C2. Hoy no está suscrita y el panel no la suscribe solo.
+
+### 8.2 Mensajería operativa: **NO-GO**
+
+1. **Mensajes iniciados por el negocio (plantillas, recordatorios):** bloqueados mientras persista el 141006 en la WABA (método de pago).
+2. **Recepción de mensajes entrantes en Mi Rubro y el bot:** no ocurre hasta suscribir la app central (10C2) y confirmar que el callback de la app apunta al entorno correcto. Este diagnóstico ve el callback solo como «presente».
+3. **Respuestas dentro de la ventana de 24 horas iniciada por el cliente:**
+   - El número figura como AVAILABLE y la descripción de Meta limita el bloqueo de pago a las conversaciones iniciadas por el negocio.
+   - **No está verificado:** no se envió ni se recibió ningún mensaje, por alcance.
+4. **Verificación de empresa (141010):** limita, pero no bloquea, las pruebas.
+
+**Criterio de GO operativo:**
+- WABA distinta de `BLOCKED`, con el método de pago corregido;
+- app central suscrita (10C2);
+- una prueba controlada de entrada y respuesta dentro de la ventana de 24 horas, como slice propio y autorizado.
+
+## 9. HEAD
 
 HEAD final: el commit de este reporte en `origin/feat/recepcionista`.
