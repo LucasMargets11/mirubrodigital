@@ -55,9 +55,9 @@ El transporte del bot usa el módulo `https` de Node, sin `rejectUnauthorized` n
   ```
   docker run -d --name e4a-caddy --network e4a-internal --network-alias mirubro-api.e4a.internal -v <Caddyfile>:/etc/caddy/Caddyfile:ro -v e4a-caddy-data:/data -v e4a-caddy-config:/config caddy:2-alpine
   ```
-- **Bot:**
+- **Bot** (corregido en 10E4A.2: solo el `root.crt` público, nunca el volumen de Caddy con sus claves privadas):
   ```
-  docker run --network e4a-internal --env-file <worktree>/.env -e NODE_EXTRA_CA_CERTS=/caddy-data/caddy/pki/authorities/local/root.crt -v e4a-caddy-data:/caddy-data:ro -v bot-e4a-build:/work:ro -w /work node:20 node dist/main
+  docker run --network e4a-internal --env-file <worktree>/.env -e NODE_EXTRA_CA_CERTS=/etc/mirubro-ca/root.crt -v <mirubro-local-e3a>/bot-e4a/caddy/root.crt:/etc/mirubro-ca/root.crt:ro -v bot-e4a-build:/work:ro -w /work node:20 node dist/main
   ```
 
 ## 5. HEAD
