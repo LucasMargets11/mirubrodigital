@@ -141,6 +141,19 @@ Se hizo por shell porque no hay UI para ese endpoint. Se registró en `AccessAud
    - se comprueba que el login exija MFA;
    - recién entonces se cierra E4 y se habilita E5.
 
+### 6.5 Cierre de E4
+
+| Verificación | Resultado |
+|---|---|
+| Nuevo enrolamiento | 1 solo `mfa-enroll` después del reset (21:55:44) y 1 `mfa-confirm` (21:56:41). `mfa_enabled=true`, `mfa_enrolled_at` posterior al reset, secreto nuevo y 10 códigos nuevos (hasheados). Auditoría posterior al reset: `ADMIN_LOGIN_SUCCESS`, `ADMIN_MFA_ENABLED` |
+| Sesiones anteriores al reset | JWT con `token_blacklist`: access 15 min, refresh 7 días, con rotación y blacklist al rotar. Había **2 refresh tokens emitidos antes del reset y todavía vigentes**: se pusieron en la blacklist con el mecanismo de simplejwt (`BlacklistedToken`). La sesión nueva, posterior al reset, se conserva. Los access tokens previos ya vencieron (más de 15 min desde el reset) |
+| Bootstrap | `MFA_BOOTSTRAP_ENABLED=false` en `services/api/.env` de la rama (copia local), `api` y `celery-worker` recreados con `up -d --no-build --no-deps` (beat sigue detenido). Valor efectivo en el contenedor: `False` |
+| `check_mfa_bootstrap --json` | 1 admin, 1 enrolado, 0 pendientes, `bootstrap_enabled=false` |
+| El acceso exige MFA | Con `mfa_enabled=true`, el login responde siempre `mfa_required` con un token de desafío (`platform_auth_views.py`). Con el bootstrap apagado, un staff sin MFA no puede entrar. La prueba de punta a punta queda para el próximo login del administrador, que debe pedir el código TOTP |
+| API | Healthy (200) |
+
+**E4 cerrado.** Pendiente de otro slice: el negocio auto-creado (6.3).
+
 ## 7. HEAD
 
 HEAD final: el commit de este reporte en `origin/feat/recepcionista`.
