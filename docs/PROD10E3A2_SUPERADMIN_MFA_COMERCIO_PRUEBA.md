@@ -92,6 +92,55 @@ Con la auditoría de solo lectura de 10E3A (`db_audit_10e3a.py`) sobre la red ai
 | E5 | **Pendiente**: el catálogo está listo; falta el alta y la configuración desde Platform Admin |
 | W1, B-1…B-6 | Sin cambios (fuera de alcance) |
 
-## 6. HEAD
+## 6. Seguimiento del enrolamiento MFA
+
+### 6.1 Estado encontrado
+
+Los access logs de la API registran, en orden:
+1. 2 logins;
+2. **1 único** `mfa-enroll` (21:34:07);
+3. 1 `mfa-confirm` (21:38:55, 200).
+
+`AccountProfile.mfa_enabled=true`.
+
+- Como hubo **un solo** enroll, el secreto TOTP y los códigos de recuperación que mostró la pantalla de enrolamiento **eran los activos**: no habían sido invalidados.
+- Ni el secreto, ni la URI `otpauth`, ni los códigos aparecen en los logs de la API, la web o Celery (búsqueda por patrón; solo conteos).
+
+### 6.2 Regeneración (entorno aislado)
+
+Se aplicó **el mismo cambio de estado que el endpoint existente `mfa-disable`**:
+- `mfa_enabled=false`;
+- secreto cifrado, códigos de recuperación y `mfa_enrolled_at` en `null`.
+
+Se hizo por shell porque no hay UI para ese endpoint. Se registró en `AccessAuditLog` como `ADMIN_MFA_DISABLED`, con `actor_type=SYSTEM` y el motivo en los detalles.
+
+- **Con esto, el secreto y los códigos anteriores quedan invalidados.**
+- El bootstrap **sigue habilitado** solo para permitir el nuevo enrolamiento.
+
+### 6.3 Negocio «e3a-superadmin@example.com HQ»
+
+| Dato | Valor |
+|---|---|
+| Creado | 21:39:19, 24 s después del `mfa-confirm`, durante la primera carga de Platform Admin |
+| Origen | `GET /api/v1/auth/me/` (endpoint del panel comercial), llamado por la web con la sesión del superadmin. `MeView` ejecuta `_ensure_membership`, que crea `"<email> HQ"` (`status=onboarding`) y una **membresía `owner`** para **cualquier** usuario autenticado sin membresía, **sin excluir al staff de plataforma** |
+| Estado | Negocio id 6, HQ, `onboarding`, **sin suscripciones**: sin acceso comercial |
+
+- **Es un comportamiento preexistente del código, no de la preparación:** el superadmin se creó sin membresías y la membresía la generó la web al iniciar sesión.
+- Se repetirá con cualquier staff nuevo que abra Platform Admin.
+- **No se eliminó nada.**
+- **Corrección propuesta (código funcional, otro slice):** excluir a `is_platform_staff` en `_ensure_membership`/`MeView`, o evitar que la web de Platform Admin llame a `/api/v1/auth/me/`. Decidir aparte si se archiva o elimina el negocio 6 del entorno aislado.
+
+### 6.4 Pasos del administrador
+
+1. En la app autenticadora, **borrar la entrada anterior** de Mi Rubro (e3a).
+2. Cerrar sesión e ingresar de nuevo en `http://localhost:3010/admin/login`. El bootstrap pide **configurar MFA otra vez**, con un secreto y códigos nuevos.
+3. Escanear el QR nuevo, confirmar el código y guardar los **códigos nuevos** solo en el gestor de contraseñas, sin capturas ni copias.
+4. Avisar. Después:
+   - se verifica `mfa_enabled=true` y que haya **un solo** enroll nuevo;
+   - se pone `MFA_BOOTSTRAP_ENABLED=false` y se recrea la API;
+   - se comprueba que el login exija MFA;
+   - recién entonces se cierra E4 y se habilita E5.
+
+## 7. HEAD
 
 HEAD final: el commit de este reporte en `origin/feat/recepcionista`.
