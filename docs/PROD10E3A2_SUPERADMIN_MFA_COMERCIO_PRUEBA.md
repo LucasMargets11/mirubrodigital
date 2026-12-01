@@ -154,6 +154,49 @@ Se hizo por shell porque no hay UI para ese endpoint. Se registró en `AccessAud
 
 **E4 cerrado.** Pendiente de otro slice: el negocio auto-creado (6.3).
 
-## 7. HEAD
+## 7. Cierre de E5
+
+### 7.1 Cambio de entorno
+
+- `AI_USAGE_METERING_ENABLED=true` **solo** en `services/api/.env` de la rama (la copia local del entorno aislado). El `.env` del checkout principal no cambió (sha256).
+- `api` y `celery-worker` recreados con `up -d --no-build --no-deps`. El entrypoint aplicó el migrate seguro (sin pendientes) y pasaron los post-checks.
+- La API responde 200. `celery-beat` **sigue detenido**.
+
+### 7.2 Auditoría del comercio (solo lectura, servicios de dominio reutilizados)
+
+Se ejecutó dentro del contenedor `api` del proyecto aislado, que tiene `generated/pricing.json`, en una transacción `READ ONLY`. También se volvió a correr la auditoría de 10E3A.
+
+| Verificación | Resultado |
+|---|---|
+| Comercio | id 7, «Recepcionista Prueba E3A», HQ, `status=trialing`. `admin_reception_business` lo resuelve |
+| Suscripción | 1 `reception`, `usage_tier=reception_300`, `status=trialing` (bonificada, vigente), período del 2026-11-30 al 2026-12-31 |
+| Turnos | **0** suscripciones `appointments` |
+| Fuente de consumo (`resolve_ai_source`) | `source=reception`, la suscripción anterior, `eligible=True`, `policy_configured=True`, sin motivo de bloqueo y con un único candidato (sin ambigüedad) |
+| Cuota (`read_ai_usage_admission`, con metering activo) | `included=300`, `used=0`, `remaining=300`, `can_start_new_session=true`, `blocked_reason=null`, sin excedente (`max_total_sessions=300`). El panel ya no debería mostrar `metering_disabled` |
+| Owner y membresía | 1 membresía, rol `owner`, email de dominio `example.com`, usuario activo, sin otras membresías, **no** es staff de plataforma. Todavía sin contraseña propia: alta con vinculación de propietario (02F4); no afecta la vinculación |
+| Configuración del agente | `ReceptionistConfig` existe, `status=ready`, versión 6 |
+| Atención automática | `automatic_attention_enabled=false` |
+| WhatsApp | **0 canales y 0 autorizaciones** del comercio. Número y WABA de prueba sin historia en Mi Rubro |
+| Superadmin | 1, con MFA, bootstrap `false`, **no** es miembro del comercio de prueba |
+| Plataforma | 0 migraciones pendientes. Instancia del agente y HMAC del bot coherentes con `WHATSAPP_LINK_AGENT_INSTANCE_ID` |
+
+**E5 cerrado.**
+
+## 8. Decisión: PROD-10E3B (vincular desde Platform Admin)
+
+**GO.** Se cumplen todas las condiciones de 10C1 y 10E3A en el entorno aislado:
+- rama `feat/recepcionista` sin migraciones pendientes;
+- superadmin con MFA;
+- cliente HQ con Recepcionista vigente, configuración lista y atención pausada;
+- número sin historia;
+- instancia compartida configurada;
+- recursos de Meta verificados en 10E2C (`CONNECTED`/`CLOUD_API`).
+
+Pendiente fuera de 10E3B, sin bloquear la vinculación:
+- el negocio auto-creado del superadmin (6.3);
+- W1;
+- B-1…B-6: bot, túnel y pago de la WABA. Son necesarios para la suscripción de 10C2 y la mensajería.
+
+## 9. HEAD
 
 HEAD final: el commit de este reporte en `origin/feat/recepcionista`.
