@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.models import AccessAuditLog
 from apps.accounts.platform_audit import record_platform_action
 from apps.business.models import Business
 
@@ -348,10 +349,14 @@ def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id:
     except WhatsAppAuthorizationError as exc:
         if exc.code == 'channel_not_active':
             raise errors.channel_disabled()
+        # PROD-12D: el agente pidió operar un canal activo de su instancia y
+        # Mi Rubro se lo negó: queda visible en Platform Admin.
+        record_credential_refusal(channel, exc.code)
         raise errors.AgentApiError(403, exc.code, 'Credencial de WhatsApp no disponible para este canal.')
     except AgentSecretEncryptionError:
         # Sin el mensaje de la excepción ni valores: solo el canal.
         logger.error('agent_whatsapp_credential_undecryptable channel_id=%s', channel.pk)
+        record_credential_refusal(channel, CREDENTIAL_UNDECRYPTABLE)
         raise errors.unavailable()
     resolved = credential.channel
     # Contraste entre las dos lecturas: el canal no cambió de instancia,
@@ -370,6 +375,131 @@ def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id:
         'access_token': credential.access_token,
         'expires_at': credential.expires_at.isoformat() if credential.expires_at else None,
     }
+
+
+# ── PROD-12D: rechazos de credencial que el agente recibió ───────────────────
+
+CREDENTIAL_REFUSAL_ACTION = 'WHATSAPP_CREDENTIAL_REFUSED'
+# El token guardado no se pudo descifrar (el agente lo trata como transitorio).
+CREDENTIAL_UNDECRYPTABLE = 'credential_undecryptable'
+# Como mucho un registro por canal y código en esta ventana: el agente pide la
+# credencial en cada webhook, lote y envío.
+CREDENTIAL_REFUSAL_DEDUP = dt.timedelta(minutes=15)
+# Cuánto hacia atrás los muestra Platform Admin.
+CREDENTIAL_REFUSAL_LOOKBACK = dt.timedelta(days=7)
+# Aviso anticipado de vencimiento.
+AUTHORIZATION_EXPIRY_WARNING = dt.timedelta(days=7)
+
+
+def record_credential_refusal(channel: AgentChannel, code: str) -> bool:
+    """Registra que Mi Rubro negó al agente la credencial de un canal activo.
+
+    Diagnóstico, no control: nunca cambia la respuesta al agente ni el estado
+    del canal, y si no se puede escribir solo se loguea. Auditoría existente
+    (`AccessAuditLog`, actor de sistema) con metadatos técnicos: canal,
+    número, autorización y código; nunca el token, el paciente ni mensajes.
+    Se deduplica por canal y código en `CREDENTIAL_REFUSAL_DEDUP`.
+    """
+    now = timezone.now()
+    try:
+        with transaction.atomic():
+            recent = AccessAuditLog.objects.filter(
+                action=CREDENTIAL_REFUSAL_ACTION, entity_type='agent_channel', entity_id=str(channel.pk),
+                details__code=code, created_at__gte=now - CREDENTIAL_REFUSAL_DEDUP,
+            ).exists()
+            if recent:
+                return False
+            AccessAuditLog.objects.create(
+                action=CREDENTIAL_REFUSAL_ACTION, actor=None, actor_type=AccessAuditLog.ActorType.SYSTEM,
+                business_id=channel.business_id, entity_type='agent_channel', entity_id=str(channel.pk),
+                details={
+                    'code': code,
+                    'phone_number_id': channel.phone_number_id,
+                    'authorization_id': (
+                        str(channel.whatsapp_authorization_id) if channel.whatsapp_authorization_id else None
+                    ),
+                    'agent_instance_id': str(channel.agent_instance_id),
+                },
+            )
+        logger.warning(
+            'agent_whatsapp_credential_refused channel_id=%s business_id=%s code=%s',
+            channel.pk, channel.business_id, code,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - el diagnóstico nunca rompe la respuesta
+        # Solo el tipo: el mensaje de la excepción puede traer valores.
+        logger.error(
+            'agent_whatsapp_credential_refusal_not_recorded channel_id=%s code=%s error=%s',
+            channel.pk, code, type(exc).__name__,
+        )
+        return False
+
+
+def _refusal_applies(channel: AgentChannel, row: dict) -> bool:
+    """Un rechazo cuenta solo para la credencial actual del canal.
+
+    Una rotación, revocación o invalidación toca `updated_at`, y vincular otra
+    autorización cambia el id: lo anterior queda en la auditoría, no acá.
+    """
+    authorization = channel.whatsapp_authorization
+    current = str(authorization.pk) if authorization else None
+    if (row['details'] or {}).get('authorization_id') != current:
+        return False
+    return authorization is None or row['created_at'] >= authorization.updated_at
+
+
+def _refusal_block(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {'last_refused_at': _iso(row['created_at']), 'code': (row['details'] or {}).get('code')}
+
+
+def credential_refusals_by_channel(business: Business, channels, now: dt.datetime) -> dict[str, dict | None]:
+    """Último rechazo vigente de cada canal (`None` si no hay). Una consulta."""
+    ids = {str(channel.pk) for channel in channels}
+    rows = (
+        AccessAuditLog.objects.filter(
+            action=CREDENTIAL_REFUSAL_ACTION, business=business, entity_type='agent_channel',
+            entity_id__in=ids, created_at__gte=now - CREDENTIAL_REFUSAL_LOOKBACK,
+        )
+        .order_by('-created_at', '-id')
+        .values('entity_id', 'created_at', 'details')
+    )
+    latest: dict[str, dict | None] = {channel_id: None for channel_id in ids}
+    by_id = {str(channel.pk): channel for channel in channels}
+    for row in rows:
+        channel_id = row['entity_id']
+        if latest.get(channel_id) is None and _refusal_applies(by_id[channel_id], row):
+            latest[channel_id] = _refusal_block(row)
+    return latest
+
+
+def channel_attention(channel: AgentChannel, local_status: str, verification: dict,
+                      refusal: dict | None, now: dt.datetime) -> dict:
+    """PROD-12D: si la conexión requiere intervención y por qué (códigos).
+
+    Un canal desactivado no la requiere (se desactivó a propósito). En uno
+    activo: cualquier estado local que impide entregar la credencial, la
+    instancia deshabilitada, una negativa de Meta vigente, rechazos recientes
+    al agente o una autorización que vence pronto.
+    """
+    if not channel.is_active:
+        return {'required': False, 'reasons': []}
+    reasons = []
+    if local_status != 'credential_ready':
+        reasons.append(local_status)
+    if verification.get('status') == 'rejected':
+        reasons.append('meta_verification_rejected')
+    if refusal is not None:
+        reasons.append('agent_requests_refused')
+    authorization = channel.whatsapp_authorization
+    if (
+        authorization is not None and authorization.expires_at is not None
+        and not _is_expired(authorization, now)
+        and authorization.expires_at <= now + AUTHORIZATION_EXPIRY_WARNING
+    ):
+        reasons.append('authorization_expiring_soon')
+    return {'required': bool(reasons), 'reasons': reasons}
 
 
 # ── PROD-08E1: estado local de conexiones para Platform Admin ────────────────
@@ -447,16 +577,24 @@ def _verification_block(channel: AgentChannel, now: dt.datetime) -> dict:
     }
 
 
-def admin_whatsapp_channel(channel: AgentChannel, now: dt.datetime) -> dict:
+_UNSET = object()
+
+
+def admin_whatsapp_channel(channel: AgentChannel, now: dt.datetime, refusal=_UNSET) -> dict:
     """Fila de un canal para Platform Admin (GET 08E1 y respuesta del POST 10C1).
 
     Requiere `agent_instance` y `whatsapp_authorization` cargados. Sin
-    escrituras, descifrado ni llamadas a Meta.
+    escrituras, descifrado ni llamadas a Meta. `refusal`: el último rechazo
+    vigente ya calculado por el listado; si falta, se consulta para este canal.
     """
     instance = channel.agent_instance
     problem = channel_credential_problem(channel, now)
     if problem is None and not instance.is_enabled:
         problem = 'agent_instance_disabled'
+    if refusal is _UNSET:
+        refusal = credential_refusals_by_channel(channel.business_id, [channel], now)[str(channel.pk)]
+    local_status = problem or 'credential_ready'
+    verification = _verification_block(channel, now)
     return {
         'id': str(channel.pk),
         'provider': channel.provider,
@@ -473,8 +611,12 @@ def admin_whatsapp_channel(channel: AgentChannel, now: dt.datetime) -> dict:
         },
         'authorization': _authorization_block(channel, now),
         # `credential_ready`: Mi Rubro entregaría al agente la credencial guardada.
-        'local_status': problem or 'credential_ready',
-        'meta_verification': _verification_block(channel, now),
+        'local_status': local_status,
+        'meta_verification': verification,
+        # PROD-12D (aditivos): último rechazo de credencial al agente para la
+        # credencial actual (7 días) y si la conexión requiere intervención.
+        'credential_refusals': refusal,
+        'attention': channel_attention(channel, local_status, verification, refusal, now),
     }
 
 
@@ -488,16 +630,17 @@ def admin_whatsapp_connections(business: Business) -> dict:
     la última observación registrada al vincular, no una consulta actual.
     """
     now = timezone.now()
-    channels = (
+    channels = list(
         AgentChannel.objects.filter(business=business)
         .select_related('agent_instance', 'whatsapp_authorization')
         .order_by('-is_active', '-created_at', 'id')
     )
+    refusals = credential_refusals_by_channel(business, channels, now)
     return {
         'contract_version': ADMIN_WHATSAPP_CONNECTIONS_CONTRACT_VERSION,
         'business_id': business.pk,
         'evaluated_at': now.isoformat(),
-        'channels': [admin_whatsapp_channel(channel, now) for channel in channels],
+        'channels': [admin_whatsapp_channel(channel, now, refusals[str(channel.pk)]) for channel in channels],
         'external_verification': {
             'performed': False,
             'meta_connectivity': 'unknown',

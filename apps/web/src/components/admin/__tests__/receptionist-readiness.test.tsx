@@ -239,6 +239,35 @@ describe('Platform Admin — Preparación del agente', () => {
         await expectRow(card, 'Instancia asignada y habilitada', 'Bloqueada', /Agente, deshabilitada/);
     });
 
+    it('PROD-12D: credencial vigente degradada por rechazos al agente, negativa de Meta o vencimiento próximo', async () => {
+        const cases: Array<[Partial<AdminWhatsAppChannel>, string, RegExp]> = [
+            [{
+                credential_refusals: { last_refused_at: '2026-12-03T12:00:00+00:00', code: 'credential_undecryptable' },
+                attention: { required: true, reasons: ['agent_requests_refused', 'meta_verification_rejected'] },
+            }, 'Bloqueada', /Mi Rubro rechazó la credencial al agente \(credential_undecryptable\)/],
+            [{ attention: { required: true, reasons: ['meta_verification_rejected'] } }, 'Bloqueada', /Meta rechazó la última verificación/],
+            [{ attention: { required: true, reasons: ['authorization_expiring_soon'] } }, 'Pendiente', /Vence pronto.*: rotar la credencial antes/],
+            [{ attention: { required: false, reasons: [] } }, 'Verificación parcial', /no verificada con Meta/],
+        ];
+        for (const [overrides, state, detail] of cases) {
+            serve(routes(7, { connections: connections([channel('666', overrides)]) }));
+            const { unmount } = render(<ClienteDetailContent client={client()} />);
+            const card = await readiness();
+            await expectRow(card, 'Autorización local vigente', state, detail);
+            unmount();
+        }
+    });
+
+    it('PROD-12D: un estado local bloqueante no se reemplaza por los motivos de intervención', async () => {
+        serve(routes(7, { connections: connections([channel('777', {
+            local_status: 'whatsapp_authorization_revoked',
+            attention: { required: true, reasons: ['whatsapp_authorization_revoked', 'agent_requests_refused'] },
+        })]) }));
+        render(<ClienteDetailContent client={client()} />);
+        const card = await readiness();
+        await expectRow(card, 'Autorización local vigente', 'Bloqueada', /Autorización revocada/);
+    });
+
     it('datos parciales, errores y valores desconocidos', async () => {
         serve({
             ...routes(7, {

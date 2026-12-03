@@ -304,4 +304,38 @@ describe('Platform Admin — Conexiones WhatsApp', () => {
         expect(screen.queryByRole('heading', { name: 'Conexiones WhatsApp' })).not.toBeInTheDocument();
         expect(getPaths()).not.toContain(connectionsPath(7));
     });
+
+    it('PROD-12D: conexión que requiere intervención, con rechazos al agente y vencimiento', async () => {
+        serve(routesFor(7, connections([
+            channel('8001', {
+                local_status: 'whatsapp_authorization_revoked',
+                credential_refusals: { last_refused_at: '2026-12-03T12:00:00+00:00', code: 'whatsapp_authorization_revoked' },
+                attention: { required: true, reasons: ['whatsapp_authorization_revoked', 'agent_requests_refused'] },
+            }),
+            channel('8002', {
+                attention: { required: true, reasons: ['authorization_expiring_soon', 'meta_verification_rejected', 'nuevo'] },
+            }),
+            channel('8003', { attention: { required: false, reasons: [] } }),
+            channel('8004'),
+        ])));
+        render(<ClienteDetailContent client={client()} />);
+        const card = await section();
+        const items = await within(card).findAllByRole('listitem');
+        expect(items).toHaveLength(4);
+
+        const revoked = within(items[0]).getByRole('alert');
+        expect(revoked).toHaveTextContent('Requiere intervención');
+        expect(revoked).toHaveTextContent('Autorización revocada');
+        expect(revoked).toHaveTextContent(/El agente pidió la credencial y Mi Rubro la rechazó \(último: .+ · whatsapp_authorization_revoked\)/);
+        expect(revoked).toHaveTextContent('no se guardan ni se recuperan después');
+
+        const soon = within(items[1]).getByRole('alert');
+        expect(soon).toHaveTextContent(/La autorización vence el .+: rotala antes de esa fecha\./);
+        expect(soon).toHaveTextContent('Meta rechazó la última verificación del canal.');
+        expect(soon).toHaveTextContent('Motivo no reconocido (nuevo)');
+
+        // Sin intervención requerida o sin el dato (contrato anterior): nada.
+        expect(within(items[2]).queryByRole('alert')).not.toBeInTheDocument();
+        expect(within(items[3]).queryByRole('alert')).not.toBeInTheDocument();
+    });
 });

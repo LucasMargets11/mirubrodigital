@@ -19,6 +19,7 @@ import type {
 } from '@/features/reception/types';
 import type { AdminMember } from '@/lib/admin/types';
 import { ApiError } from '@/lib/api/client';
+import { formatDateTimeAR } from '@/lib/dates';
 
 /**
  * PROD-09B — «Preparación del agente»: resumen DERIVADO de lo que el bloque
@@ -161,6 +162,33 @@ const AUTH_FROM_LOCAL_STATUS: Record<string, { state: ReadinessState; detail: st
     whatsapp_authorization_expired: { state: 'blocked', detail: 'Autorización vencida.' },
 };
 
+/**
+ * PROD-12D: con la credencial vigente en Mi Rubro, los motivos de
+ * intervención del backend (`attention.reasons`) la degradan: rechazos al
+ * agente o negativa de Meta = bloqueada; vencimiento próximo = pendiente.
+ */
+function authorizationReadiness(channel: AdminWhatsAppChannel): { state: ReadinessState; detail: string } {
+    const base = AUTH_FROM_LOCAL_STATUS[channel.local_status]
+        ?? { state: 'unknown' as const, detail: `Estado no reconocido (${channel.local_status}).` };
+    if (base.state !== 'partial') return base;
+    const reasons = channel.attention?.reasons ?? [];
+    if (reasons.includes('agent_requests_refused')) {
+        const code = channel.credential_refusals?.code;
+        return { state: 'blocked', detail: `Mi Rubro rechazó la credencial al agente${code ? ` (${code})` : ''}.` };
+    }
+    if (reasons.includes('meta_verification_rejected')) {
+        return { state: 'blocked', detail: 'Meta rechazó la última verificación del canal.' };
+    }
+    if (reasons.includes('authorization_expiring_soon')) {
+        const expires = channel.authorization?.expires_at;
+        return {
+            state: 'pending',
+            detail: `Vence pronto${expires ? ` (${formatDateTimeAR(expires)})` : ''}: rotar la credencial antes.`,
+        };
+    }
+    return base;
+}
+
 function channelRows(query: QueryLike<AdminWhatsAppConnections>): { rows: Row[]; note: string | null } {
     const labels = {
         channel: 'Canal WhatsApp activo',
@@ -186,8 +214,7 @@ function channelRows(query: QueryLike<AdminWhatsAppConnections>): { rows: Row[];
             note: null,
         };
     }
-    const auth = AUTH_FROM_LOCAL_STATUS[channel.local_status]
-        ?? { state: 'unknown' as const, detail: `Estado no reconocido (${channel.local_status}).` };
+    const auth = authorizationReadiness(channel);
     const instance = channel.agent_instance;
     return {
         rows: [

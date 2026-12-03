@@ -109,6 +109,37 @@ function Evidence({ evidence }: { evidence: WhatsAppMetaVerification | undefined
     );
 }
 
+/**
+ * PROD-12D — Si la conexión requiere intervención (`attention`, regla del
+ * backend) y por qué. Sin el dato (contrato anterior) no se muestra nada.
+ */
+function attentionReason(code: string, channel: AdminWhatsAppChannel): string {
+    if (code === 'agent_requests_refused') {
+        const refusal = channel.credential_refusals;
+        return (
+            'El agente pidió la credencial y Mi Rubro la rechazó'
+            + (refusal ? ` (último: ${date(refusal.last_refused_at)}${refusal.code ? ` · ${refusal.code}` : ''})` : '')
+            + '. Los mensajes que llegan mientras tanto no se guardan ni se recuperan después.'
+        );
+    }
+    if (code === 'meta_verification_rejected') return 'Meta rechazó la última verificación del canal.';
+    if (code === 'authorization_expiring_soon') {
+        return `La autorización vence el ${date(channel.authorization?.expires_at)}: rotala antes de esa fecha.`;
+    }
+    return LOCAL_STATUS[code]?.label ?? `Motivo no reconocido (${code})`;
+}
+
+function Intervention({ channel }: { channel: AdminWhatsAppChannel }) {
+    const attention = channel.attention;
+    if (!attention?.required) return null;
+    return (
+        <div role="alert" className="space-y-1 rounded-md bg-red-50 p-3 text-sm text-red-800">
+            <p className="font-medium">Requiere intervención</p>
+            {attention.reasons.map((code) => <p key={code}>· {attentionReason(code, channel)}</p>)}
+        </div>
+    );
+}
+
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
     return (
         <div className="min-w-0">
@@ -142,6 +173,7 @@ function ChannelItem({ channel, manage }: { channel: AdminWhatsAppChannel; manag
                 </p>
                 <StatusBadge label={status.label} colorClass={status.color} />
             </div>
+            <Intervention channel={channel} />
             <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {channel.waba_id ? (
                     <Field label="WABA ID"><span className="font-mono">{channel.waba_id}</span></Field>

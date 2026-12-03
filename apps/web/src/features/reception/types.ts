@@ -245,6 +245,16 @@ export type AdminWhatsAppChannel = {
     local_status: WhatsAppLocalStatus | string;
     /** PROD-10C1/10C2 (aditivo). Ausente en respuestas anteriores: se trata como `missing`. */
     meta_verification?: WhatsAppMetaVerification;
+    /**
+     * PROD-12D (aditivo): último rechazo de credencial que Mi Rubro dio al
+     * agente para la credencial actual del canal (últimos 7 días), o `null`.
+     */
+    credential_refusals?: { last_refused_at: string | null; code: string | null } | null;
+    /**
+     * PROD-12D (aditivo): si la conexión requiere intervención y por qué. La
+     * regla es del backend; ausente (contrato anterior) = sin dato.
+     */
+    attention?: { required: boolean; reasons: string[] };
 };
 
 /**
