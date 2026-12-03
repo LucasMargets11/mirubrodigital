@@ -317,11 +317,11 @@ class AdminLogoutTests(TestCase):
         self.assertFalse(_blacklisted(other_device.refresh))
         self.assertEqual(_client(other_device).post(REFRESH).status_code, 200)
 
-    def test_residual_access_until_exp_but_no_renewal(self):
+    def test_no_residual_access_after_logout(self):
         tokens = issue_admin_tokens(self.user, auth_method=AUTH_METHOD_TOTP)
         _client(tokens).post(LOGOUT)
-        # Vigencia residual documentada: el access (≤ 15 min) es stateless.
-        self.assertEqual(_client(access=tokens.access).get(ADMIN_ME).status_code, 200)
+        # ADMIN-AUTH-01G: sin vigencia residual, el access muere con la sesión.
+        self.assertEqual(_client(access=tokens.access).get(ADMIN_ME).status_code, 401)
         self.assertEqual(_client(tokens).post(REFRESH).status_code, 401)
 
     def test_logout_does_not_revoke_commercial_tokens(self):

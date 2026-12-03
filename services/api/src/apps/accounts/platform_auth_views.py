@@ -23,7 +23,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers, status
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -71,11 +71,13 @@ from apps.accounts.models import AccessAuditLog
 from apps.accounts.services import EmailService
 from apps.accounts.throttles import RefreshTokenThrottle
 from apps.accounts.platform_permissions import (
+    AdminRequestOrigin,
     IsPlatformStaff,
     IsPlatformStaffMFAEnrollment,
     admin_session_problem,
     platform_admin_identity,
 )
+from apps.accounts.admin_sessions import admin_session_is_live
 
 logger = logging.getLogger(__name__)
 
@@ -285,7 +287,7 @@ class AdminLoginView(APIView):
 
     All error responses are generic to prevent enumeration.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [AdminRequestOrigin]
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'admin_auth'
@@ -418,7 +420,7 @@ class AdminMFAVerifyView(APIView):
     Step 2 of admin login. Verifies MFA challenge token + OTP code.
     On success, issues JWT cookies and completes the login.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [AdminRequestOrigin]
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'admin_mfa'
@@ -523,7 +525,7 @@ class AdminMFARecoveryView(APIView):
 
     Alternative step 2: use a single-use recovery code instead of OTP.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [AdminRequestOrigin]
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'admin_mfa'
@@ -786,7 +788,7 @@ class AdminRefreshView(APIView):
       - sesión muerta (usuario inactivo, rol revocado, MFA reseteado, tope
         vencido): se revoca la sesión entera y se limpian las cookies.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [AdminRequestOrigin]
     authentication_classes = []
     throttle_classes = [RefreshTokenThrottle]
 
@@ -827,10 +829,11 @@ class AdminLogoutView(APIView):
     renovación concurrente) y limpia las cookies. Idempotente: sin cookies,
     con tokens vencidos o ya revocados responde igual.
 
-    Los access tokens ya emitidos siguen valiendo hasta su exp (≤ 15 min) pero
-    ningún token de la sesión puede renovarse.
+    ADMIN-AUTH-01G: los access ya emitidos de la sesión dejan de valer en el
+    acto (IsPlatformStaff exige un refresh vivo del mismo sid). Un POST con
+    Origin ajeno se rechaza (403) sin revocar ni tocar cookies.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [AdminRequestOrigin]
     authentication_classes = []
 
     def post(self, request: Request) -> Response:
@@ -933,7 +936,9 @@ class AdminChangePasswordView(APIView):
             identity = read_admin_identity(request.auth) if request.auth is not None else None
             # Bajo el lock: un cambio concurrente ya confirmado deja esta
             # sesión sin vigencia (huella vieja) y no se aplica dos veces.
-            if admin_session_problem(user, identity, profile) is not None:
+            if admin_session_problem(user, identity, profile) is not None or not (
+                identity and admin_session_is_live(user_id, identity.session_id)
+            ):
                 outcome = 'session_revoked'
             # check_password sin setter: nunca re-hashea (no mueve la huella).
             elif not check_password(current, user.password):

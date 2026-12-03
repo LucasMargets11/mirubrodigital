@@ -17,12 +17,15 @@ de la fila `AccountProfile` del usuario (FOR NO KEY UPDATE). Así:
   - Reset de MFA y cambio de contraseña (01F.1): revocan todas las sesiones
     de admin del usuario bajo el mismo lock.
 
-Vigencia residual: los access tokens son stateless; uno ya emitido sigue
-siendo aceptado hasta su exp (≤ 15 min, nunca más allá del tope absoluto)
-aunque la sesión se haya cerrado, salvo que el usuario, el rol o el MFA
-dejen de ser válidos o la contraseña cambie (IsPlatformStaff los relee en
-cada request; la contraseña vía la huella `cfp`). Ningún
-token de una sesión cerrada puede renovarse.
+Sin vigencia residual (ADMIN-AUTH-01G): un access de admin vale solo si su
+sesión sigue viva, es decir, si queda algún refresh de admin del mismo `sid`
+sin revocar ni vencer (`admin_session_is_live`, leído en cada request por
+IsPlatformStaff). Logout, reset de MFA y cambio de contraseña revocan los
+refresh bajo el lock del perfil, así que los access emitidos dejan de valer
+en el acto — también el de una renovación tardía que perdió contra el logout.
+Además la huella `cfp` corta todo token emitido antes de un cambio de
+contraseña o re-enrolamiento de MFA. Ningún token de una sesión cerrada puede
+renovarse ni volver a valer.
 """
 from __future__ import annotations
 
@@ -45,15 +48,13 @@ from apps.accounts.admin_tokens import (
     issue_admin_tokens,
     read_admin_identity,
 )
-from apps.accounts.platform_permissions import admin_session_problem
+from apps.accounts.platform_permissions import ADMIN_SESSION_DEAD_REASONS, admin_session_problem
 
 # Motivos de `admin_session_problem` que matan la sesión: se revoca entera y
 # se limpian las cookies. El resto (token ajeno, rotado, bootstrap) se
 # rechaza sin tocar nada: las cookies pueden ser de otra sesión válida o de
 # la renovación concurrente que ganó.
-SESSION_DEAD_REASONS = frozenset({
-    'inactive_user', 'role_revoked', 'mfa_reset', 'session_expired', 'credentials_changed',
-})
+SESSION_DEAD_REASONS = ADMIN_SESSION_DEAD_REASONS
 
 
 class AdminRefreshRejected(Exception):
@@ -90,6 +91,26 @@ def _admin_payload(raw: str | None, token_type: str) -> tuple[dict, AdminIdentit
     if identity is None:
         return None
     return payload, identity
+
+
+def admin_session_is_live(user_id, session_id: str | None) -> bool:
+    """ADMIN-AUTH-01G — la sesión `sid` tiene al menos un refresh de admin sin
+    revocar y sin vencer. Sin sid (token previo a 01D) no hay sesión viva.
+
+    La rotación revoca el refresh viejo y registra el nuevo en la misma
+    transacción, así que una sesión vigente nunca se ve vacía. Costo: una
+    consulta por user_id (índice FK) sobre los refresh vivos del usuario
+    (normalmente uno por sesión abierta)."""
+    if not session_id:
+        return False
+    live = OutstandingToken.objects.filter(
+        user_id=user_id, expires_at__gt=timezone.now(), blacklistedtoken__isnull=True,
+    ).values_list('token', flat=True)
+    for raw in live:
+        payload = _decode(raw, verify=False) or {}
+        if payload.get(TOKEN_SCOPE_CLAIM) == TOKEN_SCOPE_PLATFORM_ADMIN and payload.get(SESSION_ID_CLAIM) == session_id:
+            return True
+    return False
 
 
 def lock_admin_profile(user_id):

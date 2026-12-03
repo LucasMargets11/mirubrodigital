@@ -19,11 +19,13 @@ de estos claims:
                         tokens de la sesión para revocarlos juntos
                         (apps.accounts.admin_sessions). Tokens previos a 01D
                         no lo traen: no se renuevan.
-  cfp                   (01F.1) huella de la credencial: HMAC (SECRET_KEY) del
-                        hash de contraseña vigente al emitir. Cambiar la
-                        contraseña invalida TODOS los tokens de admin del
-                        usuario, access incluidos (admin_session_problem →
-                        'credentials_changed'). Nunca expone el hash.
+  cfp                   (01F.1/01G) huella de las credenciales: HMAC
+                        (SECRET_KEY) del hash de contraseña y del instante de
+                        enrolamiento de MFA vigentes al emitir. Cambiar la
+                        contraseña o re-enrolar MFA invalida TODOS los tokens
+                        de admin del usuario, access incluidos
+                        (admin_session_problem → 'credentials_changed').
+                        Nunca expone el hash.
 
 Vigencia (servidor y cookies coherentes):
   - access: ADMIN_ACCESS_TOKEN_MINUTES (15), nunca más allá del tope absoluto.
@@ -103,10 +105,20 @@ class AdminIdentity:
         return self.auth_time + int(admin_session_max_age().total_seconds())
 
 
-def credential_fingerprint(user) -> str:
-    """ADMIN-AUTH-01F.1 — huella de la contraseña vigente (mismo patrón que
-    `get_session_auth_hash` de Django): cambia con cada `set_password`."""
-    return salted_hmac(_CREDENTIAL_SALT, user.password or '', algorithm='sha256').hexdigest()[:32]
+def credential_fingerprint(user, profile=None) -> str:
+    """ADMIN-AUTH-01F.1/01G — huella de las credenciales vigentes: hash de la
+    contraseña (mismo patrón que `get_session_auth_hash` de Django) y el
+    instante de enrolamiento del MFA. Cambia con cada `set_password` y con
+    cada (re)enrolamiento de MFA, aunque se haga fuera de las vistas (shell,
+    Django admin): un token emitido antes deja de valer.
+
+    `profile` = AccountProfile ya leído; si falta se lee de la base."""
+    if profile is None:
+        from apps.accounts.models import AccountProfile
+        profile = AccountProfile.objects.filter(user_id=user.pk).only('mfa_enrolled_at').first()
+    enrolled_at = getattr(profile, 'mfa_enrolled_at', None)
+    material = f"{user.password or ''}|{enrolled_at.isoformat() if enrolled_at else ''}"
+    return salted_hmac(_CREDENTIAL_SALT, material, algorithm='sha256').hexdigest()[:32]
 
 
 def _seconds_until(exp: int, now: datetime | None = None) -> int:

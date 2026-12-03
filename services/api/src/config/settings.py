@@ -698,7 +698,10 @@ MFA_CHALLENGE_TTL_SECONDS = int(os.getenv('MFA_CHALLENGE_TTL_SECONDS', str(5 * 6
 
 # MFA bootstrap: first platform staff user can complete login without MFA
 # to complete initial TOTP enrollment. Disable in production once enrolled.
-MFA_BOOTSTRAP_ENABLED = os.getenv('MFA_BOOTSTRAP_ENABLED', 'true').lower() == 'true'
+# ADMIN-AUTH-01G: fail-closed. Sin la variable, el bootstrap solo existe con
+# DEBUG; en producción hay que habilitarlo explícitamente para el primer
+# enrolamiento y volver a apagarlo (ver apps.accounts.checks, --deploy).
+MFA_BOOTSTRAP_ENABLED = os.getenv('MFA_BOOTSTRAP_ENABLED', str(DEBUG)).lower() == 'true'
 
 # ── IP allowlist for platform admin (optional) ───────────────────────────────
 # Comma-separated list of IPs or CIDR ranges. Empty = disabled (all IPs allowed).

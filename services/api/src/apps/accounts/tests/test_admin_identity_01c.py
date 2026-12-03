@@ -126,7 +126,8 @@ class AdminApiIdentityTests(TestCase):
         client = _mfa_client(user)
         self.assertEqual(client.get(ADMIN_ME).status_code, 200)
         with patch('apps.accounts.platform_permissions.time.time', return_value=time.time() + 4 * 3600 + 1):
-            self.assertEqual(client.get(ADMIN_ME).status_code, 403)
+            # 01G: tope absoluto vencido = sesión muerta → 401.
+            self.assertEqual(client.get(ADMIN_ME).status_code, 401)
 
     def test_disabled_user_is_rejected(self):
         user = _staff(mfa=True)
@@ -135,18 +136,19 @@ class AdminApiIdentityTests(TestCase):
         self.assertIn(client.get(ADMIN_ME).status_code, (401, 403))
 
     def test_revoked_staff_role_or_mfa_is_rejected(self):
+        # 01G: rol revocado sigue en 403; MFA reseteado = sesión terminada → 401.
         cases = [
-            dict(is_platform_staff=False),
-            dict(internal_role=None),
-            dict(internal_role='retired_role'),
-            dict(mfa_enabled=False),   # MFA reseteado: la sesión con MFA deja de valer
+            (dict(is_platform_staff=False), 403),
+            (dict(internal_role=None), 403),
+            (dict(internal_role='retired_role'), 403),
+            (dict(mfa_enabled=False), 401),   # MFA reseteado: la sesión con MFA deja de valer
         ]
-        for i, change in enumerate(cases):
+        for i, (change, expected) in enumerate(cases):
             user = _staff(email=f'a{i}@mirubro.com', mfa=True)
             client = _mfa_client(user)
             self.assertEqual(client.get(ADMIN_ME).status_code, 200)
             AccountProfile.objects.filter(user=user).update(**change)
-            self.assertEqual(client.get(ADMIN_ME).status_code, 403, change)
+            self.assertEqual(client.get(ADMIN_ME).status_code, expected, change)
 
     def test_django_session_is_rejected(self):
         user = _staff(mfa=True)
