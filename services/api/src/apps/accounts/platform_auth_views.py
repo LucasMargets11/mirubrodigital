@@ -24,7 +24,6 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.admin_mfa import (
     check_otp_attempts,
@@ -48,6 +47,13 @@ from apps.accounts.admin_rate_limiter import (
     record_failed_attempt,
     reset_on_success,
 )
+from apps.accounts.admin_tokens import (
+    AUTH_METHOD_BOOTSTRAP,
+    AUTH_METHOD_RECOVERY_CODE,
+    AUTH_METHOD_TOTP,
+    AdminTokenPair,
+    issue_admin_tokens,
+)
 from apps.accounts.models import AccessAuditLog, AccountProfile
 from apps.accounts.platform_permissions import IsPlatformStaff
 
@@ -59,9 +65,7 @@ User = get_user_model()
 
 GENERIC_ERROR = 'Credenciales inválidas o acceso temporalmente restringido.'
 
-# Shorter JWT lifetime for admin sessions
-ADMIN_ACCESS_TOKEN_MINUTES = int(getattr(settings, 'ADMIN_ACCESS_TOKEN_MINUTES', 15))
-ADMIN_REFRESH_TOKEN_HOURS = int(getattr(settings, 'ADMIN_REFRESH_TOKEN_HOURS', 4))
+# Vigencias de admin: ver apps.accounts.admin_tokens (ADMIN-AUTH-01B).
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -179,9 +183,11 @@ def _artificial_delay():
         time.sleep(delay)
 
 
-def _set_admin_auth_cookies(response: Response, refresh_token: RefreshToken) -> None:
-    """Set JWT cookies with potentially shorter lifetime for admin sessions."""
-    access_token = refresh_token.access_token
+def _set_admin_auth_cookies(response: Response, tokens: AdminTokenPair) -> None:
+    """Cookies JWT de admin: max_age = segundos hasta el exp de cada token
+    (access 15 min; refresh hasta el tope absoluto de la sesión)."""
+    access_token = tokens.access
+    refresh_token = tokens.refresh
     response.set_cookie(
         'access_token',
         str(access_token),
@@ -189,7 +195,7 @@ def _set_admin_auth_cookies(response: Response, refresh_token: RefreshToken) -> 
         secure=settings.AUTH_COOKIE_SECURE,
         samesite=settings.AUTH_COOKIE_SAMESITE,
         domain=settings.AUTH_COOKIE_DOMAIN or None,
-        max_age=ADMIN_ACCESS_TOKEN_MINUTES * 60,
+        max_age=tokens.access_max_age(),
         path=settings.AUTH_COOKIE_PATH,
     )
     response.set_cookie(
@@ -199,7 +205,7 @@ def _set_admin_auth_cookies(response: Response, refresh_token: RefreshToken) -> 
         secure=settings.AUTH_COOKIE_SECURE,
         samesite=settings.AUTH_COOKIE_SAMESITE,
         domain=settings.AUTH_COOKIE_DOMAIN or None,
-        max_age=ADMIN_REFRESH_TOKEN_HOURS * 3600,
+        max_age=tokens.refresh_max_age(),
         path=settings.AUTH_COOKIE_PATH,
     )
 
@@ -373,7 +379,7 @@ class AdminLoginView(APIView):
 
         # Bootstrap mode: allow login without MFA for initial enrollment
         reset_on_success(ip, email)
-        refresh = RefreshToken.for_user(user)
+        tokens = issue_admin_tokens(user, auth_method=AUTH_METHOD_BOOTSTRAP)
         _audit('ADMIN_LOGIN_SUCCESS', request, user=user, mfa='bootstrap')
 
         response = Response({
@@ -381,7 +387,7 @@ class AdminLoginView(APIView):
             'mfa_required': False,
             'mfa_enrolled': False,
         })
-        _set_admin_auth_cookies(response, refresh)
+        _set_admin_auth_cookies(response, tokens)
         return response
 
 
@@ -478,7 +484,7 @@ class AdminMFAVerifyView(APIView):
         reset_otp_attempts(user_id)
         reset_on_success(ip, user.email)
 
-        refresh = RefreshToken.for_user(user)
+        tokens = issue_admin_tokens(user, auth_method=AUTH_METHOD_TOTP)
         _audit('ADMIN_LOGIN_SUCCESS', request, user=user, mfa='totp')
         _audit('ADMIN_MFA_SUCCESS', request, user=user)
 
@@ -487,7 +493,7 @@ class AdminMFAVerifyView(APIView):
             'mfa_required': False,
             'mfa_enrolled': True,
         })
-        _set_admin_auth_cookies(response, refresh)
+        _set_admin_auth_cookies(response, tokens)
         return response
 
 
@@ -556,7 +562,7 @@ class AdminMFARecoveryView(APIView):
         reset_otp_attempts(user_id)
         reset_on_success(ip, user.email)
 
-        refresh = RefreshToken.for_user(user)
+        tokens = issue_admin_tokens(user, auth_method=AUTH_METHOD_RECOVERY_CODE)
         _audit('ADMIN_MFA_RECOVERY_USED', request, user=user, remaining_codes=remaining)
         _audit('ADMIN_LOGIN_SUCCESS', request, user=user, mfa='recovery_code')
 
@@ -564,7 +570,7 @@ class AdminMFARecoveryView(APIView):
             'status': 'ok',
             'recovery_codes_remaining': remaining,
         })
-        _set_admin_auth_cookies(response, refresh)
+        _set_admin_auth_cookies(response, tokens)
         return response
 
 
