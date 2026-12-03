@@ -14,6 +14,11 @@ de estos claims:
   mfa                   True solo si el segundo factor se verificó
                         (totp / recovery_code). Bootstrap → False.
   amr                   métodos usados: ['pwd', 'otp'] | ['pwd', 'recovery'] | ['pwd'].
+  sid                   (01D) id de la sesión = jti del refresh emitido en el
+                        login; se conserva en cada rotación y agrupa todos los
+                        tokens de la sesión para revocarlos juntos
+                        (apps.accounts.admin_sessions). Tokens previos a 01D
+                        no lo traen: no se renuevan.
 
 Vigencia (servidor y cookies coherentes):
   - access: ADMIN_ACCESS_TOKEN_MINUTES (15), nunca más allá del tope absoluto.
@@ -40,6 +45,7 @@ AUTH_TIME_CLAIM = 'auth_time'
 AUTH_METHOD_CLAIM = 'auth_method'
 MFA_CLAIM = 'mfa'
 AMR_CLAIM = 'amr'
+SESSION_ID_CLAIM = 'sid'
 
 AUTH_METHOD_TOTP = 'totp'
 AUTH_METHOD_RECOVERY_CODE = 'recovery_code'
@@ -81,6 +87,7 @@ class AdminIdentity:
     mfa: bool
     amr: tuple[str, ...]
     claims_version: int
+    session_id: str | None = None
 
     @property
     def absolute_expiry(self) -> int:
@@ -92,25 +99,32 @@ def _seconds_until(exp: int, now: datetime | None = None) -> int:
     return max(0, int(exp - now.timestamp()))
 
 
-def _sync_outstanding_expiry(refresh: RefreshToken) -> None:
-    """`for_user` registra el OutstandingToken con el exp por defecto (7 d):
-    se alinea al exp absoluto para que blacklist/flush vean la vigencia real."""
+def _sync_outstanding(refresh: RefreshToken) -> None:
+    """`for_user` registra el OutstandingToken antes de agregar los claims de
+    admin y con el exp por defecto (7 d): se guarda el token final (con
+    token_scope y sid, que usa la revocación por sesión de 01D) y el exp
+    absoluto, para que blacklist/flush vean la vigencia real."""
     if 'rest_framework_simplejwt.token_blacklist' not in settings.INSTALLED_APPS:
         return
     from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
     from rest_framework_simplejwt.utils import datetime_from_epoch
 
     OutstandingToken.objects.filter(jti=refresh['jti']).update(
+        token=str(refresh),
         expires_at=datetime_from_epoch(refresh['exp']),
     )
 
 
-def issue_admin_tokens(user, *, auth_method: str, auth_time: int | None = None) -> AdminTokenPair:
+def issue_admin_tokens(
+    user, *, auth_method: str, auth_time: int | None = None, session_id: str | None = None,
+) -> AdminTokenPair:
     """Emite el par refresh/access de Platform Admin con claims de identidad.
 
     `auth_time` es el instante del login original (epoch). Si no se pasa, el
-    login ocurre ahora. Lanza ValueError ante un método desconocido o una
-    sesión ya vencida (auth_time + tope absoluto en el pasado).
+    login ocurre ahora. `session_id` es el `sid` de la sesión que se renueva;
+    si no se pasa, la sesión es nueva y su id es el jti de este refresh.
+    Lanza ValueError ante un método desconocido o una sesión ya vencida
+    (auth_time + tope absoluto en el pasado).
     """
     if auth_method not in _METHODS:
         raise ValueError(f'auth_method desconocido: {auth_method!r}')
@@ -130,8 +144,9 @@ def issue_admin_tokens(user, *, auth_method: str, auth_time: int | None = None) 
     refresh[AUTH_METHOD_CLAIM] = auth_method
     refresh[MFA_CLAIM] = mfa
     refresh[AMR_CLAIM] = list(amr)
+    refresh[SESSION_ID_CLAIM] = session_id or refresh['jti']
     refresh['exp'] = absolute_exp
-    _sync_outstanding_expiry(refresh)
+    _sync_outstanding(refresh)
 
     # El access copia los claims de identidad (SimpleJWT no copia exp/jti/iat).
     access = refresh.access_token
@@ -156,6 +171,9 @@ def read_admin_identity(token: Token | dict) -> AdminIdentity | None:
     mfa = payload.get(MFA_CLAIM)
     amr = payload.get(AMR_CLAIM)
     user_id = payload.get(getattr(settings, 'SIMPLE_JWT', {}).get('USER_ID_CLAIM', 'user_id'))
+    session_id = payload.get(SESSION_ID_CLAIM)
+    if session_id is not None and (type(session_id) is not str or not session_id):
+        return None
     if version != CLAIMS_VERSION or type(auth_time) is not int or method not in _METHODS:
         return None
     if type(mfa) is not bool or not isinstance(amr, list) or user_id is None:
@@ -165,5 +183,5 @@ def read_admin_identity(token: Token | dict) -> AdminIdentity | None:
         return None
     return AdminIdentity(
         user_id=user_id, auth_time=auth_time, auth_method=method, mfa=mfa,
-        amr=tuple(amr), claims_version=version,
+        amr=tuple(amr), claims_version=version, session_id=session_id,
     )

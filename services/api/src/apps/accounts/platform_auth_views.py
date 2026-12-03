@@ -17,6 +17,7 @@ import time
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -48,6 +49,13 @@ from apps.accounts.admin_rate_limiter import (
     record_failed_attempt,
     reset_on_success,
 )
+from apps.accounts.admin_sessions import (
+    AdminRefreshRejected,
+    lock_admin_profile,
+    revoke_admin_session,
+    revoke_all_admin_sessions_locked,
+    rotate_admin_refresh,
+)
 from apps.accounts.admin_tokens import (
     AUTH_METHOD_BOOTSTRAP,
     AUTH_METHOD_RECOVERY_CODE,
@@ -56,6 +64,7 @@ from apps.accounts.admin_tokens import (
     issue_admin_tokens,
 )
 from apps.accounts.models import AccessAuditLog
+from apps.accounts.throttles import RefreshTokenThrottle
 from apps.accounts.platform_permissions import (
     IsPlatformStaff,
     IsPlatformStaffMFAEnrollment,
@@ -213,6 +222,15 @@ def _set_admin_auth_cookies(response: Response, tokens: AdminTokenPair) -> None:
         max_age=tokens.refresh_max_age(),
         path=settings.AUTH_COOKIE_PATH,
     )
+
+
+def _clear_admin_auth_cookies(response: Response) -> None:
+    for cookie in ('access_token', 'refresh_token'):
+        response.delete_cookie(
+            cookie,
+            domain=settings.AUTH_COOKIE_DOMAIN or None,
+            path=settings.AUTH_COOKIE_PATH,
+        )
 
 
 def _audit(action: str, request: Request, user=None, **details_kwargs):
@@ -672,7 +690,10 @@ class AdminMFAConfirmView(APIView):
         })
         if identity.auth_method == AUTH_METHOD_BOOTSTRAP:
             # Contraseña (login) + este TOTP = MFA completo para esta sesión.
-            tokens = issue_admin_tokens(request.user, auth_method=AUTH_METHOD_TOTP, auth_time=identity.auth_time)
+            tokens = issue_admin_tokens(
+                request.user, auth_method=AUTH_METHOD_TOTP,
+                auth_time=identity.auth_time, session_id=identity.session_id,
+            )
             _set_admin_auth_cookies(response, tokens)
             _audit('ADMIN_SESSION_MFA_COMPLETED', request, user=request.user)
         return response
@@ -714,40 +735,105 @@ class AdminMFADisableView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        profile.mfa_enabled = False
-        profile.mfa_secret_encrypted = None
-        profile.mfa_recovery_codes = None
-        profile.mfa_enrolled_at = None
-        profile.save(update_fields=[
-            'mfa_enabled', 'mfa_secret_encrypted', 'mfa_recovery_codes',
-            'mfa_enrolled_at', 'updated_at',
-        ])
+        # ADMIN-AUTH-01D: el reset de MFA revoca todas las sesiones de admin
+        # del usuario bajo el mismo lock que refresh/logout, así ninguna
+        # renovación concurrente sobrevive (ni revive si el MFA se re-enrola).
+        with transaction.atomic():
+            profile = lock_admin_profile(request.user.pk)
+            profile.mfa_enabled = False
+            profile.mfa_secret_encrypted = None
+            profile.mfa_recovery_codes = None
+            profile.mfa_enrolled_at = None
+            profile.save(update_fields=[
+                'mfa_enabled', 'mfa_secret_encrypted', 'mfa_recovery_codes',
+                'mfa_enrolled_at', 'updated_at',
+            ])
+            revoked = revoke_all_admin_sessions_locked(request.user.pk)
 
-        _audit('ADMIN_MFA_DISABLED', request, user=request.user)
+        _audit('ADMIN_MFA_DISABLED', request, user=request.user, revoked_sessions_tokens=revoked)
 
-        return Response({
+        response = Response({
             'status': 'ok',
             'message': 'MFA desactivado. Recordá re-habilitarlo lo antes posible.',
         })
+        _clear_admin_auth_cookies(response)
+        return response
 
 
-# ── Admin Logout ─────────────────────────────────────────────────────────────
+# ── Admin Refresh / Logout (ADMIN-AUTH-01D) ─────────────────────────────────
+
+REFRESH_REJECTED = 'Sesión de administración inválida o vencida.'
+
+
+class AdminRefreshView(APIView):
+    """
+    POST /api/v1/platform-admin/auth/refresh/
+
+    Rota el refresh de admin de la cookie (apps.accounts.admin_sessions):
+    mismo sid, auth_time y método; access ≤ 15 min y nunca más allá del tope
+    absoluto de 4 h. Exige MFA completado, usuario activo y rol vigente.
+
+    Errores (401):
+      - token ausente, inválido, comercial, legacy, bootstrap o ya rotado:
+        no se tocan las cookies (pueden ser de la renovación concurrente que
+        ganó o de otra sesión).
+      - sesión muerta (usuario inactivo, rol revocado, MFA reseteado, tope
+        vencido): se revoca la sesión entera y se limpian las cookies.
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [RefreshTokenThrottle]
+
+    def post(self, request: Request) -> Response:
+        try:
+            result = rotate_admin_refresh(request.COOKIES.get('refresh_token'))
+        except AdminRefreshRejected as rejected:
+            if rejected.user_id is not None:
+                actor = User.objects.filter(pk=rejected.user_id).first()
+                _audit(
+                    'ADMIN_REFRESH_REJECTED', request, user=actor,
+                    reason=rejected.reason, session_revoked=rejected.session_dead,
+                )
+            response = Response(
+                {'detail': REFRESH_REJECTED, 'code': rejected.reason},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+            if rejected.session_dead:
+                _clear_admin_auth_cookies(response)
+            return response
+
+        tokens = result.tokens
+        response = Response({
+            'status': 'refreshed',
+            'access_expires_at': int(tokens.access['exp']),
+            'session_expires_at': int(result.identity.absolute_expiry),
+        })
+        _set_admin_auth_cookies(response, tokens)
+        return response
+
 
 class AdminLogoutView(APIView):
     """
     POST /api/v1/platform-admin/auth/logout/
 
-    Clears admin auth cookies.
+    Revoca la sesión de admin (todos sus refresh, incluido uno emitido por una
+    renovación concurrente) y limpia las cookies. Idempotente: sin cookies,
+    con tokens vencidos o ya revocados responde igual.
+
+    Los access tokens ya emitidos siguen valiendo hasta su exp (≤ 15 min) pero
+    ningún token de la sesión puede renovarse.
     """
     permission_classes = [AllowAny]
     authentication_classes = []
 
     def post(self, request: Request) -> Response:
+        revoked = revoke_admin_session(
+            request.COOKIES.get('refresh_token'), request.COOKIES.get('access_token'),
+        )
+        if revoked is not None:
+            identity, count = revoked
+            actor = User.objects.filter(pk=identity.user_id).first()
+            _audit('ADMIN_LOGOUT', request, user=actor, revoked_tokens=count)
         response = Response({'status': 'logged_out'})
-        for cookie in ('access_token', 'refresh_token'):
-            response.delete_cookie(
-                cookie,
-                domain=settings.AUTH_COOKIE_DOMAIN or None,
-                path=settings.AUTH_COOKIE_PATH,
-            )
+        _clear_admin_auth_cookies(response)
         return response

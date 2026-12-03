@@ -21,6 +21,48 @@ def _current_profile(user):
     return AccountProfile.objects.filter(user_id=user.pk).first()
 
 
+def admin_session_problem(user, identity: AdminIdentity | None, profile, *,
+                          allow_bootstrap_enrollment: bool = False) -> str | None:
+    """ADMIN-AUTH-01C/01D — reglas de una sesión de Platform Admin vigente.
+
+    Fuente única para la API de admin (`platform_admin_identity`, access
+    token) y para la renovación (`admin_sessions.rotate_admin_refresh`,
+    refresh token). Devuelve None si la sesión es válida o el motivo:
+
+      inactive_user     usuario inexistente o inactivo.
+      not_admin_token   token sin claims de admin válidos o de otro usuario.
+      session_expired   superó el tope absoluto (auth_time + 4 h).
+      role_revoked      perfil sin staff o con rol interno desconocido.
+      mfa_reset         token con MFA pero el perfil ya no tiene MFA activo.
+      mfa_incomplete    token de bootstrap fuera del enrolamiento.
+      bootstrap_closed  token de bootstrap con el bootstrap ya cerrado.
+    """
+    if user is None or not getattr(user, 'is_active', False) or getattr(user, 'pk', None) is None:
+        return 'inactive_user'
+    if identity is None or str(identity.user_id) != str(user.pk):
+        return 'not_admin_token'
+    if time.time() >= identity.absolute_expiry:
+        return 'session_expired'
+    if profile is None or not profile.is_platform_staff:
+        return 'role_revoked'
+    if profile.internal_role not in INTERNAL_ROLE_SECTIONS:
+        return 'role_revoked'
+    if identity.mfa:
+        if not profile.mfa_enabled:
+            return 'mfa_reset'
+        return None
+    if not (
+        allow_bootstrap_enrollment
+        and identity.auth_method == AUTH_METHOD_BOOTSTRAP
+        and not profile.mfa_enabled
+    ):
+        return 'mfa_incomplete'
+    from apps.accounts.admin_mfa import is_mfa_bootstrap_open
+    if not is_mfa_bootstrap_open():
+        return 'bootstrap_closed'
+    return None
+
+
 def platform_admin_identity(request: Request, *, allow_bootstrap_enrollment: bool = False):
     """ADMIN-AUTH-01C — identidad de Platform Admin de la request, o None.
 
@@ -28,7 +70,8 @@ def platform_admin_identity(request: Request, *, allow_bootstrap_enrollment: boo
     `is_platform_staff` y un rol interno conocido; un access token emitido
     por el login de admin (`read_admin_identity`: claims firmados y
     consistentes) del mismo usuario; sesión dentro del límite absoluto; y MFA
-    completado con el MFA todavía activo en el perfil.
+    completado con el MFA todavía activo en el perfil
+    (`admin_session_problem`).
 
     `allow_bootstrap_enrollment` admite además un token de bootstrap (sin
     MFA) solo para completar el enrolamiento: el perfil aún sin MFA y el
@@ -46,26 +89,9 @@ def platform_admin_identity(request: Request, *, allow_bootstrap_enrollment: boo
     identity: AdminIdentity | None = read_admin_identity(request.auth) if request.auth is not None else None
     if identity is None or str(identity.user_id) != str(user.pk):
         return None
-    if time.time() >= identity.absolute_expiry:
-        return None
     profile = _current_profile(user)
-    if profile is None or not profile.is_platform_staff:
+    if admin_session_problem(user, identity, profile, allow_bootstrap_enrollment=allow_bootstrap_enrollment):
         return None
-    if profile.internal_role not in INTERNAL_ROLE_SECTIONS:
-        return None
-    if identity.mfa:
-        if not profile.mfa_enabled:
-            return None
-    elif not (
-        allow_bootstrap_enrollment
-        and identity.auth_method == AUTH_METHOD_BOOTSTRAP
-        and not profile.mfa_enabled
-    ):
-        return None
-    if not identity.mfa:
-        from apps.accounts.admin_mfa import is_mfa_bootstrap_open
-        if not is_mfa_bootstrap_open():
-            return None
     return identity, profile
 
 

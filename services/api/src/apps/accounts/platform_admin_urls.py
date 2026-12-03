@@ -12,6 +12,7 @@ from .platform_auth_views import (
     AdminMFAConfirmView,
     AdminMFADisableView,
     AdminLogoutView,
+    AdminRefreshView,
 )
 from .platform_admin_ai_usage_views import (
     AdminClientAIPoliciesView, AdminClientAIUsageHistoryView, AdminClientAIUsageView,
@@ -89,6 +90,7 @@ urlpatterns = [
     path('auth/mfa-enroll/', AdminMFAEnrollView.as_view(), name='platform-admin-mfa-enroll'),
     path('auth/mfa-confirm/', AdminMFAConfirmView.as_view(), name='platform-admin-mfa-confirm'),
     path('auth/mfa-disable/', AdminMFADisableView.as_view(), name='platform-admin-mfa-disable'),
+    path('auth/refresh/', AdminRefreshView.as_view(), name='platform-admin-refresh'),
     path('auth/logout/', AdminLogoutView.as_view(), name='platform-admin-logout'),
     # ── Data endpoints ───────────────────────────────────────────────────
     path('me/', AdminMeView.as_view(), name='platform-admin-me'),
