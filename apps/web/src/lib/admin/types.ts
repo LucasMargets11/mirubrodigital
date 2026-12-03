@@ -9,10 +9,23 @@ export type AdminUser = {
   name: string;
 };
 
+/**
+ * ADMIN-AUTH-01F — vencimientos de la sesión (epoch, segundos del servidor).
+ * Los tokens siguen solo en cookies HttpOnly; esto es lo único que el panel
+ * conoce para programar la renovación.
+ */
+export type AdminSessionTiming = {
+  access_expires_at: number;
+  session_expires_at: number;
+  server_time: number;
+};
+
 export type AdminSession = {
   user: AdminUser;
   internal_role: InternalRole;
   authorized_sections: AdminSection[];
+  /** ADMIN-AUTH-01F; null/ausente en backends anteriores. */
+  auth?: AdminSessionTiming | null;
 };
 
 export type InternalRole = 'superadmin' | 'operations' | 'support_agent' | 'content_admin';

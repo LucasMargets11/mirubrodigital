@@ -807,6 +807,7 @@ class AdminRefreshView(APIView):
             'status': 'refreshed',
             'access_expires_at': int(tokens.access['exp']),
             'session_expires_at': int(result.identity.absolute_expiry),
+            'server_time': int(time.time()),
         })
         _set_admin_auth_cookies(response, tokens)
         return response

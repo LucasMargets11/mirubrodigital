@@ -1,7 +1,13 @@
 'use client';
 
 import { getClientApiBaseUrl } from '../api-url';
+import {
+  LOGOUT_LOCK_TIMEOUT_MS,
+  markAdminLoggedOut,
+  withAdminSessionLock,
+} from './session-coordination';
 import type {
+  AdminSessionTiming,
   AdminClientProvisioningOptions,
   AdminClientProvisioningInput,
   AdminClientProvisioningResult,
@@ -25,12 +31,13 @@ export type AdminMFAEnrollResult =
   | { status: 'ok'; secret: string; provisioning_uri: string; recovery_codes: string[] }
   | { status: 'error'; message: string };
 
-async function request(path: string, body?: Record<string, unknown>): Promise<Response> {
+async function request(path: string, body?: Record<string, unknown>, init?: RequestInit): Promise<Response> {
   return fetch(`${API_URL}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
     body: body ? JSON.stringify(body) : undefined,
+    ...init,
   });
 }
 
@@ -159,11 +166,106 @@ export async function adminMFAConfirm(otpCode: string): Promise<AdminMFAResult> 
   }
 }
 
+/**
+ * ADMIN-AUTH-01D/01F — cierra la sesión de admin. Avisa primero a las demás
+ * pestañas (dejan de renovar y van al login) y espera el lock de renovación
+ * de este navegador, así el logout nunca se superpone con un refresh en curso
+ * (el backend igual revoca la sesión entera si ocurre).
+ */
 export async function adminLogout(): Promise<void> {
   try {
-    await request('/api/v1/platform-admin/auth/logout/');
+    markAdminLoggedOut();
+    await withAdminSessionLock(
+      () => request('/api/v1/platform-admin/auth/logout/'),
+      { timeoutMs: LOGOUT_LOCK_TIMEOUT_MS },
+    );
   } finally {
     window.location.assign('/admin/login');
+  }
+}
+
+// ── ADMIN-AUTH-01F: renovación de la sesión de admin ────────────────────────
+
+const SESSION_REQUEST_TIMEOUT_MS = 15_000;
+
+export type AdminRefreshOutcome =
+  | { status: 'ok'; timing: AdminSessionTiming }
+  | { status: 'unauthorized'; code: string }
+  | { status: 'network' };
+
+export type AdminSessionCheckOutcome =
+  | { status: 'ok'; timing: AdminSessionTiming | null }
+  | { status: 'unauthorized' }
+  | { status: 'forbidden' }
+  | { status: 'network' };
+
+function parseTiming(data: unknown): AdminSessionTiming | null {
+  const t = data as Partial<AdminSessionTiming> | null | undefined;
+  if (
+    t && typeof t.access_expires_at === 'number' && typeof t.session_expires_at === 'number'
+    && typeof t.server_time === 'number'
+  ) {
+    return {
+      access_expires_at: t.access_expires_at,
+      session_expires_at: t.session_expires_at,
+      server_time: t.server_time,
+    };
+  }
+  return null;
+}
+
+async function withTimeout(run: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_REQUEST_TIMEOUT_MS);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * POST /api/v1/platform-admin/auth/refresh/ — rota las cookies HttpOnly.
+ * 401 = la sesión no se puede renovar (con `code`); red, timeout, 429 o 5xx
+ * = fallo transitorio (`network`), nunca un cierre de sesión.
+ */
+export async function postAdminSessionRefresh(): Promise<AdminRefreshOutcome> {
+  try {
+    const response = await withTimeout((signal) =>
+      request('/api/v1/platform-admin/auth/refresh/', undefined, { signal }),
+    );
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+      const timing = parseTiming(data);
+      return timing ? { status: 'ok', timing } : { status: 'network' };
+    }
+    if (response.status === 401) {
+      return { status: 'unauthorized', code: typeof data?.code === 'string' ? data.code : 'unknown' };
+    }
+    return { status: 'network' };
+  } catch {
+    return { status: 'network' };
+  }
+}
+
+/**
+ * GET /api/v1/platform-admin/me/ — estado de la sesión con las cookies
+ * actuales. 401 (sin sesión) y 403 (sin identidad de admin) son distintos.
+ */
+export async function getAdminSessionStatus(): Promise<AdminSessionCheckOutcome> {
+  try {
+    const response = await withTimeout((signal) =>
+      fetch(`${API_URL}/api/v1/platform-admin/me/`, {
+        method: 'GET', credentials: 'include', cache: 'no-store', signal,
+      }),
+    );
+    if (response.status === 401) return { status: 'unauthorized' };
+    if (response.status === 403) return { status: 'forbidden' };
+    if (!response.ok) return { status: 'network' };
+    const data = await response.json().catch(() => ({}));
+    return { status: 'ok', timing: parseTiming(data?.auth) };
+  } catch {
+    return { status: 'network' };
   }
 }
 

@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 
 import { NotificationBell } from '@/components/admin/notification-bell';
+import { AdminSessionKeeper } from '@/components/admin/admin-session-keeper';
 
 import { cn } from '@/lib/utils';
 import { adminLogout } from '@/lib/admin/client';
@@ -173,6 +174,7 @@ export function AdminShell({
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-100">
+      <AdminSessionKeeper timing={session.auth} />
       {/* Desktop sidebar */}
       <div className="hidden md:block">
         <AdminSidebarContent session={session} />

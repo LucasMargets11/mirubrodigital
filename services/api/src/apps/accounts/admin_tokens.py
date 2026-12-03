@@ -185,3 +185,21 @@ def read_admin_identity(token: Token | dict) -> AdminIdentity | None:
         user_id=user_id, auth_time=auth_time, auth_method=method, mfa=mfa,
         amr=tuple(amr), claims_version=version, session_id=session_id,
     )
+
+
+def admin_session_timing(token) -> dict | None:
+    """ADMIN-AUTH-01F — vencimientos (epoch) para que el panel programe la
+    renovación sin leer cookies: exp del access, tope absoluto de la sesión y
+    hora del servidor (corrige el desfase del reloj del navegador). Ningún
+    token viaja en la respuesta."""
+    import time
+
+    identity = read_admin_identity(token) if token is not None else None
+    if identity is None:
+        return None
+    payload = token.payload if isinstance(token, Token) else token
+    return {
+        'access_expires_at': int(payload.get('exp', 0)),
+        'session_expires_at': int(identity.absolute_expiry),
+        'server_time': int(time.time()),
+    }
