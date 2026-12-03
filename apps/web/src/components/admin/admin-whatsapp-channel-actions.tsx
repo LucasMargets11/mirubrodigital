@@ -15,7 +15,9 @@ import {
 } from '@/features/reception/api';
 import { adminWhatsAppConnectionsKey } from '@/features/reception/hooks';
 import type { AttentionState } from '@/features/reception/receptionist-config-form';
-import type { AdminWhatsAppChannel } from '@/features/reception/types';
+import type {
+    AdminWhatsAppChannel, AdminWhatsAppDeactivateResponse, AdminWhatsAppRevokeResponse,
+} from '@/features/reception/types';
 import { formatDateTimeAR } from '@/lib/dates';
 
 type Notice = { tone: 'success' | 'error'; text: string } | null;
@@ -156,7 +158,8 @@ export function AdminWhatsAppChannelActions({
         setModalError(null);
         if (found || (kind === 'revoke' && !auth)) return;
         const trimmed = reason.trim();
-        const result = await run(kind, () => (kind === 'revoke'
+        // Unión explícita: sin el argumento de tipo, T se infiere solo de la primera rama del ternario.
+        const result = await run<AdminWhatsAppRevokeResponse | AdminWhatsAppDeactivateResponse>(kind, () => (kind === 'revoke'
             ? revokeAdminWhatsAppAuthorization(businessId, auth!.id, trimmed)
             : deactivateAdminWhatsAppChannel(businessId, channel.id, trimmed)));
         if (!result) return;
