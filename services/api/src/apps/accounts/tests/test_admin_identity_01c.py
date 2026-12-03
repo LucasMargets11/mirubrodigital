@@ -278,6 +278,8 @@ class CommercialLoginBlockedForStaffTests(TestCase):
         self.assertNotIn('access_token', resp.cookies)
 
     def test_change_password_keeps_admin_session_and_issues_no_commercial_one(self):
+        # ADMIN-AUTH-01E: el token de admin ya no autentica en endpoints
+        # comerciales; change-password lo ve anónimo (401) y no cambia nada.
         user = _staff(mfa=True)
         AccountProfile.objects.filter(user=user).update(account_mode=AccountProfile.AccountMode.PERSONAL)
         client = _mfa_client(user)
@@ -285,7 +287,8 @@ class CommercialLoginBlockedForStaffTests(TestCase):
         with patch('apps.accounts.views.EmailService.send_password_changed_email'):
             resp = client.post(CHANGE_PASSWORD, {
                 'current_password': PASSWORD, 'new_password': 'OtraClave123!'}, format='json')
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 401)
+        self.assertTrue(User.objects.get(pk=user.pk).check_password(PASSWORD))
         self.assertNotIn('access_token', resp.cookies)
         self.assertEqual(client.cookies['access_token'].value, admin_access)
         self.assertEqual(client.get(ADMIN_ME).status_code, 200)

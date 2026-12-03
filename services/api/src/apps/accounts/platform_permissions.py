@@ -119,6 +119,18 @@ class IsPlatformStaffMFAEnrollment(BasePermission):
         return platform_admin_identity(request, allow_bootstrap_enrollment=True) is not None
 
 
+def view_requires_platform_admin(view) -> bool:
+    """ADMIN-AUTH-01E — la vista exige identidad de Platform Admin
+    (IsPlatformStaff o IsPlatformStaffMFAEnrollment en permission_classes).
+    CookieJWTAuthentication acepta tokens de admin solo en estas vistas."""
+    for permission in getattr(view, 'permission_classes', None) or ():
+        if isinstance(permission, type) and issubclass(
+            permission, (IsPlatformStaff, IsPlatformStaffMFAEnrollment),
+        ):
+            return True
+    return False
+
+
 class HasInternalRole(BasePermission):
     """
     Restricts access to users with specific internal roles.

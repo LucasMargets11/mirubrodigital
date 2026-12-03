@@ -7,6 +7,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.db import IntegrityError, transaction
 from rest_framework import serializers, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -112,6 +113,13 @@ def _clear_session_cookies(response: Response) -> None:
 	_clear_business_cookie(response)
 
 
+class PlatformStaffCommercialSession(PermissionDenied):
+	"""ADMIN-AUTH-01E (W2): el personal de Platform Admin no tiene sesión
+	comercial (D2). 403 sin crear ni tocar negocios, membresías ni cookies."""
+	default_detail = 'El personal de Mi Rubro usa el panel de administración.'
+	default_code = 'platform_staff'
+
+
 @transaction.atomic
 def _ensure_membership(user: User) -> Membership:
 	"""
@@ -128,6 +136,9 @@ def _ensure_membership(user: User) -> Membership:
 	without a Subscription will surface as source='none' via runtime resolver,
 	which correctly sets access_allowed=False until billing completes.
 	"""
+	# ADMIN-AUTH-01E (W2): nunca crea ni devuelve negocios para Platform Admin.
+	if _is_platform_staff(user):
+		raise PlatformStaffCommercialSession()
 	membership = (
 		Membership.objects.select_related('business')
 		.filter(user=user)
@@ -431,6 +442,8 @@ class MeView(APIView):
 	permission_classes = [IsAuthenticated]
 
 	def get(self, request: Request) -> Response:
+		if _is_platform_staff(request.user):
+			raise PlatformStaffCommercialSession()
 		memberships = list_user_memberships(request.user)
 		if not memberships:
 			membership = _ensure_membership(request.user)
@@ -453,6 +466,8 @@ class SwitchBusinessView(APIView):
 	permission_classes = [IsAuthenticated]
 
 	def post(self, request: Request) -> Response:
+		if _is_platform_staff(request.user):
+			raise PlatformStaffCommercialSession()
 		serializer = SwitchBusinessSerializer(data=request.data)
 		serializer.is_valid(raise_exception=True)
 		memberships = list_user_memberships(request.user)
