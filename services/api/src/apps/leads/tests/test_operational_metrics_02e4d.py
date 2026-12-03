@@ -24,6 +24,7 @@ from apps.leads.models import AgentAIExecution, AIProviderRate, Lead, LeadAgentM
 from apps.leads.services.ai_execution_metrics import P95_MIN_SAMPLES
 from apps.leads.services.whatsapp_metrics import whatsapp_metrics
 from apps.leads.tests.factories import make_business, make_channel, make_instance, make_state
+from apps.accounts.testing import force_admin_authenticate
 
 UTC = dt_timezone.utc
 # 2026-10-04 12:00 UTC = 09:00 Buenos Aires (the factories' Business timezone)
@@ -43,7 +44,7 @@ class _Base:
         self.instance = make_instance(f'agent-{uuid.uuid4().hex[:10]}')
         self.channel = make_channel(self.instance, self.biz, phone_number_id=str(uuid.uuid4().int)[:15])
         self.api = APIClient()
-        self.api.force_authenticate(_superadmin())
+        force_admin_authenticate(self.api, _superadmin())
 
     def execution(self, *, channel=None, model='gpt-4.1-mini', status='succeeded', error_code=None,
                   input_tokens=1200, output_tokens=180, cached=1024, latency=800, at=NOON, operation='response'):
@@ -199,7 +200,7 @@ class EndpointTests(_Base, TestCase):
         for role, expected in (('superadmin', 200), ('operations', 200), ('support_agent', 403),
                                ('content_admin', 403)):
             client = APIClient()
-            client.force_authenticate(_staff(role))
+            force_admin_authenticate(client, _staff(role))
             with self.subTest(role=role):
                 self.assertEqual(client.get(url(self.biz.pk)).status_code, expected)
         self.assertEqual(_client(_member(self.biz, 'owner')).get(url(self.biz.pk)).status_code, 403)

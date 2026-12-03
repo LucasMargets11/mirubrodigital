@@ -35,6 +35,7 @@ from apps.accounts.google_oauth_service import GoogleTokenPayload, GoogleVerifyR
 from apps.accounts.models import AccessAuditLog, AccountProfile, Membership
 from apps.billing.models import Plan, Subscription, SubscriptionV2
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -127,7 +128,7 @@ class AdminClientes04BBaseTest(TestCase):
         }
         payload.update(overrides)
         client = APIClient()
-        client.force_authenticate(user=self.superadmin)
+        force_admin_authenticate(client, self.superadmin)
         response = post_confirming_owner(client, PROVISION_URL, payload)  # PROD-02F4
         assert response.status_code == 201, response.data
         return response

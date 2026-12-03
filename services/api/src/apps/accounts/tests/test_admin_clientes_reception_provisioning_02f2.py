@@ -32,6 +32,7 @@ from apps.billing.services.ai_source import RECEPTION_SOURCE, resolve_ai_source
 from apps.business.entitlements import has_entitlement
 from apps.business.models import Business
 from apps.leads.models import AgentChannel, AgentCredential, AgentInstance
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 CLIENTS_URL = '/api/v1/platform-admin/clients/'
@@ -55,7 +56,7 @@ class _Base(TestCase):
         call_command('seed_appointments_catalog', stdout=StringIO())
         self.admin = _staff()
         self.client = APIClient()
-        self.client.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client, self.admin)
         self.starts_at = timezone.now().replace(microsecond=0) - timedelta(hours=1)
         self.ends_at = self.starts_at + timedelta(days=180)
 
@@ -243,7 +244,7 @@ class ReceptionRejectionTests(_Base):
     def test_only_superadmin_can_provision(self):
         for role in ('operations', 'support_agent', 'content_admin'):
             client = APIClient()
-            client.force_authenticate(user=_staff(role))
+            force_admin_authenticate(client, _staff(role))
             with self.subTest(role=role):
                 self.assertEqual(client.post(CLIENTS_URL, self.payload(), format='json').status_code, 403)
         self.assertIn(APIClient().post(CLIENTS_URL, self.payload(), format='json').status_code, (401, 403))

@@ -19,6 +19,7 @@ from apps.leads.models import ReceptionistConfig
 from apps.leads.services import receptionist_config as service
 
 from .test_receptionist_config_03a import complete
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 TENANT = '/api/v1/receptionist-config/'
@@ -34,7 +35,7 @@ def staff_client(role='superadmin') -> APIClient:
         user.account_profile.internal_role = role
         user.account_profile.save(update_fields=['internal_role'])
     client = APIClient()
-    client.force_authenticate(user=user)
+    force_admin_authenticate(client, user)
     return client
 
 

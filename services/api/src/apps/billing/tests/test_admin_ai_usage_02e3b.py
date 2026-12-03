@@ -25,6 +25,7 @@ from apps.billing.services.reception_ai_policy import (
 )
 from apps.billing.tests.test_reception_ai_consumption_02e2a import AI_SETTINGS, _add_months, _Base
 from apps.billing.tests.test_reception_service_02b import _business, _superadmin
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -47,7 +48,7 @@ class _AdminBase(_Base):
         super().setUp()
         self.admin = _superadmin()
         self.api = APIClient()
-        self.api.force_authenticate(self.admin)
+        force_admin_authenticate(self.api, self.admin)
 
     def overview(self, biz, client=None, expected=200, suffix=''):
         response = (client or self.api).get(base(biz.pk) + suffix)
@@ -92,7 +93,7 @@ class AdminAccessTests(_AdminBase, TestCase):
         for role, expected in (('superadmin', 200), ('operations', 200), ('support_agent', 403),
                                ('content_admin', 403)):
             client = APIClient()
-            client.force_authenticate(_staff(role))
+            force_admin_authenticate(client, _staff(role))
             for suffix in ('', 'history/', 'policies/'):
                 with self.subTest(role=role, suffix=suffix):
                     self.assertEqual(client.get(base(biz.pk) + suffix).status_code, expected)
@@ -111,7 +112,7 @@ class AdminAccessTests(_AdminBase, TestCase):
         user.account_profile.is_platform_staff = False
         user.account_profile.save(update_fields=['is_platform_staff'])
         client = APIClient()
-        client.force_authenticate(user)
+        force_admin_authenticate(client, user)
         self.assertEqual(client.get(base(biz.pk)).status_code, 403)
 
     def test_unknown_or_branch_business_is_404_and_writes_are_405(self):

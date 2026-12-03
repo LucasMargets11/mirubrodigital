@@ -40,6 +40,7 @@ from apps.accounts.tests.test_admin_clientes_04c_google_preauthorized import (
 from apps.accounts.tests.test_admin_clientes_reception_provisioning_02f2 import CLIENTS_URL, _Base, _staff
 from apps.billing.models import ReceptionAIUsagePolicy, SubscriptionV2
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 CONFIRM = 'existing_owner_requires_confirmation'
@@ -238,7 +239,7 @@ class ConfirmationBindingTests(_OwnerBase):
     def test_token_issued_to_another_admin_is_invalid(self):
         user, _ = _existing_owner()
         other_admin = APIClient()
-        other_admin.force_authenticate(user=_staff())
+        force_admin_authenticate(other_admin, _staff())
         token = self._token_for(user.email, client=other_admin)
         self._assert_invalid(self.provision(owner_email=user.email, attach_existing_owner=True, owner_confirmation_token=token))
 
@@ -378,7 +379,7 @@ class OwnerEligibilityTests(_OwnerBase):
         token = self.provision(owner_email=user.email).data['confirmation']['token']
         for role in ('operations', 'support_agent', 'content_admin'):
             client = APIClient()
-            client.force_authenticate(user=_staff(role))
+            force_admin_authenticate(client, _staff(role))
             with self.subTest(role=role):
                 response = client.post(CLIENTS_URL, self.payload(owner_email=user.email, attach_existing_owner=True,
                                                                  owner_confirmation_token=token), format='json')
@@ -431,7 +432,7 @@ class AuditAtomicityTests(_OwnerBase):
         user, _ = _existing_owner()
         prompt = self.provision(owner_email=user.email)
         client = APIClient(raise_request_exception=False)
-        client.force_authenticate(user=self.admin)
+        force_admin_authenticate(client, self.admin)
         with self._failing_on('ADMIN_CLIENT_CREATED'):
             response = client.post(CLIENTS_URL, self.payload(
                 owner_email=user.email, attach_existing_owner=True,

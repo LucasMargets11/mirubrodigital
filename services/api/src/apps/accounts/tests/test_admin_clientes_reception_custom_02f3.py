@@ -25,6 +25,7 @@ from apps.billing.services.ai_source import resolve_ai_source
 from apps.billing.services.reception_ai_policy import effective_reception_custom_policy
 from apps.business.models import Business
 from apps.leads.models import AgentChannel, AgentInstance
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -175,7 +176,7 @@ class CustomSafetyTests(_CustomBase):
         response = self.custom(owner_email='dueno@example.test')
         self.assertEqual((response.status_code, response.data['code']), (409, 'existing_owner_requires_confirmation'))
         operations = APIClient()
-        operations.force_authenticate(user=_staff('operations'))
+        force_admin_authenticate(operations, _staff('operations'))
         payload = self.payload(usage_tier='reception_custom', custom_included_sessions=10)
         self.assertEqual(operations.post(CLIENTS_URL, payload, format='json').status_code, 403)
         self.assertNothingCreated()

@@ -5,24 +5,92 @@ These permission classes protect /api/v1/platform-admin/ endpoints.
 They verify that the user is authenticated AND has is_platform_staff=True
 on their AccountProfile, optionally restricting by internal_role.
 """
+import time
+
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
+
+from apps.accounts.admin_tokens import AUTH_METHOD_BOOTSTRAP, AdminIdentity, read_admin_identity
+
+
+def _current_profile(user):
+    """Perfil leído de la base en cada request: el rol, el flag de staff y el
+    estado de MFA son los vigentes, no los cacheados en la instancia del
+    usuario (el post_save que crea el perfil deja una copia vieja cacheada)."""
+    from apps.accounts.models import AccountProfile
+    return AccountProfile.objects.filter(user_id=user.pk).first()
+
+
+def platform_admin_identity(request: Request, *, allow_bootstrap_enrollment: bool = False):
+    """ADMIN-AUTH-01C — identidad de Platform Admin de la request, o None.
+
+    Exige, sin excepciones: usuario autenticado y activo; perfil vigente con
+    `is_platform_staff` y un rol interno conocido; un access token emitido
+    por el login de admin (`read_admin_identity`: claims firmados y
+    consistentes) del mismo usuario; sesión dentro del límite absoluto; y MFA
+    completado con el MFA todavía activo en el perfil.
+
+    `allow_bootstrap_enrollment` admite además un token de bootstrap (sin
+    MFA) solo para completar el enrolamiento: el perfil aún sin MFA y el
+    bootstrap todavía abierto (`is_mfa_bootstrap_open`).
+
+    Tokens comerciales, tokens de admin legacy (sin claims), sesiones de
+    Django y `force_authenticate` sin token no tienen identidad: None.
+    Devuelve (identity, profile).
+    """
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated or not getattr(user, 'is_active', False):
+        return None
+    if getattr(user, 'pk', None) is None:
+        return None
+    identity: AdminIdentity | None = read_admin_identity(request.auth) if request.auth is not None else None
+    if identity is None or str(identity.user_id) != str(user.pk):
+        return None
+    if time.time() >= identity.absolute_expiry:
+        return None
+    profile = _current_profile(user)
+    if profile is None or not profile.is_platform_staff:
+        return None
+    if profile.internal_role not in INTERNAL_ROLE_SECTIONS:
+        return None
+    if identity.mfa:
+        if not profile.mfa_enabled:
+            return None
+    elif not (
+        allow_bootstrap_enrollment
+        and identity.auth_method == AUTH_METHOD_BOOTSTRAP
+        and not profile.mfa_enabled
+    ):
+        return None
+    if not identity.mfa:
+        from apps.accounts.admin_mfa import is_mfa_bootstrap_open
+        if not is_mfa_bootstrap_open():
+            return None
+    return identity, profile
 
 
 class IsPlatformStaff(BasePermission):
     """
-    Allows access only to users marked as platform staff.
+    Platform staff con identidad administrativa válida y MFA completado
+    (ver `platform_admin_identity`). Los permisos de rol (HasInternalRole,
+    allowed_internal_roles, chequeos de cada vista) siguen aplicando aparte.
     """
     message = 'Acceso restringido a personal interno de Mi Rubro.'
 
     def has_permission(self, request: Request, view) -> bool:
-        user = request.user
-        if not user or not user.is_authenticated:
-            return False
-        profile = getattr(user, 'account_profile', None)
-        if profile is None:
-            return False
-        return profile.is_platform_staff
+        return platform_admin_identity(request) is not None
+
+
+class IsPlatformStaffMFAEnrollment(BasePermission):
+    """
+    Solo para iniciar/confirmar el enrolamiento de MFA: acepta lo mismo que
+    IsPlatformStaff y además el token de bootstrap mientras el perfil no
+    tenga MFA y el bootstrap siga abierto.
+    """
+    message = IsPlatformStaff.message
+
+    def has_permission(self, request: Request, view) -> bool:
+        return platform_admin_identity(request, allow_bootstrap_enrollment=True) is not None
 
 
 class HasInternalRole(BasePermission):
@@ -40,7 +108,10 @@ class HasInternalRole(BasePermission):
         allowed = getattr(view, 'allowed_internal_roles', None)
         if not allowed:
             return True  # No role restriction specified → pass
-        profile = getattr(request.user, 'account_profile', None)
+        user = getattr(request, 'user', None)
+        if not user or not getattr(user, 'pk', None):
+            return False
+        profile = _current_profile(user)
         if profile is None:
             return False
         return profile.internal_role in allowed

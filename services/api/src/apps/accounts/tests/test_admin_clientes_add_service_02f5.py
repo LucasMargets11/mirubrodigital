@@ -44,6 +44,7 @@ from apps.customers.models import Customer
 from apps.leads.models import AgentChannel, AgentCredential, AgentInstance
 
 from django.contrib.auth import get_user_model
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -364,7 +365,7 @@ class AtomicityTests(_AddBase):
         business = _gestion_client()
         before = _snapshot(business)
         client = APIClient(raise_request_exception=False)
-        client.force_authenticate(user=self.admin)
+        force_admin_authenticate(client, self.admin)
         with patch('apps.accounts.platform_audit.record_platform_action', side_effect=RuntimeError('audit down')):
             response = self.add(business, client=client)
         self.assertEqual(response.status_code, 500)
@@ -427,7 +428,7 @@ class PayloadAndPermissionTests(_AddBase):
         business = _gestion_client()
         for role in ('operations', 'support_agent', 'content_admin'):
             client = APIClient()
-            client.force_authenticate(user=_staff(role))
+            force_admin_authenticate(client, _staff(role))
             with self.subTest(role=role):
                 self.assertEqual(self.add(business, client=client).status_code, 403)
         self.assertIn(self.add(business, client=APIClient()).status_code, (401, 403))

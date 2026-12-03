@@ -43,6 +43,7 @@ from apps.billing.tests.test_reception_service_02b import _business, _superadmin
 from apps.business.models import Business
 from apps.leads.models import ReceptionistConfig
 from apps.leads.tests.factories import enable_reception_attention
+from apps.accounts.testing import force_admin_authenticate
 
 Action = ReceptionAIUsagePolicyChange.Action
 
@@ -384,7 +385,7 @@ class ExtensionEndpointTests(_ExtBase, TestCase):
 
     def setUp(self):
         super().setUp()
-        self.client.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client, self.admin)
 
     def post(self, sub, data, business_id=None, client=None):
         return (client or self.client).post(
@@ -440,7 +441,7 @@ class ExtensionEndpointTests(_ExtBase, TestCase):
         self.assertIn(self.post(sub, data, client=anonymous).status_code, (401, 403))
         for user in (_staff('operations'), _business_user()):
             client = APIClient()
-            client.force_authenticate(user=user)
+            force_admin_authenticate(client, user)
             with self.subTest(user=user.username):
                 self.assertEqual(self.post(sub, data, client=client).status_code, 403)
         self.assertEqual(self.snapshot(sub)['current_period_end'], self.clip_end)

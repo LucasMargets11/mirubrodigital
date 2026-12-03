@@ -34,6 +34,7 @@ from apps.accounts.admin_mfa import (
     generate_totp_secret,
     get_provisioning_uri,
     hash_recovery_code,
+    is_mfa_bootstrap_open,
     is_otp_used,
     mark_otp_used,
     record_otp_failure,
@@ -54,8 +55,12 @@ from apps.accounts.admin_tokens import (
     AdminTokenPair,
     issue_admin_tokens,
 )
-from apps.accounts.models import AccessAuditLog, AccountProfile
-from apps.accounts.platform_permissions import IsPlatformStaff
+from apps.accounts.models import AccessAuditLog
+from apps.accounts.platform_permissions import (
+    IsPlatformStaff,
+    IsPlatformStaffMFAEnrollment,
+    platform_admin_identity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -345,28 +350,17 @@ class AdminLoginView(APIView):
                 'mfa_token': mfa_token,
             })
 
-        # MFA not enrolled — check bootstrap mode
-        bootstrap = getattr(settings, 'MFA_BOOTSTRAP_ENABLED', False)
-
-        # Runtime guard: even with bootstrap=true, refuse if all *other*
-        # platform staff already have MFA. This prevents bootstrap from
-        # staying open indefinitely after the initial enrollment window.
-        if bootstrap:
-            enrolled_count = AccountProfile.objects.filter(
-                is_platform_staff=True, mfa_enabled=True,
-            ).count()
-            if enrolled_count > 0:
-                # At least one admin has already enrolled MFA.
-                # This user should enroll through the normal invite/reset
-                # flow, not bootstrap.
-                bootstrap = False
-                logger.warning(
-                    'MFA bootstrap auto-disabled: %d admin(s) already enrolled. '
-                    'User %s must be enrolled by an existing admin. '
-                    'Set MFA_BOOTSTRAP_ENABLED=false in env.',
-                    enrolled_count,
-                    email,
-                )
+        # MFA not enrolled — check bootstrap mode. Runtime guard (shared with
+        # IsPlatformStaffMFAEnrollment): even with bootstrap=true, refuse once
+        # any platform staff has MFA, so bootstrap never stays open.
+        bootstrap = is_mfa_bootstrap_open()
+        if not bootstrap and getattr(settings, 'MFA_BOOTSTRAP_ENABLED', False):
+            logger.warning(
+                'MFA bootstrap auto-disabled: admin(s) already enrolled. '
+                'User %s must be enrolled by an existing admin. '
+                'Set MFA_BOOTSTRAP_ENABLED=false in env.',
+                email,
+            )
 
         if not bootstrap:
             # MFA is required but not enrolled, and bootstrap is disabled
@@ -581,9 +575,10 @@ class AdminMFAEnrollView(APIView):
     POST /api/v1/platform-admin/auth/mfa-enroll/
 
     Start TOTP enrollment. Returns secret, provisioning URI, and recovery codes.
-    Requires authenticated platform staff who hasn't enrolled yet.
+    Requires authenticated platform staff who hasn't enrolled yet. A bootstrap
+    (no-MFA) session is accepted here only (ADMIN-AUTH-01C).
     """
-    permission_classes = [IsAuthenticated, IsPlatformStaff]
+    permission_classes = [IsAuthenticated, IsPlatformStaffMFAEnrollment]
 
     def post(self, request: Request) -> Response:
         profile = request.user.account_profile
@@ -623,8 +618,12 @@ class AdminMFAConfirmView(APIView):
     POST /api/v1/platform-admin/auth/mfa-confirm/
 
     Confirm TOTP enrollment by verifying a code from the user's authenticator app.
+
+    ADMIN-AUTH-01C: a valid OTP here completes MFA for the current session
+    (password at login + this TOTP), so the session is re-issued as an MFA
+    session keeping the original auth_time (same 4 h absolute limit).
     """
-    permission_classes = [IsAuthenticated, IsPlatformStaff]
+    permission_classes = [IsAuthenticated, IsPlatformStaffMFAEnrollment]
 
     def post(self, request: Request) -> Response:
         profile = request.user.account_profile
@@ -659,16 +658,24 @@ class AdminMFAConfirmView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        identity, _ = platform_admin_identity(request, allow_bootstrap_enrollment=True)
+        mark_otp_used(request.user.id, otp_code)
         profile.mfa_enabled = True
         profile.mfa_enrolled_at = timezone.now()
         profile.save(update_fields=['mfa_enabled', 'mfa_enrolled_at', 'updated_at'])
 
         _audit('ADMIN_MFA_ENABLED', request, user=request.user)
 
-        return Response({
+        response = Response({
             'status': 'ok',
             'message': 'MFA activado correctamente.',
         })
+        if identity.auth_method == AUTH_METHOD_BOOTSTRAP:
+            # Contraseña (login) + este TOTP = MFA completo para esta sesión.
+            tokens = issue_admin_tokens(request.user, auth_method=AUTH_METHOD_TOTP, auth_time=identity.auth_time)
+            _set_admin_auth_cookies(response, tokens)
+            _audit('ADMIN_SESSION_MFA_COMPLETED', request, user=request.user)
+        return response
 
 
 # ── MFA Disable / Reset (requires reauth) ───────────────────────────────────

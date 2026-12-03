@@ -426,13 +426,14 @@ class AdminMFAEnrollmentTests(TestCase):
         cache.clear()
         self.client = APIClient()
         self.user, self.profile = _create_admin_user()
-        # Bootstrap login (no MFA)
-        self.client.post(ADMIN_LOGIN_URL, {
+        # Bootstrap login (no MFA): the client keeps the admin cookies it sets.
+        # ADMIN-AUTH-01C: the bootstrap session only reaches enrollment.
+        login = self.client.post(ADMIN_LOGIN_URL, {
             'email': 'admin@mirubro.com',
             'password': 'SecurePass123!',
         })
-        # Force authenticate for enrollment endpoints
-        self.client.force_authenticate(user=self.user)
+        self.assertEqual(login.status_code, 200)
+        self.assertIn('access_token', login.cookies)
 
     def test_enrollment_flow(self):
         """Full enrollment: enroll → scan QR → confirm with OTP."""
@@ -459,12 +460,21 @@ class AdminMFAEnrollmentTests(TestCase):
         self.assertIsNotNone(self.profile.mfa_enrolled_at)
 
     def test_double_enrollment_rejected(self):
-        """Cannot enroll again when MFA already enabled."""
+        """Cannot enroll again when MFA already enabled (MFA session → 400)."""
+        from apps.accounts.testing import force_admin_authenticate
+
+        force_admin_authenticate(self.client, self.user)   # MFA session, mfa_enabled=True
+
+        resp = self.client.post(MFA_ENROLL_URL)
+        self.assertEqual(resp.status_code, 400)
+
+    def test_bootstrap_session_cannot_enroll_once_mfa_enabled(self):
+        """The bootstrap session stops working once the profile has MFA."""
         self.profile.mfa_enabled = True
         self.profile.save()
 
         resp = self.client.post(MFA_ENROLL_URL)
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 403)
 
 
 @override_settings(
@@ -604,14 +614,33 @@ class AdminPermissionAfterLoginTests(TestCase):
         self.assertEqual(resp.status_code, 401)
 
     def test_admin_me_after_login(self):
-        """admin/me/ is accessible after bootstrap login."""
+        """Bootstrap login (no MFA) does not open admin/me/ (ADMIN-AUTH-01C)."""
         login_resp = self.client.post(ADMIN_LOGIN_URL, {
             'email': 'admin@mirubro.com',
             'password': 'SecurePass123!',
         })
         self.assertEqual(login_resp.status_code, 200)
-        # Use force_authenticate since cookies don't propagate in test client easily
-        self.client.force_authenticate(user=self.user)
+        # ADMIN-AUTH-01C: the bootstrap cookies (no MFA) do NOT open the panel.
+        resp = self.client.get('/api/v1/platform-admin/me/')
+        self.assertEqual(resp.status_code, 403)
+
+    def test_admin_me_after_mfa_login(self):
+        """admin/me/ is accessible with the cookies of a completed MFA login."""
+        import pyotp
+
+        secret = generate_totp_secret()
+        self.profile.mfa_secret_encrypted = encrypt_secret(secret)
+        self.profile.mfa_enabled = True
+        self.profile.save()
+        step1 = self.client.post(ADMIN_LOGIN_URL, {
+            'email': 'admin@mirubro.com',
+            'password': 'SecurePass123!',
+        })
+        step2 = self.client.post(MFA_VERIFY_URL, {
+            'mfa_token': step1.json()['mfa_token'],
+            'otp_code': pyotp.TOTP(secret, digits=6, interval=30).now(),
+        })
+        self.assertEqual(step2.status_code, 200)
         resp = self.client.get('/api/v1/platform-admin/me/')
         self.assertEqual(resp.status_code, 200)
 

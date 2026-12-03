@@ -21,6 +21,7 @@ from apps.accounts.access import (
 	select_membership,
 )
 from apps.accounts import auth_rate_limiter
+from apps.accounts.admin_tokens import TOKEN_SCOPE_CLAIM
 from apps.accounts import security_events
 from apps.accounts.models import AccessAuditLog, AccountProfile
 from apps.accounts.service_permissions import effective_permissions
@@ -73,6 +74,15 @@ def _set_auth_cookies(response: Response, refresh_token: RefreshToken) -> None:
 		max_age=settings.AUTH_COOKIE_REFRESH_MAX_AGE,
 		path=settings.AUTH_COOKIE_PATH,
 	)
+
+
+def _is_platform_staff(user) -> bool:
+	"""ADMIN-AUTH-01C (D2): el personal de Platform Admin no obtiene sesiones
+	comerciales; entra solo por /api/v1/platform-admin/auth/ (con MFA).
+	Se lee de la base, nunca de una copia cacheada del perfil."""
+	return bool(getattr(user, 'pk', None)) and AccountProfile.objects.filter(
+		user_id=user.pk, is_platform_staff=True,
+	).exists()
 
 
 def _clear_auth_cookies(response: Response) -> None:
@@ -270,6 +280,12 @@ class LoginView(APIView):
 			security_events.login_failed(email=identifier, ip=client_ip, reason='inactive_user')
 			return Response({'detail': 'Credenciales inválidas'}, status=status.HTTP_400_BAD_REQUEST)
 
+		# D2: misma respuesta genérica; sin membership, cookies ni negocio HQ.
+		if _is_platform_staff(authenticated_user):
+			auth_rate_limiter.record_failed_attempt(client_ip, identifier)
+			security_events.login_failed(email=identifier, ip=client_ip, reason='platform_staff')
+			return Response({'detail': 'Credenciales inválidas'}, status=status.HTTP_400_BAD_REQUEST)
+
 		auth_rate_limiter.reset_on_success(client_ip, identifier)
 		membership = _ensure_membership(authenticated_user)
 		refresh = RefreshToken.for_user(authenticated_user)
@@ -376,6 +392,19 @@ class RefreshView(APIView):
 			user = User.objects.get(id=refresh['user_id'])
 		except (TokenError, User.DoesNotExist, KeyError):
 			security_events.refresh_failed(ip=client_ip, reason='invalid_token')
+			response = Response({'detail': 'Refresh token inválido'}, status=status.HTTP_401_UNAUTHORIZED)
+			_clear_session_cookies(response)
+			return response
+
+		# ADMIN-AUTH-01C: un refresh de Platform Admin nunca se canjea por una
+		# sesión comercial (7 d, sin MFA). No se blacklistea ni se borran las
+		# cookies: son las de la sesión de admin, que sigue siendo válida.
+		if refresh.get(TOKEN_SCOPE_CLAIM) is not None:
+			security_events.refresh_failed(ip=client_ip, reason='admin_token')
+			return Response({'detail': 'Refresh token inválido'}, status=status.HTTP_401_UNAUTHORIZED)
+		# D2: tokens comerciales legacy de staff tampoco se renuevan.
+		if _is_platform_staff(user):
+			security_events.refresh_failed(ip=client_ip, reason='platform_staff')
 			response = Response({'detail': 'Refresh token inválido'}, status=status.HTTP_401_UNAUTHORIZED)
 			_clear_session_cookies(response)
 			return response
@@ -572,6 +601,14 @@ class ResendVerificationView(APIView):
 # Google OAuth
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _staff_commercial_login_blocked() -> Response:
+	return Response(
+		{'code': 'platform_staff_commercial_login_blocked',
+		 'detail': 'Esta cuenta ingresa solo por el panel de administración.'},
+		status=status.HTTP_403_FORBIDDEN,
+	)
+
+
 class GoogleAuthView(APIView):
 	"""
 	POST /api/v1/auth/google/
@@ -630,6 +667,8 @@ class GoogleAuthView(APIView):
 		if user is None:
 			try:
 				user = User.objects.get(email__iexact=payload.email)
+				if _is_platform_staff(user):
+					return _staff_commercial_login_blocked()
 				profile, _ = AccountProfile.objects.get_or_create(user=user)
 				if not profile.google_sub:
 					profile.google_sub = payload.sub
@@ -680,6 +719,11 @@ class GoogleAuthView(APIView):
 				status=status.HTTP_403_FORBIDDEN,
 			)
 
+		# D2: staff nunca obtiene una sesión comercial (cubre sub ya vinculado
+		# y la carrera de creación).
+		if _is_platform_staff(user):
+			return _staff_commercial_login_blocked()
+
 		# 5. Common path: ensure membership + emit cookies
 		membership = _ensure_membership(user)
 		refresh = RefreshToken.for_user(user)
@@ -729,9 +773,11 @@ def _parse_positive_int(value):
 
 def _require_preauthorized_user(user):
 	"""Section 3 eligibility: user active and has an AccountProfile. Subscription
-	state is irrelevant and never checked. is_platform_staff/internal_role are
-	irrelevant to this endpoint."""
+	state is irrelevant and never checked. internal_role never authorizes
+	anything here; platform staff is rejected (ADMIN-AUTH-01C, D2)."""
 	if not user.is_active:
+		raise _GooglePreauthorizedRejected()
+	if _is_platform_staff(user):
 		raise _GooglePreauthorizedRejected()
 	if getattr(user, 'account_profile', None) is None:
 		raise _GooglePreauthorizedRejected()
@@ -874,8 +920,8 @@ class GooglePreauthorizedLoginView(APIView):
 
 	Eligibility (checked before any write): user.is_active, has
 	AccountProfile, has an active owner Membership. Subscription state is
-	irrelevant. is_platform_staff/internal_role are never treated as
-	authorization here.
+	irrelevant. internal_role is never treated as authorization here;
+	platform staff is rejected with the same generic 401 (ADMIN-AUTH-01C).
 
 	Every rejection (unknown email, ambiguous email, inactive user, missing
 	profile, missing/inactive owner Membership, sub linked elsewhere, sub
@@ -1142,9 +1188,10 @@ class ChangePasswordView(APIView):
 			profile.save(update_fields=['must_change_password'])
 
 		# Re-issue tokens so the user stays logged in
-		refresh = RefreshToken.for_user(user)
 		response = Response({'status': 'ok', 'message': 'Contraseña actualizada exitosamente.'})
-		_set_auth_cookies(response, refresh)
+		# D2: staff conserva su sesión de admin; nunca se le emite una comercial.
+		if not _is_platform_staff(user):
+			_set_auth_cookies(response, RefreshToken.for_user(user))
 
 		# Audit
 		try:
@@ -1215,10 +1262,10 @@ class ForceChangePasswordView(APIView):
 		profile.must_change_password = False
 		profile.save(update_fields=['must_change_password'])
 
-		# Re-issue tokens
-		refresh = RefreshToken.for_user(user)
+		# Re-issue tokens (D2: never a commercial session for platform staff)
 		response = Response({'status': 'ok', 'message': 'Contraseña actualizada exitosamente.'})
-		_set_auth_cookies(response, refresh)
+		if not _is_platform_staff(user):
+			_set_auth_cookies(response, RefreshToken.for_user(user))
 
 		# Audit
 		try:

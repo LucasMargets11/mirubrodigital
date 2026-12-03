@@ -25,6 +25,7 @@ from apps.billing.checkout_session_service import start_checkout
 from apps.billing.models import Plan, SubscriptionV2
 from apps.business.entitlements import has_appointments_leads_access, has_entitlement
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 CLIENTS_URL = '/api/v1/platform-admin/clients/'
@@ -47,7 +48,7 @@ class TurnosIAProvisioningTests(TestCase):
     def setUp(self):
         call_command('seed_appointments_catalog', stdout=StringIO())
         self.client = APIClient()
-        self.client.force_authenticate(user=_superadmin())
+        force_admin_authenticate(self.client, _superadmin())
         self.starts_at = timezone.now().replace(microsecond=0)
         self.ends_at = self.starts_at + timedelta(days=180)
 
