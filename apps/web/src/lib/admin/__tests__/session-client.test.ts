@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 
-import { getAdminSessionStatus, postAdminSessionRefresh, adminLogout } from '@/lib/admin/client';
+import {
+  adminChangePassword, getAdminSessionStatus, postAdminSessionRefresh, adminLogout,
+} from '@/lib/admin/client';
 import { LOGOUT_STORE_KEY, SESSION_STORE_KEY } from '@/lib/admin/session-coordination';
 
 function jsonResponse(status: number, body: unknown) {
@@ -76,5 +78,69 @@ describe('ADMIN-AUTH-01F — admin session client', () => {
     await postAdminSessionRefresh();
     const dump = JSON.stringify({ ...window.localStorage }) + JSON.stringify({ ...window.sessionStorage });
     expect(dump).not.toMatch(/eyJ|access_token|refresh_token/);
+  });
+});
+
+const CHANGE_INPUT = {
+  current_password: 'Actual-Clave-1',
+  new_password: 'Nueva-Clave-2026',
+  new_password_confirm: 'Nueva-Clave-2026',
+  otp_code: '123456',
+};
+
+function withHeaders(response: ReturnType<typeof jsonResponse>, headers: Record<string, string> = {}) {
+  return { ...response, headers: { get: (name: string) => headers[name] ?? null } };
+}
+
+describe('ADMIN-AUTH-01F.1 — admin change password client', () => {
+  beforeEach(() => window.localStorage.clear());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('posts to the admin endpoint and signals every tab to leave on success', async () => {
+    window.localStorage.setItem(SESSION_STORE_KEY, JSON.stringify({ accessExpiresAt: 1 }));
+    const fetchMock = vi.fn().mockResolvedValue(withHeaders(jsonResponse(200, { status: 'ok' })));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({ status: 'ok' });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/api\/v1\/platform-admin\/auth\/change-password\/$/);
+    expect(init).toMatchObject({ method: 'POST', credentials: 'include' });
+    expect(JSON.parse(init.body)).toEqual(CHANGE_INPUT);
+    expect(window.localStorage.getItem(LOGOUT_STORE_KEY)).not.toBeNull();
+    expect(window.localStorage.getItem(SESSION_STORE_KEY)).toBeNull();
+    const dump = JSON.stringify({ ...window.localStorage }) + JSON.stringify({ ...window.sessionStorage });
+    expect(dump).not.toContain('Clave');
+  });
+
+  it('a revoked session ends every tab; other failures keep the session', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(withHeaders(jsonResponse(401, { code: 'session_revoked' }))));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({ status: 'session_ended' });
+    expect(window.localStorage.getItem(LOGOUT_STORE_KEY)).not.toBeNull();
+
+    window.localStorage.clear();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(withHeaders(jsonResponse(400, { code: 'invalid_credentials' }))));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({
+      status: 'error', code: 'invalid_credentials', errors: undefined,
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(withHeaders(jsonResponse(400, {
+      code: 'weak_password', errors: ['Muy común.', 3],
+    }))));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({
+      status: 'error', code: 'weak_password', errors: ['Muy común.'],
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      withHeaders(jsonResponse(429, { code: 'too_many_attempts' }), { 'Retry-After': '900' }),
+    ));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({
+      status: 'error', code: 'too_many_attempts', retryAfter: 900,
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(withHeaders(jsonResponse(403, {}))));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({ status: 'error', code: 'unauthorized' });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(withHeaders(jsonResponse(503, {}))));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({ status: 'error', code: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+    await expect(adminChangePassword(CHANGE_INPUT)).resolves.toEqual({ status: 'error', code: 'network' });
+    expect(window.localStorage.getItem(LOGOUT_STORE_KEY)).toBeNull();
   });
 });

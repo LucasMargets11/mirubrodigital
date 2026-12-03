@@ -19,6 +19,11 @@ de estos claims:
                         tokens de la sesión para revocarlos juntos
                         (apps.accounts.admin_sessions). Tokens previos a 01D
                         no lo traen: no se renuevan.
+  cfp                   (01F.1) huella de la credencial: HMAC (SECRET_KEY) del
+                        hash de contraseña vigente al emitir. Cambiar la
+                        contraseña invalida TODOS los tokens de admin del
+                        usuario, access incluidos (admin_session_problem →
+                        'credentials_changed'). Nunca expone el hash.
 
 Vigencia (servidor y cookies coherentes):
   - access: ADMIN_ACCESS_TOKEN_MINUTES (15), nunca más allá del tope absoluto.
@@ -35,6 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.conf import settings
+from django.utils.crypto import salted_hmac
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken, Token
 
 TOKEN_SCOPE_CLAIM = 'token_scope'
@@ -46,6 +52,8 @@ AUTH_METHOD_CLAIM = 'auth_method'
 MFA_CLAIM = 'mfa'
 AMR_CLAIM = 'amr'
 SESSION_ID_CLAIM = 'sid'
+CREDENTIAL_CLAIM = 'cfp'
+_CREDENTIAL_SALT = 'apps.accounts.admin_tokens.credential_fingerprint'
 
 AUTH_METHOD_TOTP = 'totp'
 AUTH_METHOD_RECOVERY_CODE = 'recovery_code'
@@ -88,10 +96,17 @@ class AdminIdentity:
     amr: tuple[str, ...]
     claims_version: int
     session_id: str | None = None
+    credential_fp: str | None = None
 
     @property
     def absolute_expiry(self) -> int:
         return self.auth_time + int(admin_session_max_age().total_seconds())
+
+
+def credential_fingerprint(user) -> str:
+    """ADMIN-AUTH-01F.1 — huella de la contraseña vigente (mismo patrón que
+    `get_session_auth_hash` de Django): cambia con cada `set_password`."""
+    return salted_hmac(_CREDENTIAL_SALT, user.password or '', algorithm='sha256').hexdigest()[:32]
 
 
 def _seconds_until(exp: int, now: datetime | None = None) -> int:
@@ -145,6 +160,7 @@ def issue_admin_tokens(
     refresh[MFA_CLAIM] = mfa
     refresh[AMR_CLAIM] = list(amr)
     refresh[SESSION_ID_CLAIM] = session_id or refresh['jti']
+    refresh[CREDENTIAL_CLAIM] = credential_fingerprint(user)
     refresh['exp'] = absolute_exp
     _sync_outstanding(refresh)
 
@@ -174,6 +190,9 @@ def read_admin_identity(token: Token | dict) -> AdminIdentity | None:
     session_id = payload.get(SESSION_ID_CLAIM)
     if session_id is not None and (type(session_id) is not str or not session_id):
         return None
+    credential_fp = payload.get(CREDENTIAL_CLAIM)
+    if credential_fp is not None and (type(credential_fp) is not str or not credential_fp):
+        return None
     if version != CLAIMS_VERSION or type(auth_time) is not int or method not in _METHODS:
         return None
     if type(mfa) is not bool or not isinstance(amr, list) or user_id is None:
@@ -184,6 +203,7 @@ def read_admin_identity(token: Token | dict) -> AdminIdentity | None:
     return AdminIdentity(
         user_id=user_id, auth_time=auth_time, auth_method=method, mfa=mfa,
         amr=tuple(amr), claims_version=version, session_id=session_id,
+        credential_fp=credential_fp,
     )
 
 

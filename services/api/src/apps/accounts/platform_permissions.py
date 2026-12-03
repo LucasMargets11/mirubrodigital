@@ -7,10 +7,16 @@ on their AccountProfile, optionally restricting by internal_role.
 """
 import time
 
+from django.utils.crypto import constant_time_compare
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 
-from apps.accounts.admin_tokens import AUTH_METHOD_BOOTSTRAP, AdminIdentity, read_admin_identity
+from apps.accounts.admin_tokens import (
+    AUTH_METHOD_BOOTSTRAP,
+    AdminIdentity,
+    credential_fingerprint,
+    read_admin_identity,
+)
 
 
 def _current_profile(user):
@@ -33,6 +39,8 @@ def admin_session_problem(user, identity: AdminIdentity | None, profile, *,
       not_admin_token   token sin claims de admin válidos o de otro usuario.
       session_expired   superó el tope absoluto (auth_time + 4 h).
       role_revoked      perfil sin staff o con rol interno desconocido.
+      credentials_changed  (01F.1) la contraseña cambió después de emitirse
+                        el token (o token previo a 01F.1, sin huella `cfp`).
       mfa_reset         token con MFA pero el perfil ya no tiene MFA activo.
       mfa_incomplete    token de bootstrap fuera del enrolamiento.
       bootstrap_closed  token de bootstrap con el bootstrap ya cerrado.
@@ -47,6 +55,10 @@ def admin_session_problem(user, identity: AdminIdentity | None, profile, *,
         return 'role_revoked'
     if profile.internal_role not in INTERNAL_ROLE_SECTIONS:
         return 'role_revoked'
+    if identity.credential_fp is None or not constant_time_compare(
+        identity.credential_fp, credential_fingerprint(user),
+    ):
+        return 'credentials_changed'
     if identity.mfa:
         if not profile.mfa_enabled:
             return 'mfa_reset'

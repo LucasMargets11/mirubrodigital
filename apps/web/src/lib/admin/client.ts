@@ -184,6 +184,63 @@ export async function adminLogout(): Promise<void> {
   }
 }
 
+// ── ADMIN-AUTH-01F.1: cambio de contraseña propia ──────────────────────────
+
+export type AdminChangePasswordInput = {
+  current_password: string;
+  new_password: string;
+  new_password_confirm: string;
+  otp_code: string;
+};
+
+export type AdminChangePasswordResult =
+  /** Contraseña cambiada: el backend revocó todas las sesiones y limpió cookies. */
+  | { status: 'ok' }
+  /** La sesión ya no es válida (p. ej. otro cambio concurrente): ir al login. */
+  | { status: 'session_ended' }
+  | { status: 'error'; code: string; errors?: string[]; retryAfter?: number };
+
+/**
+ * POST /api/v1/platform-admin/auth/change-password/ — con el lock de sesión
+ * de este navegador (nunca en paralelo con una renovación). En éxito o sesión
+ * terminada avisa a las demás pestañas (`markAdminLoggedOut`): todas vuelven
+ * al login. Los valores nunca se guardan ni se registran.
+ */
+export async function adminChangePassword(input: AdminChangePasswordInput): Promise<AdminChangePasswordResult> {
+  try {
+    const response = await withAdminSessionLock(
+      () => request('/api/v1/platform-admin/auth/change-password/', input),
+      { timeoutMs: LOGOUT_LOCK_TIMEOUT_MS },
+    );
+    const data = await response.json().catch(() => ({}));
+    const code = typeof data?.code === 'string' ? data.code : '';
+    if (response.ok) {
+      markAdminLoggedOut();
+      return { status: 'ok' };
+    }
+    if (response.status === 401 && code === 'session_revoked') {
+      markAdminLoggedOut();
+      return { status: 'session_ended' };
+    }
+    if (response.status === 429) {
+      const retryAfter = parseInt(response.headers?.get?.('Retry-After') ?? '', 10);
+      return {
+        status: 'error',
+        code: 'too_many_attempts',
+        retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
+      };
+    }
+    if (response.status === 401 || response.status === 403) return { status: 'error', code: 'unauthorized' };
+    if (response.status >= 500) return { status: 'error', code: 'unavailable' };
+    const errors = Array.isArray(data?.errors)
+      ? data.errors.filter((e: unknown): e is string => typeof e === 'string')
+      : undefined;
+    return { status: 'error', code: code || 'unknown', errors };
+  } catch {
+    return { status: 'error', code: 'network' };
+  }
+}
+
 // ── ADMIN-AUTH-01F: renovación de la sesión de admin ────────────────────────
 
 const SESSION_REQUEST_TIMEOUT_MS = 15_000;

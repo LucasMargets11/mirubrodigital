@@ -18,10 +18,12 @@ import {
   X,
   Tag,
   Bell,
+  KeyRound,
 } from 'lucide-react';
 
 import { NotificationBell } from '@/components/admin/notification-bell';
 import { AdminSessionKeeper } from '@/components/admin/admin-session-keeper';
+import { AdminChangePasswordModal } from '@/components/admin/admin-change-password';
 
 import { cn } from '@/lib/utils';
 import { adminLogout } from '@/lib/admin/client';
@@ -62,6 +64,7 @@ function AdminSidebarContent({
 }) {
   const pathname = usePathname() ?? '/admin';
   const [isPending, startTransition] = useTransition();
+  const [passwordOpen, setPasswordOpen] = useState(false);
 
   const authorizedItems = ALL_NAV_ITEMS.filter((item) =>
     session.authorized_sections.includes(item.section),
@@ -149,6 +152,16 @@ function AdminSidebarContent({
           </div>
           <button
             type="button"
+            onClick={() => setPasswordOpen(true)}
+            disabled={isPending}
+            className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-50 transition-colors"
+            aria-label="Cambiar contraseña"
+            title="Cambiar contraseña"
+          >
+            <KeyRound className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
             onClick={handleLogout}
             disabled={isPending}
             className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-50 transition-colors"
@@ -159,6 +172,7 @@ function AdminSidebarContent({
           </button>
         </div>
       </div>
+      <AdminChangePasswordModal open={passwordOpen} onClose={() => setPasswordOpen(false)} />
     </div>
   );
 }

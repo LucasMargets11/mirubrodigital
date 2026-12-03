@@ -14,13 +14,14 @@ de la fila `AccountProfile` del usuario (FOR NO KEY UPDATE). Así:
     lock) ve el refresh nuevo ya confirmado y lo revoca junto con el resto
     de la sesión; si gana el logout, la renovación encuentra su token
     revocado. Ninguna intercalación deja un refresh vivo de la sesión.
-  - Reset de MFA: revoca todas las sesiones de admin del usuario bajo el
-    mismo lock.
+  - Reset de MFA y cambio de contraseña (01F.1): revocan todas las sesiones
+    de admin del usuario bajo el mismo lock.
 
 Vigencia residual: los access tokens son stateless; uno ya emitido sigue
 siendo aceptado hasta su exp (≤ 15 min, nunca más allá del tope absoluto)
 aunque la sesión se haya cerrado, salvo que el usuario, el rol o el MFA
-dejen de ser válidos (IsPlatformStaff los relee en cada request). Ningún
+dejen de ser válidos o la contraseña cambie (IsPlatformStaff los relee en
+cada request; la contraseña vía la huella `cfp`). Ningún
 token de una sesión cerrada puede renovarse.
 """
 from __future__ import annotations
@@ -50,7 +51,9 @@ from apps.accounts.platform_permissions import admin_session_problem
 # se limpian las cookies. El resto (token ajeno, rotado, bootstrap) se
 # rechaza sin tocar nada: las cookies pueden ser de otra sesión válida o de
 # la renovación concurrente que ganó.
-SESSION_DEAD_REASONS = frozenset({'inactive_user', 'role_revoked', 'mfa_reset', 'session_expired'})
+SESSION_DEAD_REASONS = frozenset({
+    'inactive_user', 'role_revoked', 'mfa_reset', 'session_expired', 'credentials_changed',
+})
 
 
 class AdminRefreshRejected(Exception):

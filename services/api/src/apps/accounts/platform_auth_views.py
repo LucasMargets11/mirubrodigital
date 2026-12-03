@@ -17,6 +17,9 @@ import time
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.hashers import check_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -62,12 +65,15 @@ from apps.accounts.admin_tokens import (
     AUTH_METHOD_TOTP,
     AdminTokenPair,
     issue_admin_tokens,
+    read_admin_identity,
 )
 from apps.accounts.models import AccessAuditLog
+from apps.accounts.services import EmailService
 from apps.accounts.throttles import RefreshTokenThrottle
 from apps.accounts.platform_permissions import (
     IsPlatformStaff,
     IsPlatformStaffMFAEnrollment,
+    admin_session_problem,
     platform_admin_identity,
 )
 
@@ -836,5 +842,161 @@ class AdminLogoutView(APIView):
             actor = User.objects.filter(pk=identity.user_id).first()
             _audit('ADMIN_LOGOUT', request, user=actor, revoked_tokens=count)
         response = Response({'status': 'logged_out'})
+        _clear_admin_auth_cookies(response)
+        return response
+
+
+# ── Cambio de contraseña propia (ADMIN-AUTH-01F.1) ──────────────────────────
+
+PASSWORD_CHANGE_REJECTED = 'La contraseña actual o el código de verificación no son válidos.'
+_PASSWORD_MAX = 256
+
+
+class AdminChangePasswordSerializer(serializers.Serializer):
+    current_password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=_PASSWORD_MAX)
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=_PASSWORD_MAX)
+    new_password_confirm = serializers.CharField(
+        write_only=True, trim_whitespace=False, max_length=_PASSWORD_MAX,
+    )
+    otp_code = serializers.RegexField(r'^\d{6}$', write_only=True)
+
+
+def _password_change_error(code: str, detail: str, http_status=status.HTTP_400_BAD_REQUEST, **extra):
+    return Response({'detail': detail, 'code': code, **extra}, status=http_status)
+
+
+class AdminChangePasswordView(APIView):
+    """
+    POST /api/v1/platform-admin/auth/change-password/
+    Body: current_password, new_password, new_password_confirm, otp_code (TOTP).
+
+    Solo el propio usuario de Platform Admin, con sesión de admin vigente y
+    MFA completado (IsPlatformStaff). Exige la contraseña actual y un TOTP
+    nuevo en la misma request (verificación reciente del segundo factor; no
+    se aceptan códigos de recuperación ni códigos ya usados).
+
+    En una transacción, bajo el lock del perfil que comparten refresh, logout
+    y reset de MFA (admin_sessions): cambia la contraseña, revoca todos los
+    refresh de admin del usuario y registra la auditoría (estricta: si falla,
+    no cambia nada). Los access tokens ya emitidos dejan de valer por la
+    huella de credencial `cfp` (admin_tokens). Responde limpiando cookies:
+    el panel vuelve al login.
+
+    Intentos: contraseña actual o TOTP incorrectos suman al contador de
+    intentos de MFA del usuario (lockout compartido con el login) + throttle
+    `admin_mfa`. Nunca se registran contraseñas ni códigos.
+
+    Errores (`code`): invalid_request, password_mismatch, password_unchanged,
+    weak_password (+ `errors`), invalid_credentials, mfa_unavailable (400);
+    session_revoked (401, cookies limpias); too_many_attempts (429).
+    """
+    permission_classes = [IsAuthenticated, IsPlatformStaff]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'admin_mfa'
+
+    def post(self, request: Request) -> Response:
+        user_id = request.user.pk
+
+        allowed, retry_after = check_otp_attempts(user_id)
+        if not allowed:
+            _audit('ADMIN_PASSWORD_CHANGE_FAILED', request, user=request.user, reason='locked_out')
+            resp = _password_change_error(
+                'too_many_attempts', 'Demasiados intentos. Esperá antes de reintentar.',
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            resp['Retry-After'] = str(retry_after)
+            return resp
+
+        serializer = AdminChangePasswordSerializer(data=request.data)
+        if not serializer.is_valid():
+            return _password_change_error(
+                'invalid_request', 'Completá todos los campos.', fields=sorted(serializer.errors),
+            )
+        data = serializer.validated_data
+        current, new, otp_code = data['current_password'], data['new_password'], data['otp_code']
+        if new != data['new_password_confirm']:
+            return _password_change_error('password_mismatch', 'La confirmación no coincide con la nueva contraseña.')
+        if new == current:
+            return _password_change_error('password_unchanged', 'La nueva contraseña debe ser distinta de la actual.')
+        try:
+            validate_password(new, user=request.user)
+        except DjangoValidationError as exc:
+            return _password_change_error(
+                'weak_password', 'La nueva contraseña no cumple los requisitos.', errors=list(exc.messages),
+            )
+
+        outcome = None
+        revoked = 0
+        with transaction.atomic():
+            profile = lock_admin_profile(user_id)
+            user = User.objects.select_for_update().filter(pk=user_id).first()
+            identity = read_admin_identity(request.auth) if request.auth is not None else None
+            # Bajo el lock: un cambio concurrente ya confirmado deja esta
+            # sesión sin vigencia (huella vieja) y no se aplica dos veces.
+            if admin_session_problem(user, identity, profile) is not None:
+                outcome = 'session_revoked'
+            # check_password sin setter: nunca re-hashea (no mueve la huella).
+            elif not check_password(current, user.password):
+                outcome = 'invalid_password'
+            elif is_otp_used(user_id, otp_code):
+                outcome = 'otp_replayed'
+            else:
+                try:
+                    secret = decrypt_secret(profile.mfa_secret_encrypted)
+                except Exception:
+                    secret = None
+                if secret is None:
+                    outcome = 'mfa_unavailable'
+                elif not verify_totp(secret, otp_code):
+                    outcome = 'invalid_otp'
+            if outcome is None:
+                mark_otp_used(user_id, otp_code)
+                user.set_password(new)
+                user.save(update_fields=['password'])
+                if profile.must_change_password:
+                    profile.must_change_password = False
+                    profile.save(update_fields=['must_change_password', 'updated_at'])
+                revoked = revoke_all_admin_sessions_locked(user_id)
+                AccessAuditLog.objects.create(
+                    action='ADMIN_PASSWORD_CHANGED',
+                    actor=user,
+                    target_user=user,
+                    business=None,
+                    details={
+                        'source': 'platform_admin_self_change',
+                        'second_factor': 'totp',
+                        'revoked_refresh_tokens': revoked,
+                        'all_admin_sessions_revoked': True,
+                    },
+                    ip_address=_get_client_ip(request),
+                    user_agent=_user_agent(request),
+                    actor_type=AccessAuditLog.ActorType.USER,
+                )
+                transaction.on_commit(lambda: EmailService.send_password_changed_email(user))
+
+        if outcome == 'session_revoked':
+            _audit('ADMIN_PASSWORD_CHANGE_FAILED', request, user=request.user, reason='session_revoked')
+            response = _password_change_error(
+                'session_revoked', REFRESH_REJECTED, status.HTTP_401_UNAUTHORIZED,
+            )
+            _clear_admin_auth_cookies(response)
+            return response
+        if outcome == 'mfa_unavailable':
+            _audit('ADMIN_PASSWORD_CHANGE_FAILED', request, user=request.user, reason='mfa_unavailable')
+            return _password_change_error(
+                'mfa_unavailable', 'No se pudo verificar el segundo factor. Contactá a un superadmin.',
+            )
+        if outcome is not None:
+            record_otp_failure(user_id)
+            _audit('ADMIN_PASSWORD_CHANGE_FAILED', request, user=request.user, reason=outcome)
+            _artificial_delay()
+            return _password_change_error('invalid_credentials', PASSWORD_CHANGE_REJECTED)
+
+        reset_otp_attempts(user_id)
+        response = Response({
+            'status': 'ok',
+            'sessions_revoked': True,
+            'message': 'Contraseña actualizada. Se cerraron todas las sesiones de administración.',
+        })
         _clear_admin_auth_cookies(response)
         return response
