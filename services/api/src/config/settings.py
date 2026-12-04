@@ -426,6 +426,10 @@ MP_TOKEN_ENCRYPTION_KEY = os.getenv('MP_TOKEN_ENCRYPTION_KEY', '')
 # provisioning/verifying agent credentials fails closed (never plaintext).
 # Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 AGENT_SECRET_ENCRYPTION_KEY = os.getenv('AGENT_SECRET_ENCRYPTION_KEY', '')
+# PROD-13D: rotation window only. Previous key(s), comma-separated, accepted
+# to decrypt until `provision_agent --reencrypt-secrets` moves every stored
+# secret (AgentCredential, WhatsAppAuthorization) to the current key.
+AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS = os.getenv('AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS', '')
 
 # AGENT 02B: habilita el receiver PUT /api/v1/integrations/agent/leads/<uuid>/.
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY

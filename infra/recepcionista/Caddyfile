@@ -10,6 +10,21 @@
 	admin off
 	auto_https off
 	persist_config off
+	# PROD-13D: Caddy escribe el request (uri con query) en sus errores (p. ej.
+	# bot caído → 502). El GET de verificación de Meta lleva el verify token en
+	# la query: se reemplaza en todo log. Una query que no se puede
+	# interpretar se descarta entera
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace hub.verify_token REDACTED
+				}
+			}
+		}
+	}
 	servers :8443 {
 		protocols h1 h2
 	}

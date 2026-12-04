@@ -10,6 +10,7 @@
 #   recepcionista-migrate   prisma migrate deploy, una ejecución, sale 0
 #   recepcionista           el bot (única instancia, BOT_ENABLED=false)
 #   recepcionista-tls       terminador TLS interno (CA privada, sin puertos)
+#   recepcionista-egress    única salida a Internet: Meta y OpenAI por SNI (13D)
 #
 # Ningún servicio publica puertos hacia afuera. Única excepción (PROD-13C):
 # recepcionista-tls publica el webhook de Meta en 127.0.0.1:8480 para el nginx
@@ -111,14 +112,16 @@ services:
     # SIGTERM → drenaje (SHUTDOWN_TIMEOUT_MS ≤ 30 s) → exit 0; el margen evita SIGKILL
     stop_signal: SIGTERM
     stop_grace_period: 40s
+    # PROD-13D: ninguna red con salida. Meta y OpenAI solo por el egress
     networks:
       recepcionista-db: {}
       recepcionista-link: {}
-      recepcionista-egress: {}
+      recepcionista-egress-gw: {}
     depends_on:
       recepcionista-postgres: { condition: service_healthy }
       recepcionista-migrate: { condition: service_completed_successfully }
       recepcionista-tls: { condition: service_healthy }
+      recepcionista-egress: { condition: service_healthy }
     deploy:
       replicas: 1
       resources:
@@ -166,6 +169,36 @@ services:
         limits: { cpus: '0.25', memory: 64M }
     <<: *hardening
 
+  recepcionista-egress:
+    # PROD-13D: única salida a Internet del proyecto. Passthrough TCP por SNI
+    # (mecanismo de PROD-10E4B): solo graph.facebook.com y api.openai.com,
+    # sin terminar TLS (no tiene claves ni ve el contenido). Cualquier otro
+    # nombre o conexión sin SNI se corta. Ver egress/nginx.conf
+    image: nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    container_name: mirubro-recepcionista-egress
+    restart: unless-stopped
+    user: '101:101'
+    # Sin los scripts de /docker-entrypoint.d (escriben conf.d; aquí solo stream)
+    entrypoint: ['nginx', '-g', 'daemon off;']
+    volumes:
+      - ./egress/nginx.conf:/etc/nginx/nginx.conf:ro
+    tmpfs: [/tmp, /var/cache/nginx]
+    networks:
+      # El bot resuelve estos nombres a este contenedor
+      recepcionista-egress-gw:
+        aliases: [graph.facebook.com, api.openai.com]
+      recepcionista-egress: {}
+    healthcheck:
+      test: ['CMD-SHELL', 'kill -0 "$$(cat /tmp/nginx.pid)"']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 32M, pids: 32 }
+    <<: *hardening
+
 networks:
   # Bot ↔ su PostgreSQL. Sin salida a Internet ni acceso desde Mi Rubro
   recepcionista-db:
@@ -176,7 +209,11 @@ networks:
     internal: true
     ipam:
       config: [{ subnet: 172.31.213.0/28 }]
-  # Salida del bot a graph.facebook.com y api.openai.com (único con egress)
+  # PROD-13D: bot ↔ egress. Sin salida: el bot no tiene ninguna red con
+  # Internet; graph.facebook.com / api.openai.com son alias del egress aquí
+  recepcionista-egress-gw:
+    internal: true
+  # Salida a Internet: SOLO el contenedor egress
   recepcionista-egress: {}
   # Red existente de Mi Rubro: solo el TLS interno se une (el bot no)
   mirubro:

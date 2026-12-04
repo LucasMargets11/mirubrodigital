@@ -25,6 +25,14 @@ Autorizaciones de WhatsApp (PROD-04B; solo personal de plataforma, `--actor-emai
   python manage.py provision_agent --rotate-whatsapp-authorization <uuid> --whatsapp-token-stdin --actor-email ops@x
   python manage.py provision_agent --revoke-whatsapp-authorization <uuid> --actor-email ops@x
 
+Credenciales HMAC del agente y clave de cifrado (PROD-13D):
+
+  # Rotación sin corte: alta de la nueva (--key-id k2), el bot pasa a k2, y luego
+  python manage.py provision_agent --retire-credential k1   # sigue aceptada (ventana)
+  python manage.py provision_agent --revoke-credential k1   # deja de aceptarse
+  # Cambio de AGENT_SECRET_ENCRYPTION_KEY (la anterior en ..._PREVIOUS):
+  python manage.py provision_agent --reencrypt-secrets
+
 El token de Meta, igual que el secreto, nunca va por argumento: env
 `WHATSAPP_PROVISION_TOKEN` o `--whatsapp-token-stdin`. Revocar o rotar acá NO
 lo revoca ante Meta. `--platform-whatsapp-authorization` crea una
@@ -49,8 +57,10 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 
 from apps.business.models import Business
-from apps.leads.crypto import AgentSecretEncryptionError
-from apps.leads.models import AgentChannel, AgentCredential, AgentInstance
+from django.utils import timezone
+
+from apps.leads.crypto import AgentSecretEncryptionError, is_current_key_ciphertext, reencrypt_agent_secret
+from apps.leads.models import AgentChannel, AgentCredential, AgentInstance, WhatsAppAuthorization
 from apps.leads.services import whatsapp_authorizations as wa
 
 SECRET_ENV = 'AGENT_PROVISION_SECRET'
@@ -86,8 +96,24 @@ class Command(BaseCommand):
             '--whatsapp-token-stdin', action='store_true',
             help=f'Leer el token de Meta de stdin en vez de la env {WHATSAPP_TOKEN_ENV}',
         )
+        # ── PROD-13D: rotación de credenciales y de la clave de cifrado ──
+        parser.add_argument('--retire-credential', metavar='KEY_ID',
+                            help='active → retiring (sigue aceptada); exige otra credencial active')
+        parser.add_argument('--revoke-credential', metavar='KEY_ID',
+                            help='active/retiring → revoked (deja de aceptarse de inmediato)')
+        parser.add_argument('--reencrypt-secrets', action='store_true',
+                            help='Re-cifra todos los secretos guardados con AGENT_SECRET_ENCRYPTION_KEY')
 
     def handle(self, *args, **opts):
+        lifecycle = [k for k in ('retire_credential', 'revoke_credential', 'reencrypt_secrets') if opts[k]]
+        if lifecycle:
+            if len(lifecycle) > 1:
+                raise CommandError('Una sola operación por ejecución (retirar, revocar o re-cifrar).')
+            if opts['reencrypt_secrets']:
+                return self._reencrypt_secrets()
+            return self._credential_status(
+                opts['retire_credential'] or opts['revoke_credential'], revoke=bool(opts['revoke_credential']),
+            )
         maintenance = opts['rotate_whatsapp_authorization'] or opts['revoke_whatsapp_authorization']
         if maintenance:
             return self._maintenance(opts)
@@ -196,6 +222,68 @@ class Command(BaseCommand):
         self.stdout.write(self.style.WARNING(
             '  Solo local: el token anterior sigue válido ante Meta hasta revocarlo allá.'
         ))
+
+    # ── PROD-13D: ciclo de vida de credenciales y clave de cifrado ─────────
+
+    def _credential_status(self, key_id: str, *, revoke: bool) -> None:
+        with transaction.atomic():
+            credential = AgentCredential.objects.select_for_update().filter(key_id=key_id).first()
+            if credential is None:
+                raise CommandError(f'No existe la credencial {key_id}.')
+            if credential.status == AgentCredential.Status.REVOKED:
+                self.stdout.write(f'{credential} ya estaba revocada: sin cambios.')
+                return
+            others = AgentCredential.objects.select_for_update().filter(
+                agent_instance_id=credential.agent_instance_id,
+            ).exclude(pk=credential.pk)
+            if revoke:
+                credential.status = AgentCredential.Status.REVOKED
+                credential.revoked_at = timezone.now()
+            else:
+                if credential.status == AgentCredential.Status.RETIRING:
+                    self.stdout.write(f'{credential} ya estaba en retiro: sin cambios.')
+                    return
+                # Retirar sin reemplazo dejaría al agente sin credencial al revocar
+                if not others.filter(status=AgentCredential.Status.ACTIVE).exists():
+                    raise CommandError(
+                        f'{key_id} es la única credencial activa de su instancia: dar de alta la nueva '
+                        '(--external-id ... --key-id <nueva>) antes de retirarla.'
+                    )
+                credential.status = AgentCredential.Status.RETIRING
+            credential.save(update_fields=['status', 'revoked_at'])
+            accepted = others.exclude(status=AgentCredential.Status.REVOKED).count()
+        self.stdout.write(self.style.SUCCESS(f'{credential}'))
+        if revoke and accepted == 0:
+            self.stdout.write(self.style.WARNING(
+                '  La instancia quedó SIN credenciales aceptadas: el agente recibirá 401 hasta dar de alta otra.'
+            ))
+
+    def _reencrypt_secrets(self) -> None:
+        """Todos los secretos cifrados pasan a la clave actual, en una sola
+        transacción: si uno falla (clave anterior ausente o dato corrupto) no
+        cambia ninguno. Solo se informan cantidades."""
+        counts = {}
+        try:
+            with transaction.atomic():
+                for model, field in ((AgentCredential, 'encrypted_secret'),
+                                     (WhatsAppAuthorization, 'encrypted_access_token')):
+                    changed = current = 0
+                    for pk, ciphertext in model.objects.select_for_update().values_list('pk', field):
+                        if is_current_key_ciphertext(ciphertext):
+                            current += 1
+                            continue
+                        model.objects.filter(pk=pk).update(**{field: reencrypt_agent_secret(ciphertext)})
+                        changed += 1
+                    counts[model.__name__] = (changed, current)
+                    # Antes de confirmar: la clave actual sola descifra todo
+                    if not all(is_current_key_ciphertext(c) for c in model.objects.values_list(field, flat=True)):
+                        raise AgentSecretEncryptionError(f'{model.__name__}: quedó un secreto sin la clave actual.')
+        except AgentSecretEncryptionError as exc:
+            raise CommandError(f'{exc} Nada se modificó.') from exc
+        for name, (changed, current) in counts.items():
+            self.stdout.write(self.style.SUCCESS(f'{name}: {changed} re-cifrados, {current} ya con la clave actual'))
+        self.stdout.write('  Verificado: todos se descifran con la clave actual. Ya se puede quitar '
+                          'AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS (y reiniciar api/worker).')
 
     # ── AgentInstance ──────────────────────────────────────────────────────
 
