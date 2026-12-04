@@ -5,3 +5,6 @@ recepcionista-postgres.env
 compose.env
 .deploy.lock/
 .deployed
+# PROD-13E: configuración y claves públicas de backup del servidor
+backup.env
+backup-keys/

@@ -162,3 +162,58 @@ class ReencryptSecretsCommandTests(TestCase):
             with self.assertRaisesMessage(CommandError, 'Nada se modificó'):
                 run('--reencrypt-secrets')
         self.assertEqual(AgentCredential.objects.get(pk=self.k1.pk).encrypted_secret, before)
+
+
+class VerifySecretsCommandTests(TestCase):
+    """PROD-13E: tras restaurar un backup, la clave recuperada descifra todo
+    (solo lectura; sin valores en la salida)."""
+
+    def setUp(self):
+        with override_settings(AGENT_SECRET_ENCRYPTION_KEY=OLD_KEY):
+            self.instance = make_instance('dental-agent-13e-v')
+            self.k1 = make_credential(self.instance, key_id='k1')
+            self.authorization = WhatsAppAuthorization(owner_business=make_business('ver-13e'))
+            self.authorization.set_token(TOKEN)
+            self.authorization.save()
+        self.before = (
+            list(AgentCredential.objects.values_list('encrypted_secret', flat=True)),
+            list(WhatsAppAuthorization.objects.values_list('encrypted_access_token', flat=True)),
+        )
+
+    def assert_unchanged(self):
+        self.assertEqual(self.before, (
+            list(AgentCredential.objects.values_list('encrypted_secret', flat=True)),
+            list(WhatsAppAuthorization.objects.values_list('encrypted_access_token', flat=True)),
+        ))
+
+    def test_recovered_key_decrypts_everything(self):
+        with override_settings(AGENT_SECRET_ENCRYPTION_KEY=OLD_KEY, AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS=''):
+            output = run('--verify-secrets')
+        self.assertIn('AgentCredential: 1 con la clave actual, 0 solo con la anterior, 0 NO descifrables', output)
+        self.assertIn('WhatsAppAuthorization: 1 con la clave actual', output)
+        self.assertIn('Nada se modificó', output)
+        self.assertNotIn(SECRET, output)
+        self.assertNotIn(TOKEN, output)
+        self.assertNotIn(self.k1.encrypted_secret, output)
+        self.assert_unchanged()
+
+    def test_previous_key_window_is_reported(self):
+        with override_settings(AGENT_SECRET_ENCRYPTION_KEY=NEW_KEY, AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS=OLD_KEY):
+            output = run('--verify-secrets')
+        self.assertIn('AgentCredential: 0 con la clave actual, 1 solo con la anterior, 0 NO descifrables', output)
+        self.assert_unchanged()
+
+    def test_wrong_key_fails_without_modifying_or_leaking(self):
+        with override_settings(AGENT_SECRET_ENCRYPTION_KEY=NEW_KEY, AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS=''):
+            out = io.StringIO()
+            with self.assertRaisesMessage(CommandError, '2 secreto(s) no se descifran'):
+                call_command('provision_agent', '--verify-secrets', stdout=out)
+        self.assertIn('AgentCredential: 0 con la clave actual, 0 solo con la anterior, 1 NO descifrables',
+                      out.getvalue())
+        self.assertNotIn(SECRET, out.getvalue())
+        self.assertNotIn(NEW_KEY, out.getvalue())
+        self.assert_unchanged()
+
+    def test_one_operation_per_run(self):
+        with self.assertRaises(CommandError):
+            run('--verify-secrets', '--reencrypt-secrets')

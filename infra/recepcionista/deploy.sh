@@ -7,6 +7,7 @@
 #   bash infra/recepcionista/deploy.sh check-secrets    solo la verificación de secretos (13D)
 #   bash infra/recepcionista/deploy.sh restart          stop-first con la MISMA imagen
 #                                                       (tras rotar un secreto del .env)
+#   bash infra/recepcionista/deploy.sh stop             detiene el bot (restauración, 13E)
 #
 # deploy:
 #   0. Verifica: tag sha12, imágenes LOCALES agenterecep[-migrate]:<sha12> del
@@ -16,6 +17,10 @@
 #      cambiaron).
 #   2. STOP-FIRST: SIGTERM al bot actual (drenaje ≤ 40 s), se elimina, y se
 #      comprueba que no quede ninguno corriendo.
+#   2b. PROD-13E: backup pre-deploy (backup.sh data pre-deploy-<sha12>) con el
+#      bot ya detenido: Mi Rubro + bot cifrados, verificables, antes de migrar.
+#      Si falla, el bot queda DETENIDO y nada migra. Solo se omite con
+#      RECEPCIONISTA_PREDEPLOY_BACKUP=skip (queda registrado en .deployed).
 #   3. Migraciones de la versión nueva, una vez. Si fallan: el bot queda
 #      DETENIDO (exit 1) y nada nuevo arranca. Prisma bloquea migraciones
 #      fallidas: ver runbook antes de reintentar o volver atrás.
@@ -236,6 +241,12 @@ preflight() {
     || die "no existe la red de Mi Rubro '$net' (¿está arriba infra/docker-compose.yml?)"
   check_secrets
   RECEPCIONISTA_TAG="$tag" compose config --quiet || die "compose config inválido"
+  # PROD-13E: la configuración de backup se valida ANTES de detener nada
+  case "${RECEPCIONISTA_PREDEPLOY_BACKUP:-required}" in
+    required) bash "$HERE/backup.sh" check || die "backup pre-deploy no disponible (o RECEPCIONISTA_PREDEPLOY_BACKUP=skip)" ;;
+    skip) log "AVISO: RECEPCIONISTA_PREDEPLOY_BACKUP=skip: se despliega SIN backup previo" ;;
+    *) die "RECEPCIONISTA_PREDEPLOY_BACKUP debe ser required o skip" ;;
+  esac
 }
 
 deploy() {
@@ -258,6 +269,14 @@ deploy() {
   docker rm -f mirubro-recepcionista >/dev/null 2>&1 || true
   [ -z "$(running_bots)" ] || die "sigue corriendo un bot: $(running_bots | tr '\n' ' ')"
 
+  local backup_set=skipped
+  if [ "${RECEPCIONISTA_PREDEPLOY_BACKUP:-required}" = required ]; then
+    log "2b/5 backup pre-deploy (bot detenido)"
+    backup_set="$(bash "$HERE/backup.sh" data "pre-deploy-$tag")" \
+      || die "backup pre-deploy fallido: el bot queda DETENIDO y nada migró. Corregir y reintentar el deploy"
+    bash "$HERE/backup.sh" verify "$backup_set" || die "backup pre-deploy no verificable: el bot queda DETENIDO"
+  fi
+
   log "3/5 migraciones (prisma migrate deploy)"
   if ! compose run --rm --no-deps recepcionista-migrate; then
     die "migraciones fallidas: el bot queda DETENIDO. Ver runbook §Reversión"
@@ -275,7 +294,7 @@ deploy() {
   [ "$image" = "agenterecep:$tag" ] || die "corre $image, se esperaba agenterecep:$tag"
   assert_loopback_only
   assert_bot_without_egress "$ids"
-  echo "$tag $(date -u +%Y-%m-%dT%H:%M:%SZ) previous=$previous" >> "$HERE/.deployed"
+  echo "$tag $(date -u +%Y-%m-%dT%H:%M:%SZ) previous=$previous backup=$(basename "$backup_set")" >> "$HERE/.deployed"
   log "OK: agenterecep:$tag (única instancia, healthy). Anterior: $previous"
 }
 
@@ -302,11 +321,20 @@ mirubro_ca_bundle() {
   log "bundle: $out ($(grep -c 'BEGIN CERTIFICATE' "$out") certificados)"
 }
 
+# PROD-13E: antes de restaurar o reconciliar (SIGTERM → drenaje, como el deploy)
+stop_bot() {
+  compose stop -t 40 "$BOT" >/dev/null 2>&1 || true
+  docker rm -f mirubro-recepcionista >/dev/null 2>&1 || true
+  [ -z "$(running_bots)" ] || die "sigue corriendo un bot: $(running_bots | tr '\n' ' ')"
+  log "bot detenido (ninguna instancia corriendo)"
+}
+
 case "${1:-}" in
   deploy) shift; deploy "$@" ;;
+  stop) stop_bot ;;
   status) status ;;
   mirubro-ca-bundle) shift; mirubro_ca_bundle "$@" ;;
   check-secrets) check_secrets ;;
   restart) restart ;;
-  *) echo "uso: deploy.sh deploy <sha12> | restart | status | check-secrets | mirubro-ca-bundle [imagen]" >&2; exit 2 ;;
+  *) echo "uso: deploy.sh deploy <sha12> | restart | stop | status | check-secrets | mirubro-ca-bundle [imagen]" >&2; exit 2 ;;
 esac

@@ -59,7 +59,9 @@ from django.db import IntegrityError, transaction
 from apps.business.models import Business
 from django.utils import timezone
 
-from apps.leads.crypto import AgentSecretEncryptionError, is_current_key_ciphertext, reencrypt_agent_secret
+from apps.leads.crypto import (
+    AgentSecretEncryptionError, decrypt_agent_secret, is_current_key_ciphertext, reencrypt_agent_secret,
+)
 from apps.leads.models import AgentChannel, AgentCredential, AgentInstance, WhatsAppAuthorization
 from apps.leads.services import whatsapp_authorizations as wa
 
@@ -103,14 +105,19 @@ class Command(BaseCommand):
                             help='active/retiring → revoked (deja de aceptarse de inmediato)')
         parser.add_argument('--reencrypt-secrets', action='store_true',
                             help='Re-cifra todos los secretos guardados con AGENT_SECRET_ENCRYPTION_KEY')
+        parser.add_argument('--verify-secrets', action='store_true',
+                            help='Solo lectura: comprueba que las claves configuradas descifren todo (PROD-13E)')
 
     def handle(self, *args, **opts):
-        lifecycle = [k for k in ('retire_credential', 'revoke_credential', 'reencrypt_secrets') if opts[k]]
+        lifecycle = [k for k in ('retire_credential', 'revoke_credential', 'reencrypt_secrets', 'verify_secrets')
+                     if opts[k]]
         if lifecycle:
             if len(lifecycle) > 1:
-                raise CommandError('Una sola operación por ejecución (retirar, revocar o re-cifrar).')
+                raise CommandError('Una sola operación por ejecución (retirar, revocar, re-cifrar o verificar).')
             if opts['reencrypt_secrets']:
                 return self._reencrypt_secrets()
+            if opts['verify_secrets']:
+                return self._verify_secrets()
             return self._credential_status(
                 opts['retire_credential'] or opts['revoke_credential'], revoke=bool(opts['revoke_credential']),
             )
@@ -284,6 +291,34 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS(f'{name}: {changed} re-cifrados, {current} ya con la clave actual'))
         self.stdout.write('  Verificado: todos se descifran con la clave actual. Ya se puede quitar '
                           'AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS (y reiniciar api/worker).')
+
+    def _verify_secrets(self) -> None:
+        """PROD-13E: tras restaurar un backup, ¿la clave recuperada descifra
+        todos los secretos de la base? Solo lectura (ni bloqueos ni escrituras);
+        informa cantidades por modelo, nunca valores, ids ni texto cifrado.
+        Falla si alguno no se descifra con ninguna clave configurada."""
+        failed = 0
+        for model, field in ((AgentCredential, 'encrypted_secret'),
+                             (WhatsAppAuthorization, 'encrypted_access_token')):
+            current = previous = broken = 0
+            for ciphertext in model.objects.values_list(field, flat=True).iterator():
+                if is_current_key_ciphertext(ciphertext):
+                    current += 1
+                    continue
+                try:
+                    decrypt_agent_secret(ciphertext)
+                except AgentSecretEncryptionError:
+                    broken += 1
+                else:
+                    previous += 1
+            failed += broken
+            line = (f'{model.__name__}: {current} con la clave actual, {previous} solo con la anterior, '
+                    f'{broken} NO descifrables')
+            self.stdout.write(self.style.ERROR(line) if broken else self.style.SUCCESS(line))
+        if failed:
+            raise CommandError(f'{failed} secreto(s) no se descifran con las claves configuradas '
+                               '(¿clave Fernet de otro entorno o de otro momento?).')
+        self.stdout.write('  Verificado: todos los secretos se descifran. Nada se modificó.')
 
     # ── AgentInstance ──────────────────────────────────────────────────────
 
