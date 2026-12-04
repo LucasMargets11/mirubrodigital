@@ -17,7 +17,9 @@
 #      DETENIDO (exit 1) y nada nuevo arranca. Prisma bloquea migraciones
 #      fallidas: ver runbook antes de reintentar o volver atrás.
 #   4. Arranca la versión nueva y espera healthy.
-#   5. Verifica exactamente 1 contenedor del bot corriendo, con la imagen nueva.
+#   5. Verifica exactamente 1 contenedor del bot corriendo, con la imagen nueva,
+#      y que el proyecto no publique nada fuera de 127.0.0.1 (PROD-13C: solo
+#      el webhook en loopback, para el nginx del host).
 # Un lock (mkdir atómico) impide dos despliegues simultáneos.
 set -euo pipefail
 
@@ -44,6 +46,15 @@ compose() {
 
 running_bots() { # ids de contenedores del bot corriendo (cualquier proyecto)
   docker ps -q --filter "label=$LABEL"
+}
+
+# PROD-13C: el único puerto publicado del proyecto es el webhook, en loopback
+assert_loopback_only() {
+  local bad
+  bad="$(docker ps --filter "label=com.docker.compose.project=$PROJECT" \
+    --format '{{.Names}} {{.Ports}}' | tr ',' '\n' | grep -- '->' \
+    | grep -vE '^( *|[^ ]+ +)127\.0\.0\.1:[0-9]+->' || true)"
+  [ -z "$bad" ] || die "puerto publicado fuera de loopback: $bad"
 }
 
 preflight() {
@@ -103,6 +114,7 @@ deploy() {
   [ "$count" = 1 ] || die "se esperaba 1 bot corriendo, hay $count"
   image="$(docker inspect -f '{{.Config.Image}}' "$ids")"
   [ "$image" = "agenterecep:$tag" ] || die "corre $image, se esperaba agenterecep:$tag"
+  assert_loopback_only
   echo "$tag $(date -u +%Y-%m-%dT%H:%M:%SZ) previous=$previous" >> "$HERE/.deployed"
   log "OK: agenterecep:$tag (única instancia, healthy). Anterior: $previous"
 }
@@ -111,6 +123,7 @@ status() {
   docker ps -a --filter "label=com.docker.compose.project=$PROJECT" \
     --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
   log "bots corriendo: $(running_bots | grep -c . || true)"
+  docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}} {{.Ports}}'     | grep -- '->' | sed 's/^/recepcionista-deploy: publicado: /' >&2 || true
   [ -f "$HERE/.deployed" ] && tail -n 3 "$HERE/.deployed" || true
 }
 

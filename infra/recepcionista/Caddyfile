@@ -1,6 +1,7 @@
 # PROD-13B — TLS interno entre Mi Rubro y el recepcionista.
 #
-# Sin puertos publicados: solo lo alcanzan las redes privadas de Docker.
+# Los dos sitios :8443 no se publican: solo los alcanzan las redes privadas de
+# Docker. El :8480 (PROD-13C, webhook de Meta) se publica solo en 127.0.0.1.
 # Certificados de una CA interna con restricción de nombres
 # (*.mirubro.internal, gen-internal-tls.sh). Sin ACME, sin admin API, sin
 # redirecciones. Caddy fija X-Forwarded-Proto/For (no reenvía los del
@@ -9,8 +10,48 @@
 	admin off
 	auto_https off
 	persist_config off
-	servers {
+	servers :8443 {
 		protocols h1 h2
+	}
+	# PROD-13C: su único cliente es el nginx del host (por loopback), que ya
+	# acotó tiempos y tamaño y entrega el cuerpo completo de una vez
+	servers :8480 {
+		protocols h1
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 30s
+			idle 60s
+		}
+	}
+}
+
+# PROD-13C — Webhook público de Meta. Internet → nginx del host (TLS público,
+# límites, rate limit) → 127.0.0.1:8480 (publicado solo en loopback) → aquí →
+# bot. Segundo filtro: solo GET/POST exactos a /webhooks/whatsapp; health,
+# integración, dev y todo lo demás → 404. HTTP plano a propósito: el tramo
+# nginx → Caddy no sale del host. La firma de Meta (X-Hub-Signature-256 sobre
+# el cuerpo exacto) la valida el bot. X-Forwarded-* del cliente no se reenvían
+# (Caddy no confía en ningún proxy) y el bot no usa `trust proxy`.
+http://:8480 {
+	@webhook {
+		path /webhooks/whatsapp
+		method GET POST
+	}
+	handle @webhook {
+		# = client_max_body_size de nginx = límite JSON del parser del bot
+		request_body {
+			max_size 3MiB
+		}
+		reverse_proxy recepcionista:3000 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 25s
+			}
+		}
+	}
+	handle {
+		respond 404
 	}
 }
 

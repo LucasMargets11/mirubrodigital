@@ -11,8 +11,9 @@
 #   recepcionista           el bot (única instancia, BOT_ENABLED=false)
 #   recepcionista-tls       terminador TLS interno (CA privada, sin puertos)
 #
-# Ningún servicio publica puertos. El webhook público de Meta entra en
-# PROD-13C (nginx del host + certificado público).
+# Ningún servicio publica puertos hacia afuera. Única excepción (PROD-13C):
+# recepcionista-tls publica el webhook de Meta en 127.0.0.1:8480 para el nginx
+# del host (runbook docs/deploy/PROD13C_WEBHOOK_PUBLICO_RECEPCIONISTA.md).
 #
 # Variables (export o --env-file, nunca versionadas con valores reales):
 #   RECEPCIONISTA_TAG       sha12 de ops/prod-image/build.sh (obligatoria)
@@ -20,6 +21,7 @@
 #   MIRUBRO_API_HOST_HEADER Host con el que el TLS interno llama a la API de
 #                           Mi Rubro; debe estar en DJANGO_ALLOWED_HOSTS
 #   RECEPCIONISTA_BOT_ENABLED  default false (no cambiar en este slice)
+#   RECEPCIONISTA_WEBHOOK_PORT puerto de loopback del webhook (default 8480)
 name: mirubro-recepcionista
 
 x-hardening: &hardening
@@ -140,6 +142,14 @@ services:
       - ./tls/mirubro-api.crt:/etc/caddy/tls/mirubro-api.crt:ro
       - ./tls/mirubro-api.key:/etc/caddy/tls/mirubro-api.key:ro
     tmpfs: [/data, /config]
+    # PROD-13C: solo el webhook de Meta, solo en loopback (host_ip fijo, no
+    # configurable): lo alcanza el nginx del host, nunca Internet ni la LAN.
+    # Docker publica a través de la red "mirubro" (las internas no permiten)
+    ports:
+      - target: 8480
+        host_ip: 127.0.0.1
+        published: '${RECEPCIONISTA_WEBHOOK_PORT:-8480}'
+        protocol: tcp
     networks:
       recepcionista-link:
         aliases: [mirubro-api.mirubro.internal]
