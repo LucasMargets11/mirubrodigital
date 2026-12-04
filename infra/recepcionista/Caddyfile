@@ -1,0 +1,59 @@
+# PROD-13B — TLS interno entre Mi Rubro y el recepcionista.
+#
+# Sin puertos publicados: solo lo alcanzan las redes privadas de Docker.
+# Certificados de una CA interna con restricción de nombres
+# (*.mirubro.internal, gen-internal-tls.sh). Sin ACME, sin admin API, sin
+# redirecciones. Caddy fija X-Forwarded-Proto/For (no reenvía los del
+# cliente). El bot NO habilita `trust proxy` (PROD-13A.2).
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Bot → Mi Rubro: solo la API de integración del agente, y solo desde la red
+# privada del bot (recepcionista-link). La firma HMAC la valida Mi Rubro.
+https://mirubro-api.mirubro.internal:8443 {
+	tls /etc/caddy/tls/mirubro-api.crt /etc/caddy/tls/mirubro-api.key {
+		protocols tls1.2 tls1.3
+	}
+	@allowed {
+		remote_ip 172.31.213.0/28
+		path /api/v1/integrations/agent/*
+	}
+	handle @allowed {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy {$MIRUBRO_API_UPSTREAM} {
+			header_up Host {$MIRUBRO_API_HOST_HEADER}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Mi Rubro → bot: solo takeover / release / mensajes humanos, y nunca desde la
+# red del bot. La firma HMAC (±300 s, request_id único) la valida el bot.
+https://recepcionista.mirubro.internal:8443 {
+	tls /etc/caddy/tls/recepcionista.crt /etc/caddy/tls/recepcionista.key {
+		protocols tls1.2 tls1.3
+	}
+	@allowed {
+		not remote_ip 172.31.213.0/28
+		path /integrations/mirubro/conversations/*
+	}
+	handle @allowed {
+		request_body {
+			max_size 256KB
+		}
+		reverse_proxy recepcionista:3000
+	}
+	handle {
+		respond 404
+	}
+}

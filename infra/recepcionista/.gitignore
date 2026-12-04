@@ -1,0 +1,7 @@
+# PROD-13B: secretos y estado del servidor, nunca versionados
+tls/
+recepcionista.env
+recepcionista-postgres.env
+compose.env
+.deploy.lock/
+.deployed
