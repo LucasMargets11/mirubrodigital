@@ -287,6 +287,12 @@ preflight() {
     skip) log "AVISO: RECEPCIONISTA_PREDEPLOY_BACKUP=skip: se despliega SIN backup previo" ;;
     *) die "RECEPCIONISTA_PREDEPLOY_BACKUP debe ser required o skip" ;;
   esac
+  # PROD-13F: con el lock de deploy ya tomado, un backup (programado) en curso
+  # frena el deploy ANTES de detener nada; el programado, a su vez, cede ante
+  # este lock (backup.sh scheduled)
+  local bdir
+  bdir="$(env_get "${RECEPCIONISTA_BACKUP_ENV:-$HERE/backup.env}" BACKUP_DIR 2>/dev/null || true)"
+  [ -z "$bdir" ] || [ ! -d "$bdir/.lock" ] || die "hay un backup en curso ($bdir/.lock): reintentar el deploy cuando termine"
 }
 
 deploy() {

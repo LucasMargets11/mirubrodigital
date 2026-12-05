@@ -8,3 +8,5 @@ compose.env
 # PROD-13E: configuración y claves públicas de backup del servidor
 backup.env
 backup-keys/
+# PROD-13F: configuración del monitor del servidor
+monitor.env

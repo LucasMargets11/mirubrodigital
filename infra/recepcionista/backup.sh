@@ -11,6 +11,7 @@
 #   backup.sh prune [--dry-run]      retención configurable (solo sets completos de BACKUP_DIR)
 #   backup.sh list                   sets con estado, etiqueta y tamaño
 #   backup.sh check                  configuración lista (lo usa deploy.sh antes de detener nada)
+#   backup.sh scheduled              PROD-13F: data + verify + prune del timer (omite durante deploy/restauración)
 #   backup.sh signer-init            crea la clave de FIRMA del servidor (una vez)
 #
 # Restauración (NUNCA sobre una base con datos; nada arranca solo después):
@@ -306,6 +307,11 @@ cmd_data() {
   partial="$BACKUP_DIR/.partial-$id"
   add_cleanup "rmdir $(printf %q "$BACKUP_DIR/.lock")"
   add_cleanup "rm -rf $(printf %q "$partial")"
+  # PROD-13F: el backup programado cede ante un deploy. Cada lado toma su lock
+  # y LUEGO mira el del otro (deploy.sh preflight): al menos uno ve al otro
+  if [ "${BACKUP_REFUSE_IF_DEPLOYING:-}" = 1 ] && [ -d "$HERE/.deploy.lock" ]; then
+    die "deploy en curso: backup programado omitido"
+  fi
   [ ! -e "$BACKUP_DIR/$id" ] || die "ya existe $id"
 
   # Espacio: el tamaño de las dos bases es una cota superior holgada del cifrado
@@ -1399,7 +1405,38 @@ cmd_pull() {
     fi
   done
   log "pull: $new nuevo(s), $repaired reparado(s), $same ya presente(s), $errors problema(s); copia en $dst"
+  # PROD-13F: resultado para el vigía externo (monitor.sh external)
+  printf 'result=%s\nproblems=%s\nnew=%s\nat=%s\n' "$([ "$errors" = 0 ] && echo ok || echo problems)" \
+    "$errors" "$new" "$(now_utc)" > "$dst/.pull-status.tmp" && mv "$dst/.pull-status.tmp" "$dst/.pull-status"
   [ "$errors" = 0 ] || exit 1
+}
+
+# ── scheduled (PROD-13F: systemd timer cada 6 h) ───────────────────────────
+# data + verify + prune, solo en operación normal. Se OMITE (exit 0, sin
+# tocar nada) durante un deploy, una restauración sin liberar o con el bot
+# detenido (deploy/restauración/`deploy.sh stop`): ahí manda el operador y el
+# pre-deploy hace su propio backup. Deja el resultado en
+# BACKUP_DIR/.scheduled-status (lo lee monitor.sh); un backup omitido de más
+# lo detecta el monitor por antigüedad.
+cmd_scheduled() {
+  load_config
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  local st="$BACKUP_DIR/.scheduled-status" state set_dir
+  status_out() { printf 'result=%s\nreason=%s\nat=%s\n' "$1" "$2" "$(now_utc)" > "$st.tmp" && mv "$st.tmp" "$st"; }
+  skip() { status_out skipped "$1"; log "scheduled: omitido ($1)"; exit 0; }
+  [ ! -d "$HERE/.deploy.lock" ] || skip deploy_in_progress
+  [ ! -d "$BACKUP_DIR/.lock" ] || skip backup_in_progress
+  state="$( ( cmd_restore_state ) 2>/dev/null)" || state=unreadable
+  case "$state" in none|released) ;; *) skip "restore_state_$state" ;; esac
+  [ -n "$(docker ps -q --filter "label=$BOT_LABEL" --filter status=running)" ] || skip bot_stopped
+  if ! set_dir="$(BACKUP_REFUSE_IF_DEPLOYING=1 bash "$0" data scheduled)"; then
+    [ ! -d "$HERE/.deploy.lock" ] || skip deploy_in_progress
+    status_out failed data_failed; die "scheduled: backup fallido"
+  fi
+  bash "$0" verify "$set_dir" >/dev/null || { status_out failed verify_failed; die "scheduled: el set nuevo no verifica"; }
+  bash "$0" prune || { status_out failed prune_failed; die "scheduled: retención fallida (el set nuevo es válido)"; }
+  status_out ok none
+  log "scheduled: OK $(basename "$set_dir")"
 }
 
 cmd_check() {
@@ -1420,6 +1457,7 @@ cmd_check() {
 case "${1:-}" in
   check) cmd_check ;;
   data) shift; cmd_data "$@" ;;
+  scheduled) cmd_scheduled ;;
   verify) shift; cmd_verify "$@" ;;
   list) cmd_list ;;
   prune) shift; cmd_prune "$@" ;;

@@ -125,11 +125,12 @@ bash infra/recepcionista/backup.sh list
 bash infra/recepcionista/backup.sh prune [--dry-run]
 ```
 
-**Programado** (cron del host, sin servicio nuevo):
-
-```cron
-0 */6 * * * cd /opt/mirubro && bash infra/recepcionista/backup.sh data scheduled >> /var/log/mirubro-backup.log 2>&1 && bash infra/recepcionista/backup.sh prune >> /var/log/mirubro-backup.log 2>&1
-```
+**Programado**: desde PROD-13F, `backup.sh scheduled` (data + verify + prune,
+cede ante deploy/backup/restauración en curso y deja `.scheduled-status`) con
+el timer systemd `mirubro-recepcionista-backup.timer` (00/06/12/18:17 UTC) y la
+copia externa diaria con `mirubro-recepcionista-pull.timer` en el equipo
+independiente. Instalación, supervisión y alertas:
+[PROD13F_MONITOREO_ALERTAS_RECEPCIONISTA.md](PROD13F_MONITOREO_ALERTAS_RECEPCIONISTA.md).
 
 **Pre-deploy (automático)**: `deploy.sh deploy <sha12>` valida `backup.sh
 check` antes de detener nada y, ya con el bot detenido, corre `backup.sh data
