@@ -15,6 +15,11 @@
 #      secretos (check-secrets, PROD-13D) y `compose config`.
 #   1. PostgreSQL propio y TLS interno arriba y sanos (no se recrean si no
 #      cambiaron).
+#   1b. PROD-13E.1: si la base del bot es una restauración (backup.sh
+#      restore-state): `restored` → no arranca nada (falta reconcile-apply);
+#      `reconciled` → el bot SOLO arranca en cuarentena
+#      (restore-quarantine.override.yml, verificado en `compose config` antes de
+#      detener nada y en el contenedor después) hasta `backup.sh restore-release`.
 #   2. STOP-FIRST: SIGTERM al bot actual (drenaje ≤ 40 s), se elimina, y se
 #      comprueba que no quede ninguno corriendo.
 #   2b. PROD-13E: backup pre-deploy (backup.sh data pre-deploy-<sha12>) con el
@@ -103,6 +108,7 @@ check_secrets() {
     MINGW*|MSYS*|CYGWIN*) log "AVISO: $(uname -s) sin permisos POSIX; permisos NO verificados (en Linux sí)" ;;
     *)
       for f in "$env" "$pg" "$tls/recepcionista.key" "$tls/mirubro-api.key"; do check_mode "$f" 600 400; done
+      [ ! -e "$HERE/backup-keys/signer.key" ] || check_mode "$HERE/backup-keys/signer.key" 600 400
       check_mode "$COMPOSE_ENV" 600 400 640 644
       for f in "$tls/ca.crt" "$tls/recepcionista.crt" "$tls/mirubro-api.crt"; do check_mode "$f" 644 444 640; done
       check_mode "$tls" 700 750 755
@@ -110,8 +116,14 @@ check_secrets() {
   esac
 
   # 2. La clave de la CA interna NUNCA en el servidor: ningún otro archivo con
-  #    clave privada en el directorio de despliegue
+  #    clave privada en el directorio de despliegue. Excepción (13E.1): la clave
+  #    de FIRMA de backups (EC, solo firma; las de descifrado viven en la bóveda)
   while IFS= read -r f; do
+    if [ "$f" = "$HERE/backup-keys/signer.key" ]; then
+      openssl pkey -in "$f" -passin pass: -noout -text 2>/dev/null | grep -q 'ASN1 OID: prime256v1' \
+        || problem "backup-keys/signer.key no es una clave de firma EC P-256 (¿clave de descifrado en el servidor?)"
+      continue
+    fi
     case "$f" in "$tls/recepcionista.key"|"$tls/mirubro-api.key") ;; *) problem "clave privada fuera de lugar: $f (¿ca.key? guardarla fuera del servidor)" ;; esac
   done < <(grep -rlIE --exclude-dir=.git -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$HERE" 2>/dev/null || true)
   [ ! -e "$tls/ca.key" ] || problem "$tls/ca.key presente: la clave de la CA vive fuera del servidor"
@@ -220,6 +232,34 @@ assert_bot_without_egress() {
   done
 }
 
+# PROD-13E.1: los 6 interruptores de envío en false en el servicio del bot
+QUARANTINE_SWITCHES='BOT_ENABLED MIRUBRO_SYNC_ENABLED MIRUBRO_AI_TELEMETRY_ENABLED AI_USAGE_METERING_ENABLED MIRUBRO_TAKEOVER_ENABLED MIRUBRO_HUMAN_MESSAGES_ENABLED'
+quarantine_rendered() { # yes | no según el compose efectivo (con los overrides)
+  compose config 2>/dev/null | awk -v sw="$QUARANTINE_SWITCHES" '
+    BEGIN { n = split(sw, a, " "); for (i = 1; i <= n; i++) want[a[i] ":"] = 1 }
+    /^[^ ]/ { top = $0 } /^  [^ ]/ { svc = $0 }
+    top == "services:" && svc == "  recepcionista:" && ($1 in want) && $2 ~ /^"?false"?$/ { got[$1] = 1 }
+    END { for (k in want) if (!(k in got)) { print "no"; exit } print "yes" }'
+}
+quarantine_running() { # el contenedor que corre tiene los 6 interruptores en false
+  local envs k
+  envs="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1")"
+  for k in $QUARANTINE_SWITCHES; do grep -qx "$k=false" <<< "$envs" || return 1; done
+}
+
+restore_gate() { # → RESTORE_STATE; muere si hace falta cuarentena y no está
+  RESTORE_STATE="$(bash "$HERE/backup.sh" restore-state)" || die "no se pudo leer el estado de restauración de la base del bot"
+  case "$RESTORE_STATE" in
+    none|released) ;;
+    restored) die "la base del bot es una restauración SIN reconciliar: backup.sh reconcile + reconcile-apply antes de arrancar nada (runbook §6)" ;;
+    reconciled)
+      [ "$(quarantine_rendered)" = yes ] \
+        || die "la base del bot es una restauración ($RESTORE_STATE): solo arranca en cuarentena (RECEPCIONISTA_COMPOSE_OVERRIDES=.../restore-quarantine.override.yml) hasta backup.sh restore-release (runbook §6)"
+      log "restauración $RESTORE_STATE: despliegue EN CUARENTENA (6 interruptores en false)" ;;
+    *) die "marca de restauración inválida en la base del bot ($RESTORE_STATE): revisar antes de arrancar nada" ;;
+  esac
+}
+
 preflight() {
   local tag="$1"
   [[ "$tag" =~ ^[0-9a-f]{12}$ ]] || die "tag inválido '$tag' (sha12 de ops/prod-image/build.sh)"
@@ -263,6 +303,7 @@ deploy() {
 
   log "1/5 PostgreSQL, TLS interno y egress"
   compose up -d --wait --wait-timeout 120 recepcionista-postgres recepcionista-tls recepcionista-egress
+  restore_gate
 
   log "2/5 stop-first: deteniendo la versión actual"
   compose stop -t 40 "$BOT" >/dev/null 2>&1 || true
@@ -294,6 +335,9 @@ deploy() {
   [ "$image" = "agenterecep:$tag" ] || die "corre $image, se esperaba agenterecep:$tag"
   assert_loopback_only
   assert_bot_without_egress "$ids"
+  if [ "$RESTORE_STATE" = reconciled ]; then
+    quarantine_running "$ids" || { docker stop -t 5 "$ids" >/dev/null; die "el bot arrancó SIN cuarentena sobre una restauración: detenido"; }
+  fi
   echo "$tag $(date -u +%Y-%m-%dT%H:%M:%SZ) previous=$previous backup=$(basename "$backup_set")" >> "$HERE/.deployed"
   log "OK: agenterecep:$tag (única instancia, healthy). Anterior: $previous"
 }

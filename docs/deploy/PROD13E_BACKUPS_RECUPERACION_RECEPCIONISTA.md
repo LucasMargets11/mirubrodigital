@@ -63,7 +63,9 @@ set):
 | `mirubro.dump.cms` | `pg_dump -Fc -Z6` de **toda** la base de Mi Rubro (leads, `AgentInstance/Credential/Channel`, `WhatsAppAuthorization` cifradas, `ReceptionistConfig`, consumo IA, `AgentAIExecution`, suscripciones, negocios, usuarios…): una base parcial rompería claves foráneas y la recuperación parcial se hace desde la restauración descartable (§7.2) |
 | `recepcionista.dump.cms` | `pg_dump` de la base del bot completa: conversaciones e identidades (`externalConversationId`), mensajes, leads, outbox, entregas humanas, telemetría, `_prisma_migrations` |
 | `manifest.txt` | Sin secretos ni datos personales: versiones de servidor y `pg_dump`, inicio/fin de cada dump, SHA-256 y bytes del dump en claro, bytes cifrados, **conteo exacto de filas por tabla**, migraciones (cantidad + SHA-256 de la lista, última, fallidas), marcas de agua (último mensaje, último lead, última sync), imagen del bot y de la API, huella del destinatario |
-| `SHA256SUMS` | De los dos `.cms` y del manifiesto |
+| `mirubro.migrations`, `recepcionista.migrations` | Lista exacta de migraciones aplicadas (13E.1: la compatibilidad se decide contra esta lista firmada) |
+| `SHA256SUMS` | 5 líneas en orden fijo: manifiesto, dos `.cms`, dos listas de migraciones |
+| `SHA256SUMS.sig` | Firma ECDSA P-256 del servidor sobre contexto + `set_id` + `SHA256SUMS` (13E.1, §12) |
 
 - **Consistencia**: cada base se vuelca dentro de su contenedor con una
   transacción `REPEATABLE READ READ ONLY` que exporta la instantánea; conteos,
@@ -104,6 +106,13 @@ bash infra/recepcionista/backup.sh keygen ./mirubro-backup-keys   # pide 2 passp
   juego de secretos (§5). La clave de datos y la de secretos se guardan en
   entradas distintas.
 - Certificados de 10 años; `check`/`data` avisan 30 días antes de vencer.
+- **Firma (13E.1)**, una vez **en el servidor**: `backup.sh signer-init` →
+  `backup-keys/signer.key` (EC P-256, 600, sin passphrase: la usa el cron;
+  solo firma, no descifra nada) y `signer.pub`. Copiar `signer.pub` (y su
+  sha256, que imprime el comando) a la bóveda y a **cada** copia externa: es
+  el ancla de confianza (§12.1). Rotación: nueva clave → sets nuevos con la
+  nueva pública; conservar la pública vieja en la bóveda mientras existan sets
+  firmados con ella.
 
 ## 4. Backups de datos
 
@@ -142,11 +151,14 @@ credenciales del destino y no puede borrar copias externas):
 
 ```bash
 # en la máquina externa (PC de oficina / NAS / segundo host), con rsync y ssh
-bash infra/recepcionista/backup.sh pull backup-ro@servidor:/var/backups/mirubro-recepcionista /srv/mirubro-backups
+bash infra/recepcionista/backup.sh pull backup-ro@servidor:/var/backups/mirubro-recepcionista /srv/mirubro-backups \
+  --signer-pub /boveda/signer.pub
 ```
 
-`--ignore-existing`, sin `--delete`, excluye `.partial-*`; verifica cada set
-recibido (checksums). En el servidor, la clave ssh de esa máquina restringida
+Desde 13E.1 (§12.5): staging reanudable en `.incoming/`, verificación
+completa (firma contra la pública **local**, estructura, checksums) y `mv`
+atómico; un set local válido nunca se sobrescribe; uno corrupto se repara y
+el dañado va a `.quarantine/`; exit 1 si algo quedó sin publicar. En el servidor, la clave ssh de esa máquina restringida
 a lectura: `command="rrsync -ro /var/backups/mirubro-recepcionista",restrict
 ssh-ed25519 …` en `authorized_keys` de un usuario `backup-ro` con acceso solo
 a ese directorio. Retención externa: `prune` con su propio `backup.env`
@@ -158,8 +170,8 @@ fuera de este slice (sin recursos pagos).
 
 ```bash
 bash infra/recepcionista/backup.sh secrets
-# → SECRETS_OUT_DIR/mirubro-secrets-<ts>.tar.cms (+ .sha256)
-scp servidor:<archivo> ./ && ssh servidor rm <archivo> <archivo>.sha256   # a la bóveda, YA
+# → SECRETS_OUT_DIR/mirubro-secrets-<ts>.tar.cms (+ .sha256 + .sig)
+scp servidor:'<archivo>*' ./ && ssh servidor rm <archivo> <archivo>.sha256 <archivo>.sig   # a la bóveda, YA
 ```
 
 Contiene `recepcionista.env` (K_conv, HMAC, verify token, OpenAI, app secret
@@ -172,10 +184,15 @@ repite después de **cada** rotación de 13D §6 (si no, el juego de la bóveda
 no descifra los backups de datos posteriores a la rotación).
 
 ```bash
-bash infra/recepcionista/backup.sh secrets-restore <archivo> --key secrets-recipient.key <dir-nuevo>
+bash infra/recepcionista/backup.sh secrets-restore <archivo> --key secrets-recipient.key \
+  --signer-pub /boveda/signer.pub <dir-nuevo>
 ```
 
-Descifra completo (tag GCM) antes de extraer; nunca sobrescribe; modo 700.
+Verifica la firma (contexto propio: un set de datos no vale como juego de
+secretos) sobre una copia privada, descifra completo (tag GCM) antes de
+extraer y solo extrae archivos y directorios bajo `mirubro-secrets-<ts>/`
+(enlaces, hardlinks, rutas absolutas o con `..` → no se extrae nada); sin
+dueños del tar; nunca sobrescribe; modo 700.
 
 ## 6. Restauración segura y reconciliación
 
@@ -215,16 +232,17 @@ restaurado) `BOT_ENABLED`, `MIRUBRO_SYNC_ENABLED`, `MIRUBRO_AI_TELEMETRY_ENABLED
 `MIRUBRO_HUMAN_MESSAGES_ENABLED` en `false`.
 
 ```bash
-bash infra/recepcionista/backup.sh reconcile [--container <restore>] --plan plan.sql
-#   informe por categoría (ids y versiones, sin textos ni teléfonos) + plan SQL
-#   (solo UPDATE de IntegrationOutbox/Lead/HumanMessageDelivery/Conversation)
-bash infra/recepcionista/backup.sh reconcile-apply plan.sql --confirm <sha256> [--container <restore>]
-#   exige el SHA-256 del plan revisado, rechaza otras sentencias, bot detenido, una transacción
+bash infra/recepcionista/backup.sh reconcile [--container <restore>] [--agent-instance <id>] --plan plan.txt
+#   informe por categoría (ids y versiones, sin textos ni teléfonos) + plan de OPERACIONES
+#   (datos tabulados, no SQL) atado a destino, restauración y estado de ambas bases
+bash infra/recepcionista/backup.sh reconcile-apply plan.txt --confirm <sha256> [--container <restore>]
+#   re-deriva el plan del estado actual: si no es idéntico, nada se aplica (§12.3)
 ```
 
-Categorías `*_MANUAL` (lead solo en Mi Rubro; mensaje humano que Mi Rubro
-cree encolado y el bot no tiene) y `*_REVIEW` (telemetría enviada que Mi
-Rubro no tiene; bot pausado con Mi Rubro activo) quedan para el operador.
+Los casos `manual` (lead solo en Mi Rubro o de pertenencia no verificable;
+conversación tomada en otro comercio; mensaje humano que Mi Rubro cree
+encolado y el bot no tiene) quedan para el operador y nunca generan escrituras.
+Desde 13E.1 el cruce es por instancia, comercio y canal (§12.2).
 
 ## 7. Procedimientos
 
@@ -272,11 +290,18 @@ bash infra/recepcionista/backup.sh data pre-restore           # lo que haya, por
 # Mi Rubro igual con su volumen (infra_postgres_data) y solo el servicio postgres
 bash infra/recepcionista/backup.sh restore <set> --key k --into-empty-production [--only bot|mirubro] \
   --bot-image agenterecep:<sha12> --mirubro-image <imagen api>
-bash infra/recepcionista/backup.sh reconcile --plan plan.sql      # revisar
-bash infra/recepcionista/backup.sh reconcile-apply plan.sql --confirm <sha256>
+bash infra/recepcionista/backup.sh reconcile --plan plan.txt      # revisar
+bash infra/recepcionista/backup.sh reconcile-apply plan.txt --confirm <sha256>   # marca → reconciled
 RECEPCIONISTA_COMPOSE_OVERRIDES=$PWD/infra/recepcionista/restore-quarantine.override.yml \
   bash infra/recepcionista/deploy.sh deploy <sha12>             # cuarentena (y backup pre-deploy)
+# … reactivación por pasos (abajo) y, al terminar:
+bash infra/recepcionista/backup.sh restore-release --confirm <restore_id>   # marca → released
 ```
+
+`deploy.sh` lee la marca de restauración (§12.4): con `restored` (sin
+reconciliar) no arranca; con `reconciled` solo arranca con el override de
+cuarentena renderizado y comprobado en el contenedor (los 6 interruptores en
+`false`); con `released` o sin marca, deploy normal.
 
 Salida de cuarentena, de a un interruptor y verificando logs: Mi Rubro API +
 worker arriba → `MIRUBRO_SYNC_ENABLED` (outbox: `stale/duplicate` esperables)
@@ -353,10 +378,11 @@ esperan menores, sobre todo en restauración):
 
 ## 10. No validado / pendiente
 
-- `pull` (rsync por ssh): no hay rsync en este host ni en las imágenes
-  locales; la lógica de verificación que usa es la de `verify` (validada).
-- Permisos de los sets en Linux (`umask 077`, `chmod 700/600`) no se
-  ejecutaron con Docker en Linux; el script los fija explícitamente.
+- ~~`pull`~~: validado en 13E.1 (Linux descartable, §12.6).
+- Permisos de los sets en un host Linux real (`umask 077`, `chmod 700/600`):
+  el script los fija; en el ensayo `pull` el destino quedó 700.
+- `backup.sh data` en Linux nativo (se ejecutó en Git Bash; `verify`,
+  `pull` y `secrets-restore` sí en Linux).
 - Reactivación de sync/takeover contra una API de Mi Rubro real después de
   una restauración (cubierto por los tests existentes de idempotencia del
   receptor y del outbox, no por un ensayo de punta a punta).
@@ -369,11 +395,12 @@ esperan menores, sobre todo en restauración):
 2. **Copia externa depende de una máquina del equipo** (pull): si nadie la
    enciende, el RPO ante pérdida del servidor crece. Monitorear la edad del
    último set externo (slice de monitoreo).
-3. **Autenticidad del set**: el cifrado con certificado público no firma al
-   emisor; un atacante con acceso al almacenamiento **y** capaz de rehacer
-   manifiesto + `SHA256SUMS` podría plantar un dump. Mitigan: copias externas
-   inmutables (pull sin sobrescritura) y restaurar siempre en descartable
-   primero. Firma de sets: futura.
+3. **Autenticidad del set**: resuelta en 13E.1 para el almacenamiento
+   (firma del servidor, ancla fuera del set). Queda: quien **controla el
+   servidor** tiene `signer.key` y puede firmar sets falsos desde ese momento;
+   los sets ya copiados afuera no se pueden reemplazar (pull nunca sobrescribe
+   uno válido). Ante compromiso del servidor: rotar la firma y restaurar desde
+   un set externo anterior al incidente.
 4. `openssl cms -decrypt` carga el archivo completo en memoria: bien para
    decenas de MB; con bases de GB pasar a descifrado por streaming.
 5. Inconsistencia entre bases (instancias separadas): resuelta por
@@ -385,3 +412,137 @@ esperan menores, sobre todo en restauración):
 8. La restauración de Mi Rubro detiene también POS/Gestión/Turnos (misma
    base): ventana coordinada; `--only bot` evita tocar Mi Rubro cuando solo
    falla el bot.
+
+## 12. PROD-13E.1 — Integridad, restauración y reconciliación
+
+Mismo `backup.sh` y `deploy.sh` (sin herramientas nuevas: OpenSSL, rsync y
+PostgreSQL ya presentes). Los sets de formato 1 (13E, sin firma) se rechazan:
+tomar un backup nuevo después de actualizar.
+
+### 12.1 Autenticidad
+
+- **Cifrado ≠ firma.** Cifrado: certificados RSA de datos/secretos (privadas
+  solo en la bóveda, igual que 13E). Firma: `signer.key` EC P-256 en el
+  servidor, que **no** puede descifrar nada.
+- **Ancla de confianza fuera del set**: `--signer-pub` o
+  `BACKUP_TRUSTED_SIGNER_PUB`; nunca se toma del set. En copias externas y en
+  la bóveda, la pública **local**. El manifiesto registra
+  `signer_pubkey_sha256` y debe coincidir.
+- **Firma separada por dominio**: `mirubro-recepcionista-backup-set v2` +
+  `set_id` + `SHA256SUMS` (un set renombrado o un juego de secretos no
+  validan como otro); firma DER canónica (sin bytes sobrantes).
+- **Verificación estricta** (`verify`, `restore`, `pull`): exactamente los 7
+  archivos regulares (sin enlaces, ocultos ni extras); `SHA256SUMS` de 5
+  líneas en orden fijo; manifiesto con conjunto exacto de claves, sin
+  duplicados ni CR, `complete=yes` al final, `set_id` = nombre del
+  directorio; listas de migraciones contra cantidad + SHA-256 del manifiesto.
+- **Publicación atómica**: el set se autoverifica (firma incluida) en
+  `.partial-*` antes del `mv`.
+
+### 12.2 Reconciliación multicomercio
+
+Auditoría de unicidad (modelos/migraciones):
+
+| Identificador | Mi Rubro | Bot (una base por instancia) |
+|---|---|---|
+| `external_lead_id` | único por `(agent_instance, external_lead_id)` | — (es `Lead.id`) |
+| `external_conversation_id` | `ConversationControl` único por `(business, external_conversation_id)` | único en la base |
+| `client_message_id` | único global (`LeadStaffMessage`) | único en la base |
+| `event_id` (telemetría) | `AgentAIExecution` único por `(agent_instance, event_id)` | único en la base |
+| `interaction_id` (consumo) | único por `(business, interaction_id)` | determinístico (sha256 de conversación + `waMessageId`) |
+
+Reglas de `reconcile`: Mi Rubro se filtra por la instancia del bot
+(`--agent-instance` o `MIRUBRO_AGENT_INSTANCE_ID` de `recepcionista.env`);
+un lead solo se cruza si comercio, `phone_number_id` y conversación
+coinciden (si no → `manual`, sin escrituras); takeover por
+`(comercio, conversación)`; telemetría por `(instancia, event_id)`; recibos
+de consumo posteriores al watermark del bot: solo informe (el reintento del
+bot es idempotente por `interaction_id`). Outbox: una revisión del bot aún
+**pendiente** (no confirmada por Mi Rubro) no se toca; `outbox_resend` solo
+baja `ackedVersion` a la versión que Mi Rubro tiene, para reenviar el
+snapshot local completo (nunca borra contenido); `lead_adopt` solo cuando
+Mi Rubro está adelante (snapshots acumulativos del mismo lead, posteriores a
+todo lo que el bot tiene).
+
+Operaciones posibles (las únicas que `reconcile-apply` sabe ejecutar):
+`outbox_resend`, `lead_adopt`, `hmd_quarantine`, `conv_pause`,
+`telemetry_resend`.
+
+### 12.3 Aplicación segura del plan
+
+El plan es un archivo de datos con cabecera atada a: destino, identidad física
+de ambas bases (`system_identifier:oid:datname`), `set`/`restore_id` de la
+marca, instancia y `state_sha256` (hash de las exportaciones ordenadas de
+ambas bases). `reconcile-apply`:
+
+1. `--confirm` = SHA-256 del plan revisado (solo prueba de que el operador
+   revisó **ese** archivo; no autoriza nada por sí).
+2. Formato estricto; revalida destino, identidad, marca (`restored` o
+   `reconciled`) y que el bot no corra ni se esté reiniciando.
+3. Re-exporta: `state_sha256` igual y operaciones regeneradas **idénticas**
+   (plan alterado, obsoleto o de otra restauración → nada se aplica).
+4. SQL constante del script; los datos entran por `COPY` a tabla temporal.
+   Una transacción por base con `LOCK … EXCLUSIVE`, rechazo si hay otras
+   sesiones conectadas, clasificación previa de cada fila (cualquier fila en
+   un estado inesperado aborta), `UPDATE` con conteos afirmados y marca →
+   `reconciled`. Repetirlo: el nuevo plan tiene 0 operaciones; el viejo es
+   obsoleto.
+
+### 12.4 Restauración segura
+
+- Antes de escribir: verificación completa, **compatibilidad** de imágenes
+  contra las listas firmadas (obligatoria con `--into-empty-production`) y
+  versiones de PostgreSQL; producción solo con bases vacías y apps detenidas.
+- Los archivos chicos se copian a un directorio privado y se re-verifican;
+  todo se lee de esa copia. Cada dump se descifra **dentro del contenedor
+  destino** (umask 077) y se verifica su SHA-256 contra el manifiesto firmado
+  antes de cualquier `pg_restore`: un dump reemplazado durante la restauración
+  o un descifrado fallido → nada se restaura. Temporales borrados en el trap.
+- `--only bot|mirubro` exige `--confirm-partial <set>`.
+- Marca `COMMENT ON DATABASE` en ambas bases:
+  `mirubro-restore v1 set=… restore_id=… scope=… state=restored|reconciled|released`.
+  Nada arranca solo; `deploy.sh` aplica el gate de §7.3;
+  `restore-release --confirm <restore_id>` cierra la cuarentena.
+
+### 12.5 Copia externa (`pull`)
+
+`rsync -a --checksum --delete --partial-dir` a `<dst>/.incoming/` (staging
+reanudable; los sets locales válidos se excluyen), verificación completa de
+cada set con la pública local y `mv` atómico. Copia local inválida → se
+reintenta desde el origen y la dañada pasa a `.quarantine/` solo si la nueva
+verifica. Un set del origen distinto de uno local válido: se conserva el
+local. Lock `.pull.lock`; exit 1 si quedó algo sin publicar (para alertas de
+13F).
+
+### 12.6 Validaciones 13E.1 (datos y claves ficticios)
+
+| Validación | Resultado |
+|---|---|
+| Backup legítimo (incluye primer deploy con base del bot vacía) | 12–15 s, 2,0 MB; firmado; `verify` sin y con clave OK |
+| 19 negativos de `verify` | Rechazados: dump sustituido con checksums recalculados; firmado con clave atacante; manifiesto editado; set legítimo renombrado; archivo extra; directorio oculto; faltante; clave duplicada / desconocida / CR (firmados); `SHA256SUMS` con línea extra, desordenado o con `../` (firmados); lista de migraciones alterada; byte extra; sin firma; `.partial-`; formato 1; clave incorrecta. Control intacto OK. Firma con un byte sobrante → rechazada |
+| Restauración descartable | Mi Rubro 217 s, bot 11 s; conteos idénticos; sin dumps en claro en `/tmp` del contenedor ni del host |
+| Dump reemplazado durante la restauración (otro ciphertext válido) | "no coincide con el manifiesto firmado: nada se restauró"; ambas bases con 0 tablas |
+| Imágenes incompatibles | Mi Rubro `release-candidate` y bot frente a migración futura: rechazadas **antes de crear contenedores**; producción sin imágenes o `--only` sin confirmar: rechazados |
+| Dos comercios / instancias con identificadores coincidentes | Lead de otra instancia con la misma versión → no se cruza; `event_id` repetido en otra instancia → reenvío propio; lead de pertenencia dudosa → `manual`; takeover de otro comercio → `manual`; 1 501 casos iguales sin operaciones |
+| Ataques al plan (9) | Operación alterada con confirm nuevo, plan alterado, SQL agregado, operación inventada, otro destino, plan obsoleto, otra restauración, bot corriendo, otra sesión conectada → rechazados; huella de las tablas sin cambios |
+| Aplicación e idempotencia | 6 operaciones en 16 s; reconcile repetido: 0; plan viejo: obsoleto; plan de 0 operaciones: sin cambios |
+| Pérdida del servidor + cuarentena | Restauración en producción 4 min; deploy antes de reconciliar → rechazado; segunda restauración → rechazada; tras apply, deploy sin override → rechazado; cuarentena 85 s: 0 conexiones salientes, 0 requests a Mi Rubro, 5 pendientes → humano, entregas y telemetría con hash idéntico, outbox `attempts=0`; `restore-release` con id incorrecto rechazado; luego deploy normal |
+| `pull` en Linux (Alpine, rsync 3.5, enlace limitado a 150 KB/s) | Corte a los 8 s: nada publicado, parcial en staging, lock liberado; reintento: 4 sets publicados (37 s); sin novedades: 0; set local corrupto → reparado, el dañado en `.quarantine/`; set copiado con otro nombre y set con enlace simbólico en el origen → quedan en staging, exit 1; origen modificado de un set ya copiado → la copia local no cambia; el origen corrige → publicado |
+| Juego de secretos | Ida y vuelta idéntico; `.sig` adulterada, firma ajena, firma con byte extra → rechazados; tar **firmado** con symlink, hardlink, `..`, ruta absoluta o fuera del prefijo → nada extraído (Linux); destino existente → rechazado |
+| Regresiones | `apps.leads.tests.test_secret_rotation_13d` 19/19; sintaxis `bash -n` de ambos scripts |
+
+RPO/RTO: sin cambios respecto de §8.
+
+### 12.7 Riesgos residuales 13E.1
+
+1. Compromiso del servidor = puede firmar sets nuevos (ver §11.3).
+2. `pull` confía en la pública que el operador instaló: si se pierde o se
+   reemplaza en la máquina externa, la verificación pierde sentido. Mantener
+   su sha256 en la bóveda.
+3. La marca de restauración vive en la base: un operador con `psql` puede
+   cambiarla a mano; es un freno contra errores, no contra un administrador.
+4. Recibos de consumo posteriores al backup solo se informan; si Mi Rubro
+   perdió la autorización, el reintento del bot la vuelve a crear (idempotente
+   por `interaction_id`).
+5. Programación (cron/timers), monitoreo de la edad del último set externo y
+   alertas por exit ≠ 0: PROD-13F.
