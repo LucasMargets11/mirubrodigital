@@ -34,7 +34,19 @@ export interface ReplenishmentMovementSummary {
   quantity: string;
   unit_cost: string | null;
   line_total: string | null;
+  /** Bloque D: ubicación donde ingresó el renglón (null = anterior a ubicaciones). */
+  location_id?: string | null;
+  location_name?: string | null;
   created_at: string;
+}
+
+/** Bloque D: dónde ingresó la compra; la anulación revierte ahí. */
+export interface ReplenishmentDestination {
+  id: string | null;
+  name: string | null;
+  is_active: boolean | null;
+  /** true: compra anterior a ubicaciones, se aplica la principal. */
+  historical: boolean;
 }
 
 export interface StockReplenishmentList {
@@ -55,6 +67,7 @@ export interface StockReplenishmentDetail extends StockReplenishmentList {
   purchase_category_name: string | null;
   notes: string;
   transaction: ReplenishmentTransactionSummary | null;
+  destination_location?: ReplenishmentDestination | null;
   items: ReplenishmentMovementSummary[];
 }
 
@@ -65,6 +78,8 @@ export interface CreateReplenishmentPayload {
   account_id: number;
   purchase_category_id?: number | null;
   notes?: string;
+  /** Bloque D: destino de toda la compra; omitido = principal. */
+  location_id?: string;
   items: ReplenishmentItemPayload[];
 }
 

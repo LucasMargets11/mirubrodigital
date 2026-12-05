@@ -18,6 +18,7 @@
 
 import { useMemo, useState } from 'react';
 import type { PosProduct } from '@/types/pos-cash';
+import { posHasSellableStock, posLocationStockState } from '@/features/pos/stock-availability';
 import { CategoryProductBrowser } from './../components/CategoryProductBrowser';
 import type { PosOfflineCatalog } from './offline-catalog';
 import { formatSavedAtTime } from './offline-catalog';
@@ -32,6 +33,8 @@ interface OfflineProductCatalogPanelProps {
   selectedCategoryId: string | null;
   /** Called when the user picks a category chip. */
   onCategorySelect: (id: string | null) => void;
+  /** CommercialSettings.allow_sell_without_stock del snapshot (null = desconocido). */
+  allowSellWithoutStock?: boolean | null;
 }
 
 export function OfflineProductCatalogPanel({
@@ -41,6 +44,7 @@ export function OfflineProductCatalogPanel({
   searchQuery,
   selectedCategoryId,
   onCategorySelect,
+  allowSellWithoutStock = null,
 }: OfflineProductCatalogPanelProps) {
   const [inStockOnly, setInStockOnly] = useState(false);
 
@@ -62,7 +66,8 @@ export function OfflineProductCatalogPanel({
       list = list.filter((p) => p.category_id === selectedCategoryId);
     }
     if (inStockOnly) {
-      list = list.filter((p) => parseFloat(p.stock_quantity) > 0);
+      // Vendible en la ubicación principal según el snapshot (físico − reservado).
+      list = list.filter((p) => posHasSellableStock(p));
     }
     return list;
   }, [products, isSearchMode, normalizedQuery, selectedCategoryId, inStockOnly]);
@@ -113,6 +118,14 @@ export function OfflineProductCatalogPanel({
         <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-800">
           Usando datos offline guardados el {formatSavedAtTime(catalog.savedAt)}. Las ventas
           rápidas se guardarán localmente y se sincronizarán cuando vuelva la conexión.
+        </div>
+      )}
+
+      {/* Bloque F: un snapshot anterior no trae el stock de otras ubicaciones. */}
+      {products.length > 0 && products.every((p) => posLocationStockState(p) === 'unknown') && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600" data-testid="offline-no-location-info">
+          Estos datos offline no incluyen otras ubicaciones: sin información de depósitos. Actualizá los datos
+          offline con conexión para verla.
         </div>
       )}
 
@@ -171,6 +184,7 @@ export function OfflineProductCatalogPanel({
                 loading={false}
                 onAdd={onAdd}
                 disabled={disabled}
+                allowSellWithoutStock={allowSellWithoutStock}
               />
             </div>
           )}
@@ -228,6 +242,7 @@ export function OfflineProductCatalogPanel({
             onAdd={onAdd}
             disabled={disabled}
             categoryLabel={selectedLabel}
+            allowSellWithoutStock={allowSellWithoutStock}
           />
         </>
       )}

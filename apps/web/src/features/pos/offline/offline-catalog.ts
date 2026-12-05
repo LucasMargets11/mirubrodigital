@@ -62,6 +62,9 @@ export function offlineProductToPosProduct(p: OfflineProduct): PosProduct {
     sku: p.sku,
     price: p.price,
     stock_quantity: p.current_stock,
+    ...(p.available_stock !== undefined ? { sellable_quantity: p.available_stock } : {}),
+    // Bloque F: se conserva la ausencia (snapshot anterior = sin información).
+    ...(p.location_stock !== undefined ? { location_stock: p.location_stock } : {}),
     stock_min: p.stock_min,
     category_id: p.category_id,
     is_active: p.is_active,

@@ -5,10 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 import {
     useApplyInventoryImport,
     useInventoryImport,
+    useInventoryImportAvailability,
     usePreviewInventoryImport,
     useUploadInventoryImport,
 } from '@/features/inventory-imports/hooks';
 import type {
+    InventoryImportAvailability,
     InventoryImportJob,
     InventoryImportPreviewResponse,
     InventoryImportPreviewRow,
@@ -31,6 +33,7 @@ export function StockImportClient() {
     const [polling, setPolling] = useState(false);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+    const availabilityQuery = useInventoryImportAvailability();
     const uploadMutation = useUploadInventoryImport();
     const previewMutation = usePreviewInventoryImport();
     const applyMutation = useApplyInventoryImport();
@@ -55,6 +58,14 @@ export function StockImportClient() {
         }
     }, [jobRefetched]);
 
+    // P13: si el negocio quedó restringido después de preparar el job, el
+    // servidor responde 409; se vuelve a consultar y se muestra el aviso.
+    const refreshIfBlocked = (error: unknown) => {
+        if (error instanceof ApiError && error.status === 409) {
+            void availabilityQuery.refetch();
+        }
+    };
+
     const handleSelectFile = (event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
         if (!file) {
@@ -76,6 +87,7 @@ export function StockImportClient() {
             setPolling(false);
         } catch (error) {
             console.error(error);
+            refreshIfBlocked(error);
             setStatusMessage(resolveApiMessage(error, 'No pudimos subir el archivo. Verificá el formato e intentá nuevamente.'));
         }
     };
@@ -90,6 +102,7 @@ export function StockImportClient() {
             setStatusMessage('Vista previa lista. Revisá los resultados antes de aplicar.');
         } catch (error) {
             console.error(error);
+            refreshIfBlocked(error);
             setStatusMessage(resolveApiMessage(error, 'No pudimos generar la vista previa. Revisá el archivo e intentá nuevamente.'));
         }
     };
@@ -105,6 +118,7 @@ export function StockImportClient() {
             setPolling(true);
         } catch (error) {
             console.error(error);
+            refreshIfBlocked(error);
             setStatusMessage(resolveApiMessage(error, 'No pudimos aplicar la importación. Revisá los errores e intentá nuevamente.'));
         }
     };
@@ -119,6 +133,8 @@ export function StockImportClient() {
     const isApplying = applyMutation.isPending || polling;
 
     const jobStatusLabel = job ? formatStatus(job.status) : 'Pendiente';
+    const availability = availabilityQuery.data;
+    const checkingAvailability = availabilityQuery.isLoading;
 
     const handleResetFile = () => {
         setSelectedFile(null);
@@ -137,94 +153,119 @@ export function StockImportClient() {
                 </p>
             </header>
 
-            <div className="grid gap-4 lg:grid-cols-3">
-                <Card title="1. Subí el archivo" description="Formato .xlsx, hasta 10 MB." status={selectedFile?.name ?? 'Sin archivo'}>
-                    <div className="space-y-3">
-                        <input
-                            ref={fileInputRef}
-                            type="file"
-                            accept=".xlsx"
-                            onChange={handleSelectFile}
-                            className="w-full rounded-2xl border border-dashed border-slate-300 px-4 py-6 text-sm text-slate-500 file:mr-4 file:rounded-full file:border-0 file:bg-slate-900 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white"
-                            disabled={isUploading || isPreviewing || isApplying}
-                        />
-                        <div className="flex flex-wrap gap-3">
+            {availability && !availability.available ? (
+                <LegacyImportBlockedNotice availability={availability} />
+            ) : (
+                <>
+                    <div className="grid gap-4 lg:grid-cols-3">
+                        <Card title="1. Subí el archivo" description="Formato .xlsx, hasta 10 MB." status={selectedFile?.name ?? 'Sin archivo'}>
+                            <div className="space-y-3">
+                                <input
+                                    ref={fileInputRef}
+                                    type="file"
+                                    accept=".xlsx"
+                                    onChange={handleSelectFile}
+                                    className="w-full rounded-2xl border border-dashed border-slate-300 px-4 py-6 text-sm text-slate-500 file:mr-4 file:rounded-full file:border-0 file:bg-slate-900 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white"
+                                    disabled={isUploading || isPreviewing || isApplying}
+                                />
+                                <div className="flex flex-wrap gap-3">
+                                    <button
+                                        type="button"
+                                        onClick={handleUpload}
+                                        disabled={!selectedFile || isUploading || checkingAvailability}
+                                        className="rounded-full bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                    >
+                                        {isUploading ? 'Subiendo...' : 'Subir Excel'}
+                                    </button>
+                                    {selectedFile ? (
+                                        <button
+                                            type="button"
+                                            onClick={handleResetFile}
+                                            className="rounded-full border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-600 hover:border-slate-900 hover:text-slate-900"
+                                        >
+                                            Limpiar
+                                        </button>
+                                    ) : null}
+                                </div>
+                                <p className="text-xs text-slate-500">
+                                    Descargá la plantilla de ejemplo con instrucciones y ejemplos de productos.&nbsp;
+                                    <a
+                                        href="/plantillas/importar-stock.xlsx"
+                                        className="font-semibold text-slate-900 underline-offset-2 hover:underline"
+                                        download="importar-stock-plantilla.xlsx"
+                                    >
+                                        Descargar plantilla Excel
+                                    </a>
+                                </p>
+                            </div>
+                        </Card>
+
+                        <Card
+                            title="2. Revisá la vista previa"
+                            description="Te mostraremos hasta 200 filas con acciones y alertas."
+                            status={preview ? 'Vista previa generada' : 'Sin vista previa'}
+                        >
                             <button
                                 type="button"
-                                onClick={handleUpload}
-                                disabled={!selectedFile || isUploading}
-                                className="rounded-full bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                onClick={handlePreview}
+                                disabled={!job || isPreviewing || isUploading}
+                                className="w-full rounded-full border border-slate-900 px-4 py-2 text-sm font-semibold text-slate-900 hover:bg-slate-900 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
                             >
-                                {isUploading ? 'Subiendo...' : 'Subir Excel'}
+                                {isPreviewing ? 'Generando...' : 'Generar vista previa'}
                             </button>
-                            {selectedFile ? (
-                                <button
-                                    type="button"
-                                    onClick={handleResetFile}
-                                    className="rounded-full border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-600 hover:border-slate-900 hover:text-slate-900"
-                                >
-                                    Limpiar
-                                </button>
-                            ) : null}
-                        </div>
-                        <p className="text-xs text-slate-500">
-                            Descargá la plantilla de ejemplo con instrucciones y ejemplos de productos.&nbsp;
-                            <a
-                                href="/plantillas/importar-stock.xlsx"
-                                className="font-semibold text-slate-900 underline-offset-2 hover:underline"
-                                download="importar-stock-plantilla.xlsx"
+                            {preview && (
+                                <p className="mt-2 text-xs text-slate-500">{rows.length} filas analizadas en esta vista.</p>
+                            )}
+                        </Card>
+
+                        <Card
+                            title="3. Aplicá los cambios"
+                            description="Crearemos productos y movimientos ADJUST automáticos."
+                            status={jobStatusLabel}
+                        >
+                            <button
+                                type="button"
+                                onClick={handleApply}
+                                disabled={!canApply || isApplying}
+                                className="w-full rounded-full bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
                             >
-                                Descargar plantilla Excel
-                            </a>
-                        </p>
+                                {isApplying ? 'Aplicando...' : 'Aplicar importación'}
+                            </button>
+                            {hasErrors && preview ? (
+                                <p className="mt-2 text-xs text-rose-600">Corregí los errores antes de aplicar.</p>
+                            ) : null}
+                        </Card>
                     </div>
-                </Card>
 
-                <Card
-                    title="2. Revisá la vista previa"
-                    description="Te mostraremos hasta 200 filas con acciones y alertas."
-                    status={preview ? 'Vista previa generada' : 'Sin vista previa'}
-                >
-                    <button
-                        type="button"
-                        onClick={handlePreview}
-                        disabled={!job || isPreviewing || isUploading}
-                        className="w-full rounded-full border border-slate-900 px-4 py-2 text-sm font-semibold text-slate-900 hover:bg-slate-900 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                        {isPreviewing ? 'Generando...' : 'Generar vista previa'}
-                    </button>
-                    {preview && (
-                        <p className="mt-2 text-xs text-slate-500">{rows.length} filas analizadas en esta vista.</p>
-                    )}
-                </Card>
+                    <StatusBanner message={statusMessage} status={job?.status} />
 
-                <Card
-                    title="3. Aplicá los cambios"
-                    description="Crearemos productos y movimientos ADJUST automáticos."
-                    status={jobStatusLabel}
-                >
-                    <button
-                        type="button"
-                        onClick={handleApply}
-                        disabled={!canApply || isApplying}
-                        className="w-full rounded-full bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-                    >
-                        {isApplying ? 'Aplicando...' : 'Aplicar importación'}
-                    </button>
-                    {hasErrors && preview ? (
-                        <p className="mt-2 text-xs text-rose-600">Corregí los errores antes de aplicar.</p>
-                    ) : null}
-                </Card>
-            </div>
+                    {summary ? <SummaryGrid summary={summary} /> : null}
 
-            <StatusBanner message={statusMessage} status={job?.status} />
+                    {job ? <JobDetails job={job} /> : null}
 
-            {summary ? <SummaryGrid summary={summary} /> : null}
-
-            {job ? <JobDetails job={job} /> : null}
-
-            {preview ? <PreviewTable rows={rows} /> : null}
+                    {preview ? <PreviewTable rows={rows} /> : null}
+                </>
+            )}
         </div>
+    );
+}
+
+function LegacyImportBlockedNotice({ availability }: { availability: InventoryImportAvailability }) {
+    return (
+        <section role="alert" className="rounded-3xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+            <h2 className="text-base font-semibold">Importación por Excel no disponible</h2>
+            <p className="mt-1">{availability.detail}</p>
+            {availability.reasons.length > 0 ? (
+                <ul className="mt-3 list-disc space-y-1 pl-5">
+                    {availability.reasons.map((reason) => (
+                        <li key={reason.code}>{reason.message}</li>
+                    ))}
+                </ul>
+            ) : null}
+            <p className="mt-3 text-xs text-amber-800">
+                Las importaciones ya preparadas tampoco se pueden aplicar. No se modificó ningún producto, saldo ni movimiento.
+            </p>
+        </section>
     );
 }
 

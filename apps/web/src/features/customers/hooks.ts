@@ -9,6 +9,7 @@ import {
     getCustomer,
     getCustomerAppointments,
     getCustomerContactPreferences,
+    getCustomerDataReview,
     getCustomerTimeline,
     listCustomerDeliveries,
     listCustomerNotes,
@@ -200,6 +201,15 @@ export function useUpdateCustomerReminder(customerId: string) {
 
 function customerContactPreferencesKey(customerId: string) {
     return [...customersBaseKey, customerId, 'contact-preferences'];
+}
+
+/** IMP-2: originales retenidos; se pide solo al abrir el detalle (requiere `manage_customers`). */
+export function useCustomerDataReview(customerId: string, enabled: boolean) {
+    return useQuery({
+        queryKey: [...customersBaseKey, customerId, 'data-review'],
+        queryFn: () => getCustomerDataReview(customerId),
+        enabled: !!customerId && enabled,
+    });
 }
 
 export function useCustomerContactPreferences(customerId: string) {

@@ -9,6 +9,15 @@
 import type { CartItem } from '../components/SaleItemsPanel';
 import type { StoredPosOfflineBootstrap } from './types';
 import { generateClientOrderId } from './offline-sale-id';
+import { CANONICAL_OFFLINE_PAYMENT_METHODS } from './offline-payment-classification';
+import {
+  addQuantities,
+  cartSubtotalCents,
+  centsToApi,
+  centsToMoney,
+  quantityToApi,
+  quantityToHundredths,
+} from '../pos-quantity';
 import {
   evaluateSnapshotExpiry,
   isAtPendingLimit,
@@ -23,18 +32,20 @@ import type {
   OfflineSaleTotals,
 } from './offline-sales-types';
 
-/** Payment methods accepted for offline capture (snapshot static list). */
-export const OFFLINE_PAYMENT_METHODS: readonly OfflinePaymentMethodCode[] = [
-  'cash',
-  'transfer',
-  'card',
-  'other',
-] as const;
+/**
+ * Medios ofrecidos para una venta offline nueva. Bloque TJ: son los valores
+ * canónicos del servidor y NO se leen de `snapshot.payment_methods`, para que
+ * un snapshot descargado antes de TJ (que todavía lista `card`) no genere
+ * ventas nuevas ambiguas.
+ */
+export const OFFLINE_PAYMENT_METHODS: readonly OfflinePaymentMethodCode[] =
+  CANONICAL_OFFLINE_PAYMENT_METHODS;
 
 export const OFFLINE_PAYMENT_LABELS: Record<OfflinePaymentMethodCode, string> = {
   cash: 'Efectivo',
   transfer: 'Transferencia',
-  card: 'Tarjeta',
+  debit: 'Débito',
+  credit: 'Crédito',
   other: 'Otro',
 };
 
@@ -65,12 +76,13 @@ export type OfflineSaleValidation =
   | { ok: true }
   | { ok: false; message: string };
 
-/** Sum of price × quantity across the cart, as a number. */
+/**
+ * Sum of price × quantity across the cart, as a number. Venta fraccionada: cada renglón
+ * se redondea a centavos con ROUND_HALF_UP, igual que el servidor, para que el
+ * pago guardado coincida con el total que calcula al sincronizar.
+ */
 export function cartTotal(cart: CartItem[]): number {
-  return cart.reduce(
-    (sum, item) => sum + parseFloat(item.product.price) * item.quantity,
-    0,
-  );
+  return centsToMoney(cartSubtotalCents(cart));
 }
 
 /**
@@ -140,12 +152,28 @@ export function validateOfflineSale(input: OfflineSaleInput): OfflineSaleValidat
   }
 
   if (!snapshot.commercial_settings.allow_sell_without_stock) {
+    // Bloque A: guía local con lo vendible del snapshot (available_stock =
+    // físico − reservado, con piso 0; snapshots viejos sin ese campo usan
+    // current_stock). Varias líneas del mismo producto se suman. La decisión
+    // definitiva es del servidor al sincronizar, contra el saldo bloqueado.
+    // Venta fraccionada: cantidades en centésimos (1,5 + 1 = 2,5 exacto).
+    const requestedByProduct = new Map<string, number>();
+    for (const item of cart) {
+      requestedByProduct.set(
+        item.product.id,
+        addQuantities(requestedByProduct.get(item.product.id) ?? 0, item.quantity),
+      );
+    }
     for (const item of cart) {
       const snapshotProduct = snapshot.products.find((p) => p.id === item.product.id);
       const available = snapshotProduct
-        ? parseFloat(snapshotProduct.current_stock)
+        ? parseFloat(snapshotProduct.available_stock ?? snapshotProduct.current_stock)
         : 0;
-      if (!Number.isFinite(available) || available < item.quantity) {
+      const requested = requestedByProduct.get(item.product.id) ?? item.quantity;
+      if (
+        !Number.isFinite(available) ||
+        quantityToHundredths(available) < quantityToHundredths(requested)
+      ) {
         return {
           ok: false,
           message: `No hay stock suficiente en el snapshot para «${item.product.name}». Actualizá datos offline o ajustá la cantidad.`,
@@ -172,17 +200,19 @@ export function buildOfflineSale(
   const clientOrderId = options.clientOrderId ?? generateClientOrderId();
   const localId = options.localId ?? generateClientOrderId();
 
-  const total = cartTotal(input.cart);
-  const itemCount = input.cart.reduce((sum, i) => sum + i.quantity, 0);
+  const totalCents = cartSubtotalCents(input.cart);
+  const totalText = centsToApi(totalCents);
+  const itemCount = input.cart.reduce((sum, i) => addQuantities(sum, i.quantity), 0);
 
+  // Venta fraccionada: cantidad como texto exacto ("1.5"; los enteros siguen como "1").
   const items = input.cart.map((item) => ({
     product: item.product.id,
-    quantity: String(item.quantity),
+    quantity: quantityToApi(item.quantity),
     unit_price: item.product.price,
   }));
 
   const payments: OfflineSalePayload['payments'] = [
-    { method: input.paymentMethod, amount: total.toFixed(2) },
+    { method: input.paymentMethod, amount: totalText },
   ];
 
   const sale_payload: OfflineSalePayload = {
@@ -194,14 +224,14 @@ export function buildOfflineSale(
   };
 
   const totals_snapshot: OfflineSaleTotals = {
-    subtotal: total.toFixed(2),
+    subtotal: totalText,
     discount: '0.00',
-    total: total.toFixed(2),
+    total: totalText,
     item_count: itemCount,
   };
 
   const payment_snapshot: OfflineSalePaymentSnapshot[] = [
-    { method: input.paymentMethod, amount: total.toFixed(2) },
+    { method: input.paymentMethod, amount: totalText },
   ];
 
   return {

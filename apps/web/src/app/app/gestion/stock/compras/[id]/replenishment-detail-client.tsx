@@ -11,6 +11,7 @@ import {
 import Link from 'next/link';
 
 import { getReplenishment, voidReplenishment } from '@/lib/api/replenishment';
+import { stockApiErrorText } from '@/features/gestion/stock-locations/format';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -34,11 +35,15 @@ export function ReplenishmentDetailClient({ id, canManage }: { id: string; canMa
         mutationFn: (reason: string) => voidReplenishment(id, reason),
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: ['replenishments'] });
+            // La anulación descuenta stock en la ubicación original.
+            queryClient.invalidateQueries({ queryKey: ['gestion', 'stock'] });
+            queryClient.invalidateQueries({ queryKey: ['gestion', 'movements'] });
             setVoidOpen(false);
             setVoidReason('');
         },
-        onError: (err: any) => {
-            setVoidError(err?.message ?? 'Error al anular');
+        onError: (err: unknown) => {
+            // Se conserva el texto del servidor (p. ej. ubicación desactivada).
+            setVoidError(stockApiErrorText(err, 'Error al anular'));
         },
     });
 
@@ -60,6 +65,7 @@ export function ReplenishmentDetailClient({ id, canManage }: { id: string; canMa
 
     const isVoided = repl.status === 'voided';
     const inItems = repl.items.filter((i) => i.movement_type === 'IN');
+    const destination = repl.destination_location;
 
     return (
         <div className="space-y-6 max-w-3xl">
@@ -109,6 +115,18 @@ export function ReplenishmentDetailClient({ id, canManage }: { id: string; canMa
                         )}
                     </div>
                 </div>
+
+                {destination && (
+                    <p className="mt-4 text-sm text-slate-600" data-testid="purchase-destination">
+                        Ingresó en <strong className="text-slate-900">{destination.name ?? 'la ubicación principal'}</strong>
+                        {destination.historical && ' (compra anterior a ubicaciones: se toma la principal)'}
+                        {destination.is_active === false && (
+                            <span className="block text-xs text-rose-600">
+                                Esa ubicación está desactivada: la anulación no puede revertir el stock ahí.
+                            </span>
+                        )}
+                    </p>
+                )}
 
                 {repl.notes && (
                     <p className="mt-4 text-sm text-slate-600 bg-slate-50 rounded-xl px-4 py-3 border border-slate-100">
@@ -247,8 +265,9 @@ export function ReplenishmentDetailClient({ id, canManage }: { id: string; canMa
                         <div>
                             <p className="text-sm font-semibold text-rose-800">Esta acción revertirá el stock y la transacción</p>
                             <p className="text-sm text-rose-700 mt-1">
-                                Se crearán movimientos OUT compensatorios y la transacción financiera quedará anulada.
-                                El stock neto volverá a su valor anterior.
+                                Se crearán movimientos OUT compensatorios
+                                {destination?.name ? ` en ${destination.name}` : ''} y la transacción financiera quedará
+                                anulada. Si no se puede revertir, no se cambia nada.
                             </p>
                         </div>
                     </div>

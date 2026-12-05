@@ -65,7 +65,7 @@ function StockBadge({ status }: { status: StockStatus }) {
 }
 
 function getStockMeta(product: Product, config: { warnLowStock: boolean; defaultThreshold: number }): { status: StockStatus; quantity: number } {
-    const quantity = Number(product.stock_quantity) || 0;
+    const quantity = getAvailableQuantity(product);
     if (quantity <= 0) {
         return { status: 'out', quantity: 0 };
     }
@@ -76,7 +76,9 @@ function getStockMeta(product: Product, config: { warnLowStock: boolean; default
 }
 
 function getAvailableQuantity(product: Product): number {
-    return Number(product.stock_quantity) || 0;
+    // Bloque A: un pedido solo puede reservar lo disponible (físico −
+    // reservado). Si la API no lo envía, el físico como antes.
+    return Math.max(0, Number(product.sellable_quantity ?? product.stock_quantity) || 0);
 }
 
 export function NewOrderClient() {

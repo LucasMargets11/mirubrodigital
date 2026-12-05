@@ -93,8 +93,13 @@ class ReportPaymentSerializer(serializers.ModelSerializer):
   method_label = serializers.CharField(source='get_method_display', read_only=True)
   sale_number = serializers.IntegerField(source='sale.number', read_only=True)
   sale_total = serializers.DecimalField(source='sale.total', max_digits=12, decimal_places=2, read_only=True)
+  # `cashier`: solo el usuario de Gestión que registró la línea (`created_by`).
+  # Se conserva por compatibilidad; `operator` cubre también el POS.
   cashier = UserSummarySerializer(source='created_by', read_only=True)
   register = serializers.SerializerMethodField()
+  terminal = serializers.SerializerMethodField()
+  cash_session = serializers.SerializerMethodField()
+  operator = serializers.SerializerMethodField()
 
   class Meta:
     model = Payment
@@ -105,12 +110,15 @@ class ReportPaymentSerializer(serializers.ModelSerializer):
       'sale_total',
       'session_id',
       'register',
+      'terminal',
+      'cash_session',
       'method',
       'method_label',
       'amount',
       'reference',
       'created_at',
       'cashier',
+      'operator',
     ]
     read_only_fields = fields
 
@@ -120,6 +128,56 @@ class ReportPaymentSerializer(serializers.ModelSerializer):
     if register is None:
       return None
     return {'id': str(register.id), 'name': register.name}
+
+  def get_terminal(self, obj):
+    session = getattr(obj, 'session', None)
+    terminal = getattr(session, 'terminal', None) if session is not None else None
+    if terminal is None:
+      return None
+    return {'id': str(terminal.id), 'code': terminal.code, 'name': terminal.name}
+
+  def get_cash_session(self, obj):
+    """Sesión de caja de la línea. `opened_by_name` identifica la sesión,
+    no a quien cobró (ver `operator`)."""
+    session = getattr(obj, 'session', None)
+    if session is None:
+      return None
+    opened_by_name = session.opened_by_name
+    if not opened_by_name and session.opened_by_id:
+      opened_by_name = UserSummarySerializer(session.opened_by).data.get('name') or ''
+    return {
+      'id': str(session.id),
+      'origin': 'pos' if session.opened_by_employee_id else 'gestion',
+      'opened_at': session.opened_at.isoformat() if session.opened_at else None,
+      'opened_by_name': opened_by_name or None,
+    }
+
+  def get_operator(self, obj):
+    """Quien registró la línea de pago, solo con evidencia persistida.
+
+    - `created_by` presente → el usuario de Gestión que la registró.
+    - Si no, la línea es del POS cuando su venta la creó un empleado
+      (`Sale.created_by_employee`), sin usuario de Gestión, y la línea está en
+      la misma sesión que la venta (también «ninguna»: venta POS sin caja
+      abierta cuando el negocio lo permite). El POS solo escribe pagos al
+      crear la venta (`SaleCreateSerializer.create`, misma transacción) y no
+      tiene ruta para cobrar después, así que ese empleado es quien cobró. Los
+      cobros posteriores de Gestión exigen sesión y guardan `created_by`.
+    - Cualquier otro caso → `None` («no registrado»). Nunca se usa a quien
+      consulta, al dueño ni a quien abrió la caja.
+    """
+    user = getattr(obj, 'created_by', None)
+    if obj.created_by_id and user is not None:
+      return _user_actor(user)
+    sale = getattr(obj, 'sale', None)
+    if sale is None or not sale.created_by_employee_id or sale.created_by_id:
+      return None
+    if obj.session_id != sale.cash_session_id:
+      return None
+    employee = sale.created_by_employee
+    if employee is None:
+      return None
+    return _employee_actor(employee)
 
 
 class CashMovementSummarySerializer(serializers.ModelSerializer):
@@ -156,6 +214,35 @@ class CashPaymentSummarySerializer(serializers.ModelSerializer):
     return getattr(customer, 'name', None)
 
 
+def _user_actor(user):
+  summary = UserSummarySerializer(user).data
+  return {'kind': 'user', 'id': summary['id'], 'name': summary['name'], 'code': None}
+
+
+def _employee_actor(employee):
+  name = (employee.alias or f'{employee.first_name} {employee.last_name}').strip()
+  return {
+    'kind': 'employee',
+    'id': str(employee.pk),
+    'name': name or employee.employee_code,
+    'code': employee.employee_code,
+  }
+
+
+def session_closer_actor(session):
+  """Quien cerró la sesión, solo con evidencia persistida.
+
+  - `closed_by` → usuario de Gestión (cierre desde Gestión).
+  - `closed_by_employee` → empleado POS (cierre desde el POS).
+  - Ninguno → None («No registrado»). No se infiere de quien abrió.
+  """
+  if session.closed_by_id and session.closed_by is not None:
+    return _user_actor(session.closed_by)
+  if session.closed_by_employee_id and session.closed_by_employee is not None:
+    return _employee_actor(session.closed_by_employee)
+  return None
+
+
 class CashClosureListSerializer(serializers.ModelSerializer):
   register = serializers.SerializerMethodField()
   opened_by = UserSummarySerializer(read_only=True)
@@ -165,6 +252,9 @@ class CashClosureListSerializer(serializers.ModelSerializer):
   difference = serializers.DecimalField(source='difference_amount', max_digits=12, decimal_places=2, read_only=True, allow_null=True)
   note = serializers.CharField(source='closing_note', read_only=True)
   opened_by_name = serializers.CharField(read_only=True)
+  # `closed_by` (solo usuario de Gestión) se conserva por compatibilidad;
+  # `closed_by_actor` cubre también el cierre del POS.
+  closed_by_actor = serializers.SerializerMethodField()
 
   class Meta:
     model = CashSession
@@ -182,8 +272,14 @@ class CashClosureListSerializer(serializers.ModelSerializer):
       'opened_by',
       'opened_by_name',
       'closed_by',
+      'closed_by_actor',
     ]
     read_only_fields = fields
+
+  def get_closed_by_actor(self, obj):
+    if obj.status == CashSession.Status.OPEN:
+      return None
+    return session_closer_actor(obj)
 
   def get_register(self, obj):
     register = getattr(obj, 'register', None)

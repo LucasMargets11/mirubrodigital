@@ -73,6 +73,21 @@ class Sale(models.Model):
     on_delete=models.SET_NULL,
   )
   client_order_id = models.UUIDField(null=True, blank=True, db_index=True)
+
+  class TreasuryCircuit(models.TextChoices):
+    # Circuito anterior: un ingreso por el total al crear la venta, con el
+    # medio declarado (señal treasury.signals). Lo conservan las ventas
+    # históricas y las que crea el módulo de pedidos.
+    LEGACY_TOTAL = 'legacy_total', 'Ingreso al vender (anterior)'
+    # T2/T2b: un ingreso por cada línea de pago, al cobrar (en la venta o
+    # después, en Caja). Lo fijan las ventas nuevas del POS y de Gestión.
+    PER_PAYMENT = 'per_payment', 'Ingreso por cobro'
+
+  # Persistente y explícito: no se deduce de la ausencia de movimientos, que
+  # también puede ser configuración incompleta (treasury.sale_postings).
+  treasury_circuit = models.CharField(
+    max_length=16, choices=TreasuryCircuit.choices, default=TreasuryCircuit.LEGACY_TOTAL,
+  )
   created_at = models.DateTimeField(auto_now_add=True)
   updated_at = models.DateTimeField(auto_now=True)
   cancelled_at = models.DateTimeField(null=True, blank=True)

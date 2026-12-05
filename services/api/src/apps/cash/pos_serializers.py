@@ -10,10 +10,23 @@ from decimal import Decimal
 from typing import Optional
 
 from django.utils import timezone
+from django.db import transaction
 from rest_framework import serializers
 
 from .models import CashMovement, CashRegister, CashSession, Payment
-from .services import compute_session_totals
+from .registers import active_registers, lock_register_for_open, resolve_register_for_open
+from .services import compute_session_totals, lock_open_session_for_close
+
+
+def authorized_pos_registers(business):
+    """Cajas físicas en las que un empleado del POS puede abrir sesión."""
+    return active_registers(business)
+
+
+class PosCashRegisterOptionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    in_use = serializers.BooleanField()
 
 
 class PosEmployeeSummarySerializer(serializers.Serializer):
@@ -39,7 +52,14 @@ class PosCashSessionSerializer(serializers.Serializer):
     opened_at = serializers.DateTimeField()
     closed_at = serializers.DateTimeField(allow_null=True)
     opened_by_employee = serializers.SerializerMethodField()
+    register = serializers.SerializerMethodField()
     totals = serializers.SerializerMethodField()
+
+    def get_register(self, obj):
+        register = obj.register
+        if register is None:
+            return None
+        return {'id': str(register.id), 'name': register.name}
 
     def get_opened_by_employee(self, obj):
         if obj.opened_by_employee:
@@ -53,6 +73,10 @@ class PosCashSessionSerializer(serializers.Serializer):
             'cash_in_from_sales': raw['cash_payments_total'],
             'total_in': raw['movements_in_total'],
             'total_out': raw['movements_out_total'],
+            # Parte en efectivo de total_in/total_out: la única que entra en
+            # cash_expected_total (misma fórmula que Gestión y el cierre).
+            'cash_in': raw['movements_cash_in_total'],
+            'cash_out': raw['movements_cash_out_total'],
             'cash_expected_total': raw['cash_expected_total'],
         }
 
@@ -98,23 +122,9 @@ class PosCashOpenSerializer(serializers.Serializer):
     )
     register_id = serializers.UUIDField(required=False, allow_null=True)
 
-    def validate_register_id(self, value):
-        if value is None:
-            return value
-        business = self.context['business']
-        try:
-            register = CashRegister.objects.get(pk=value, business=business, is_active=True)
-        except CashRegister.DoesNotExist as exc:
-            raise serializers.ValidationError(
-                'No encontramos la caja seleccionada en este negocio.'
-            ) from exc
-        self.context['register'] = register
-        return value
-
     def validate(self, attrs):
         employee = self.context['employee']
         business = self.context['business']
-        register = self.context.get('register')
 
         # An employee can only have one open session at a time.
         if CashSession.objects.filter(
@@ -126,16 +136,9 @@ class PosCashOpenSerializer(serializers.Serializer):
                 'Ya tenés una sesión de caja abierta. Cerrala antes de abrir una nueva.'
             )
 
-        # If a register was specified, check it's not already in use by another session.
-        if register is not None:
-            if CashSession.objects.filter(
-                business=business,
-                status=CashSession.Status.OPEN,
-                register=register,
-            ).exists():
-                raise serializers.ValidationError(
-                    'Esta caja física ya tiene una sesión abierta.'
-                )
+        # Caja física de la sesión: regla común con Gestión
+        # (registers.resolve_register_for_open).
+        self.context['register'] = resolve_register_for_open(business, attrs.get('register_id'))
 
         return attrs
 
@@ -143,6 +146,11 @@ class PosCashOpenSerializer(serializers.Serializer):
         employee = self.context['employee']
         business = self.context['business']
         register = self.context.get('register')
+        if register is not None:
+            # Bloque A13: mismo orden de locks que la desactivación (caja antes
+            # que sesión). La vista corre esto dentro de transaction.atomic.
+            register = lock_register_for_open(register)
+            self.context['register'] = register
         opening_amount = validated_data.get('opening_cash_amount') or Decimal('0')
         display_name = (
             employee.alias or f'{employee.first_name} {employee.last_name}'.strip()
@@ -179,7 +187,13 @@ class PosCashCloseSerializer(serializers.Serializer):
         return attrs
 
     def save(self, **kwargs):
-        session: CashSession = self.context['session']
+        with transaction.atomic():
+            # Lock y relectura: un reintento o un cierre concurrente no
+            # reemplaza al autor ni los importes del primero.
+            session = lock_open_session_for_close(self.context['session'])
+            return self._close(session)
+
+    def _close(self, session: CashSession) -> CashSession:
         employee = self.context['employee']
         closing_counted = self.validated_data.get('closing_cash_counted')
         closing_note = self.validated_data.get('closing_note', '')

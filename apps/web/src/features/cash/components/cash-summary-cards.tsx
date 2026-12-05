@@ -28,6 +28,10 @@ export function CashSummaryCards({ session, loading }: CashSummaryCardsProps) {
     }
 
     const methodEntries = Object.entries(totals.payments_by_method ?? {});
+    const hasNonCashMovements =
+        totals.movements_cash_in_total !== undefined &&
+        (Number(totals.movements_in_total) !== Number(totals.movements_cash_in_total) ||
+            Number(totals.movements_out_total) !== Number(totals.movements_cash_out_total));
 
     return (
         <div className="grid gap-4 lg:grid-cols-4">
@@ -54,6 +58,12 @@ export function CashSummaryCards({ session, loading }: CashSummaryCardsProps) {
                         <span>Egresos</span>
                         <span className="font-semibold">{formatCurrency(totals.movements_out_total)}</span>
                     </p>
+                    {hasNonCashMovements ? (
+                        <p className="pt-1 text-xs text-slate-500">
+                            En efectivo: +{formatCurrency(totals.movements_cash_in_total)} / −{formatCurrency(totals.movements_cash_out_total)}.
+                            Los demás medios no cambian el efectivo esperado.
+                        </p>
+                    ) : null}
                 </div>
             </div>
             <div className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">

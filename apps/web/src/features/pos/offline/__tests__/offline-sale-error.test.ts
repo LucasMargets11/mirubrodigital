@@ -48,7 +48,10 @@ describe('paymentMethodLabel', () => {
   it('maps known codes to Spanish labels', () => {
     expect(paymentMethodLabel('cash')).toBe('Efectivo');
     expect(paymentMethodLabel('transfer')).toBe('Transferencia');
-    expect(paymentMethodLabel('card')).toBe('Tarjeta');
+    expect(paymentMethodLabel('debit')).toBe('Débito');
+    expect(paymentMethodLabel('credit')).toBe('Crédito');
+    // Bloque TJ: pendiente antiguo sin tipo de tarjeta.
+    expect(paymentMethodLabel('card')).toBe('Tarjeta (sin clasificar)');
     expect(paymentMethodLabel('other')).toBe('Otro');
   });
 });
@@ -62,10 +65,10 @@ describe('describeOfflineSalePayments', () => {
     expect(
       describeOfflineSalePayments([
         { method: 'cash', amount: '500.00' },
-        { method: 'card', amount: '500.00' },
+        { method: 'debit', amount: '500.00' },
         { method: 'cash', amount: '100.00' },
       ]),
-    ).toBe('Efectivo + Tarjeta');
+    ).toBe('Efectivo + Débito');
   });
 });
 

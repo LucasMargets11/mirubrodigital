@@ -5,6 +5,8 @@ import type { CustomerPayload } from '../types';
 const customerTypes: { value: CustomerPayload['type']; label: string }[] = [
     { value: 'individual', label: 'Persona' },
     { value: 'company', label: 'Empresa' },
+    // IMP-2: clientes importados sin tipo informado. El alta manual sigue precargando «Persona».
+    { value: '', label: 'Sin informar' },
 ];
 
 const documentTypes = [

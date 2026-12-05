@@ -22,6 +22,10 @@ import {
 } from '@/features/pos/cash-hooks';
 import type { PosProduct } from '@/types/pos-cash';
 import type { UnifiedSearchResult } from '@/features/pos/search-ranking';
+import {
+  posHasSellableStock,
+  resolveAllowSellWithoutStock,
+} from '@/features/pos/stock-availability';
 import { CategoryProductBrowser } from './CategoryProductBrowser';
 
 interface ProductCatalogPanelProps {
@@ -33,6 +37,8 @@ interface ProductCatalogPanelProps {
   selectedCategoryId: string | null;
   /** Called when the user picks a category (chip or search result). */
   onCategorySelect: (id: string | null) => void;
+  /** CommercialSettings.allow_sell_without_stock (null = desconocido). */
+  allowSellWithoutStock?: boolean | null;
 }
 
 export function ProductCatalogPanel({
@@ -41,6 +47,7 @@ export function ProductCatalogPanel({
   searchQuery,
   selectedCategoryId,
   onCategorySelect,
+  allowSellWithoutStock = null,
 }: ProductCatalogPanelProps) {
   const [inStockOnly, setInStockOnly] = useState(false);
 
@@ -57,6 +64,12 @@ export function ProductCatalogPanel({
     inStockOnly,
   );
   const browseProducts = browseQuery.data?.results ?? [];
+  // La respuesta online del catálogo trae la configuración vigente; el
+  // snapshot (prop) queda como respaldo si el servidor no la informa.
+  const effectiveAllowSellWithoutStock = resolveAllowSellWithoutStock(
+    browseQuery.data?.allow_sell_without_stock,
+    allowSellWithoutStock,
+  );
 
   const selectedLabel =
     selectedCategoryId === null
@@ -67,10 +80,11 @@ export function ProductCatalogPanel({
 
   const { results: rawResults, isLoading: searchLoading } = useUnifiedProductSearch(searchQuery);
 
-  // Apply stock filter client-side for search results
+  // Apply stock filter client-side for search results: same rule as the
+  // server's in_stock_only (vendible = físico − reservado > 0).
   const searchResults = inStockOnly
     ? rawResults.filter(
-        (r) => r.type === 'category' || parseFloat(r.data.stock_quantity) > 0,
+        (r) => r.type === 'category' || posHasSellableStock(r.data),
       )
     : rawResults;
 
@@ -160,6 +174,7 @@ export function ProductCatalogPanel({
                 loading={false}
                 onAdd={onAdd}
                 disabled={disabled}
+                allowSellWithoutStock={effectiveAllowSellWithoutStock}
               />
             </div>
           )}
@@ -225,6 +240,7 @@ export function ProductCatalogPanel({
             onAdd={onAdd}
             disabled={disabled}
             categoryLabel={selectedLabel}
+            allowSellWithoutStock={effectiveAllowSellWithoutStock}
           />
         </>
       )}
