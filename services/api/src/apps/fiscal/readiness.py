@@ -5,7 +5,7 @@ from apps.business.models import BusinessBillingProfile
 from apps.catalog.models import Product
 from apps.customers.models import Customer
 
-from .constants import PROVIDER_CONFIRMATIONS_PENDING
+from .constants import PROVIDER_ANSWERED, PROVIDER_QUESTIONS
 from .crypto import encryption_available
 from .models import FiscalPointOfSale, FiscalSettings, ProductFiscalData
 from .rules import RECEIVER_CONDITION, is_valid_cuit, only_digits, province_code
@@ -76,7 +76,9 @@ def business_readiness(business) -> dict:
         'checks': checks,
         'products_missing_fiscal_data': products_missing,
         'customers_missing_fiscal_data': customers_missing,
-        'provider_confirmations_pending': [
-            {'code': code, 'message': message} for code, message in PROVIDER_CONFIRMATIONS_PENDING
+        'provider_questions': [
+            {'id': qid, 'code': code, 'category': category, 'operation': scope, 'message': message,
+             'answered': code in PROVIDER_ANSWERED}
+            for qid, code, category, scope, message in PROVIDER_QUESTIONS
         ],
     }

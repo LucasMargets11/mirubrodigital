@@ -17,6 +17,7 @@ from apps.catalog.models import Product
 from apps.sales.models import Sale
 
 from .crypto import FiscalCredentialsError
+from .emission_gate import send_blockers
 from .models import ElectronicVoucher, FiscalPointOfSale, FiscalSettings, ProductFiscalData
 from .preparation import prepare_invoice
 from .readiness import business_readiness
@@ -154,6 +155,7 @@ class SalePrepareInvoiceView(APIView):
         if not result.prepared:
             return Response(body, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
         body['voucher'] = ElectronicVoucherDetailSerializer(result.voucher).data
+        body['send_blockers'] = [issue.as_dict() for issue in send_blockers(result.voucher)]
         return Response(body, status=status.HTTP_201_CREATED)
 
 

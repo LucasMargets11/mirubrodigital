@@ -46,7 +46,7 @@ class PrepareInvoiceTests(TestCase):
         self.assertEqual(item['producto']['actualiza_precio'], 'N')
         self.assertEqual(voucher.snapshot['payload']['cliente']['condicion_iva'], 'CF')
         self.assertEqual(voucher.snapshot['items'][0]['vat_rate'], '21')
-        self.assertTrue(voucher.snapshot['provider_confirmations_pending'])
+        self.assertEqual(voucher.snapshot['operations'], ['anonymous_consumer', 'unit_price_3_decimals'])
         self.assertTrue(voucher.external_reference.startswith('MR-'))
         # Vencimiento de pago provisorio; el del CAE solo llega con la respuesta fiscal.
         comprobante = voucher.snapshot['payload']['comprobante']

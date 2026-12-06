@@ -48,9 +48,17 @@ class FiscalPermissionTests(TestCase):
 
 
 class ProviderQuestionsTests(TestCase):
-    def test_pending_confirmations_match_registered_questions(self):
-        from apps.fiscal.constants import PROVIDER_CONFIRMATIONS_PENDING
+    def test_questions_are_classified(self):
+        from apps.fiscal.constants import PROVIDER_ANSWERED, PROVIDER_QUESTIONS
 
-        labels = [message.split(':')[0] for _, message in PROVIDER_CONFIRMATIONS_PENDING]
-        self.assertEqual(labels, [f'P{n:02d}' for n in range(1, 21)])
-        self.assertEqual(len({code for code, _ in PROVIDER_CONFIRMATIONS_PENDING}), 20)
+        self.assertEqual([q[0] for q in PROVIDER_QUESTIONS], [f'P{n:02d}' for n in range(1, 21)])
+        self.assertEqual(len({q[1] for q in PROVIDER_QUESTIONS}), 20)
+        by_category = {}
+        for qid, _, category, scope, _ in PROVIDER_QUESTIONS:
+            by_category.setdefault(category, []).append(qid)
+            # Solo las de operación declaran a qué operación afectan.
+            self.assertEqual(scope is not None, category == 'operation', qid)
+        self.assertEqual(by_category['general'], ['P01', 'P02', 'P03', 'P04', 'P05', 'P08'])
+        self.assertEqual(by_category['operation'], ['P06', 'P07', 'P09', 'P10', 'P11', 'P12', 'P13', 'P15', 'P18'])
+        self.assertEqual(by_category['internal'], ['P14', 'P16', 'P17', 'P19', 'P20'])
+        self.assertEqual(PROVIDER_ANSWERED, frozenset())

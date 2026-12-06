@@ -23,9 +23,9 @@ from .constants import (
     MAX_ITEMS_PER_VOUCHER,
     MAX_SALE_TOTAL_DIFFERENCE,
     PAYMENT_CONDITION_CODES,
-    PROVIDER_CONFIRMATIONS_PENDING,
     VAT_RATE_FACTORS,
 )
+from .emission_gate import PROVISIONAL_DUE_DATE_RULE, draft_operations
 from .models import ElectronicVoucher, FiscalPointOfSale, FiscalSettings, ProductFiscalData
 from .rules import (
     BLOCKING,
@@ -458,12 +458,13 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
             'payment_condition': payment_condition,
             'issue_date': today.isoformat(),
             'payment_due_date': today.isoformat(),
-            'payment_due_date_rule': 'provisional_issue_date',
+            # Bloquea el envío (emission_gate) hasta resolver la condición de pago.
+            'payment_due_date_rule': PROVISIONAL_DUE_DATE_RULE,
             'calculation': result.calculation,
             'warnings': [issue.as_dict() for issue in result.warnings],
-            'provider_confirmations_pending': [code for code, _ in PROVIDER_CONFIRMATIONS_PENDING],
             'payload': payload,
         }
+        snapshot['operations'] = sorted(draft_operations(snapshot))
         result.voucher = ElectronicVoucher.objects.create(
             business=business,
             sale=locked,

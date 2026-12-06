@@ -74,6 +74,8 @@ class FiscalApiTests(APITestCase):
         response = self.client.post(f'{BASE}/sales/{sale.pk}/prepare-invoice/', {'payment_condition': 201}, format='json')
         self.assertEqual(response.status_code, 201, response.content)
         self.assertFalse(response.json()['emission_available'])
+        blocker_codes = {b['code'] for b in response.json()['send_blockers']}
+        self.assertTrue({'emission_not_implemented', 'payment_due_date_provisional'} <= blocker_codes)
 
     def test_settings_and_product_data(self):
         self.login(self.owner)
@@ -108,7 +110,8 @@ class FiscalApiTests(APITestCase):
         body = response.json()
         self.assertEqual(body['status'], 'not_configured')
         self.assertFalse(body['emission_available'])
-        self.assertTrue(body['provider_confirmations_pending'])
+        self.assertEqual(len(body['provider_questions']), 20)
+        self.assertFalse(any(q['answered'] for q in body['provider_questions']))
         checks = {c['code']: c['ok'] for c in body['checks']}
         self.assertFalse(checks['encryption_key'])
         # Sin configuración fiscal ni clave, el resto de la API sigue respondiendo.

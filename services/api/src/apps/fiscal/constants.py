@@ -93,29 +93,82 @@ CENT = Decimal('0.01')
 # valor se registra un aviso; por encima, se bloquea.
 MAX_SALE_TOTAL_DIFFERENCE = Decimal('0.01')
 
-# Preguntas al proveedor sin respuesta (docs/gestion-comercial/fiscal/
-# PREGUNTAS_PROVEEDOR_TUSFACTURAS.md, P01–P20). No se supone su respuesta. La
-# preparación las registra en la copia; la emisión (F2) exige que esté vacía.
-# Cada respuesta escrita se registra en ese documento y se quita de aquí.
-PROVIDER_CONFIRMATIONS_PENDING: tuple[tuple[str, str], ...] = (
-    ('instant_external_reference', 'P01: si la emisión instantánea guarda «external_reference» y se puede consultar.'),
-    ('duplicate_and_non_emission', 'P02: envíos duplicados y criterio concluyente de no emisión.'),
-    ('test_environment', 'P03: comportamiento del plan API DEV (ARCA, CAE, CUIT de prueba, límites).'),
-    ('credential_scope', 'P04: varios CUIT por espacio, alcance y restricción de las credenciales.'),
-    ('consult_fields', 'P05: campos que devuelven las consultas para verificar un comprobante.'),
-    ('c_item_vat_rate', 'P06: valor de «alicuota» en los ítems de Factura C.'),
-    ('anonymous_receiver', 'P07: datos del consumidor final sin documento.'),
-    ('product_period', 'P08: si «periodo_facturado» se omite en facturas solo de productos.'),
-    ('global_discount', 'P09: aplicación y redondeo de «bonificacion» global y por ítem.'),
-    ('unit_price_decimals', 'P10: decimales del precio unitario.'),
-    ('numbering_type', 'P11: «tipo» en numeración y número siguiente.'),
-    ('class_a_legend_trigger', 'P12: qué dispara la leyenda de la Ley 27.618 en la factura A.'),
-    ('due_date', 'P13: significado de «comprobante.vencimiento» (vencimiento de pago).'),
-    ('issue_date_range', 'P14: rango de fecha admitido para productos.'),
-    ('surcharge_representation', 'P15: cómo se informa un recargo.'),
-    ('rate_limits_timeouts', 'P16: límites de solicitudes, tiempos de espera y mantenimiento.'),
-    ('error_catalog', 'P17: catálogo de errores y rechazo frente a falla transitoria.'),
-    ('credit_note_deadline', 'P18: plazo y alcance de las notas de crédito.'),
-    ('arca_outage_case', 'P19: comprobante existente en ARCA y no en el proveedor.'),
-    ('pdf_storage', 'P20: plazo para regenerar el PDF.'),
+# Días de cada condición de pago según la tabla del proveedor. Con 0 días el
+# pago vence en la fecha del comprobante; el resto tiene plazo.
+PAYMENT_CONDITION_DAYS = {
+    201: 0, 202: 30, 203: 60, 204: 90, 205: 999, 206: 10, 207: 15, 208: 45,
+    209: 20, 210: 0, 211: 0, 212: 0, 213: 5, 215: 0, 216: 0, 217: 0,
+}
+
+# Preguntas a TusFacturasAPP (docs/gestion-comercial/fiscal/
+# PREGUNTAS_PROVEEDOR_TUSFACTURAS.md). No se supone ninguna respuesta.
+#
+# Categorías:
+# - GENERAL: bloquea cualquier envío.
+# - OPERATION: bloquea solo los borradores que incluyen esa operación
+#   (`scope`); una operación ajena no exige la respuesta.
+# - INTERNAL: no bloquea; Mi Rubro adoptó una regla propia y conservadora
+#   (ver el documento). La respuesta solo podría relajar esa regla.
+QUESTION_GENERAL = 'general'
+QUESTION_OPERATION = 'operation'
+QUESTION_INTERNAL = 'internal'
+
+# Operaciones que puede incluir un borrador (ver emission_gate.draft_operations).
+OP_INVOICE_C = 'invoice_c'
+OP_ANONYMOUS_CONSUMER = 'anonymous_consumer'
+OP_DISCOUNT = 'discount'
+OP_UNIT_PRICE_3_DECIMALS = 'unit_price_3_decimals'
+OP_INVOICE_A_TO_MONOTRIBUTO = 'invoice_a_to_monotributo'
+OP_DEFERRED_PAYMENT = 'deferred_payment'
+OP_SURCHARGE = 'surcharge'
+OP_CREDIT_NOTE = 'credit_note'
+OP_NUMBERING_CHECK = 'numbering_check'  # prueba de conexión; no es emisión
+
+# (id, código, categoría, operación, descripción)
+PROVIDER_QUESTIONS: tuple[tuple[str, str, str, str | None, str], ...] = (
+    ('P01', 'instant_external_reference', QUESTION_GENERAL, None,
+     'Si la emisión instantánea guarda «external_reference» y se puede consultar.'),
+    ('P02', 'duplicate_and_non_emission', QUESTION_GENERAL, None,
+     'Envíos duplicados y criterio concluyente de no emisión.'),
+    ('P03', 'test_environment', QUESTION_GENERAL, None,
+     'Comportamiento del plan API DEV (ARCA, CAE, CUIT de prueba, límites).'),
+    ('P04', 'credential_scope', QUESTION_GENERAL, None,
+     'Varios CUIT por espacio, alcance y restricción de las credenciales.'),
+    ('P05', 'consult_fields', QUESTION_GENERAL, None,
+     'Campos que devuelven las consultas para verificar un comprobante.'),
+    ('P06', 'c_item_vat_rate', QUESTION_OPERATION, OP_INVOICE_C,
+     'Valor de «alicuota» en los ítems de Factura C.'),
+    ('P07', 'anonymous_receiver', QUESTION_OPERATION, OP_ANONYMOUS_CONSUMER,
+     'Datos del consumidor final sin documento.'),
+    ('P08', 'product_period', QUESTION_GENERAL, None,
+     'Si «periodo_facturado» se omite en facturas solo de productos (todas las del alcance).'),
+    ('P09', 'global_discount', QUESTION_OPERATION, OP_DISCOUNT,
+     'Aplicación y redondeo de «bonificacion» global y por ítem.'),
+    ('P10', 'unit_price_decimals', QUESTION_OPERATION, OP_UNIT_PRICE_3_DECIMALS,
+     'Si el precio unitario admite 3 decimales.'),
+    ('P11', 'numbering_type', QUESTION_OPERATION, OP_NUMBERING_CHECK,
+     '«tipo» en numeración y número siguiente.'),
+    ('P12', 'class_a_legend_trigger', QUESTION_OPERATION, OP_INVOICE_A_TO_MONOTRIBUTO,
+     'Qué dispara la leyenda de la Ley 27.618 en la factura A.'),
+    ('P13', 'due_date', QUESTION_OPERATION, OP_DEFERRED_PAYMENT,
+     'Significado de «comprobante.vencimiento» con condiciones de pago a plazo.'),
+    ('P14', 'issue_date_range', QUESTION_INTERNAL, None,
+     'Rango de fecha admitido. Regla propia: solo la fecha del día del envío.'),
+    ('P15', 'surcharge_representation', QUESTION_OPERATION, OP_SURCHARGE,
+     'Cómo se informa un recargo.'),
+    ('P16', 'rate_limits_timeouts', QUESTION_INTERNAL, None,
+     'Límites y tiempos. Regla propia: un envío a la vez por punto de venta y espera acotada.'),
+    ('P17', 'error_catalog', QUESTION_INTERNAL, None,
+     'Catálogo de errores. Regla propia: un «error = S» no habilita otro intento sin confirmación de no emisión (P02).'),
+    ('P18', 'credit_note_deadline', QUESTION_OPERATION, OP_CREDIT_NOTE,
+     'Plazo y alcance de las notas de crédito.'),
+    ('P19', 'arca_outage_case', QUESTION_INTERNAL, None,
+     'Comprobante en ARCA y no en el proveedor. Regla propia: revisión manual, sin recuperación automática.'),
+    ('P20', 'pdf_storage', QUESTION_INTERNAL, None,
+     'Plazo para regenerar el PDF. Regla propia: Mi Rubro guarda el PDF al emitir.'),
 )
+
+# Códigos con respuesta escrita registrada en el documento. Vacío: ninguna
+# respondida. Agregar un código aquí exige registrar la respuesta (fecha,
+# canal, texto) en PREGUNTAS_PROVEEDOR_TUSFACTURAS.md en el mismo commit.
+PROVIDER_ANSWERED: frozenset[str] = frozenset()
