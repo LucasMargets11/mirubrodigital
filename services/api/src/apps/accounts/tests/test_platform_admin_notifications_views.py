@@ -64,6 +64,7 @@ from rest_framework.test import APIClient
 from apps.accounts.admin_notification import AdminNotification
 from apps.accounts.models import AccountProfile
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -150,7 +151,7 @@ class NotificationPermissionsTests(TestCase):
         admin = _create_staff('super@mirubro.com', role='superadmin')
         _make_notif(title='For everyone')
         client = APIClient()
-        client.force_authenticate(user=admin)
+        force_admin_authenticate(client, admin)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 1)
@@ -159,7 +160,7 @@ class NotificationPermissionsTests(TestCase):
         ops = _create_staff('ops@mirubro.com', role='operations')
         _make_notif(title='Ops notif', target_role='operations')
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 1)
@@ -168,7 +169,7 @@ class NotificationPermissionsTests(TestCase):
         ops = _create_staff('ops2@mirubro.com', role='operations')
         _make_notif(title='Personal ops', target_user=ops)
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 1)
@@ -177,7 +178,7 @@ class NotificationPermissionsTests(TestCase):
         sup = _create_staff('sup@mirubro.com', role='support_agent')
         _make_notif(title='Support notif', target_role='support_agent')
         client = APIClient()
-        client.force_authenticate(user=sup)
+        force_admin_authenticate(client, sup)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 1)
@@ -186,7 +187,7 @@ class NotificationPermissionsTests(TestCase):
         content = _create_staff('content@mirubro.com', role='content_admin')
         _make_notif(title='Content notif', target_role='content_admin')
         client = APIClient()
-        client.force_authenticate(user=content)
+        force_admin_authenticate(client, content)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 1)
@@ -195,7 +196,7 @@ class NotificationPermissionsTests(TestCase):
         ops = _create_staff('ops3@mirubro.com', role='operations')
         _make_notif(title='Support-only notif', target_role='support_agent')
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 0)
@@ -204,7 +205,7 @@ class NotificationPermissionsTests(TestCase):
         sup = _create_staff('sup2@mirubro.com', role='support_agent')
         _make_notif(title='Ops-only notif', target_role='operations')
         client = APIClient()
-        client.force_authenticate(user=sup)
+        force_admin_authenticate(client, sup)
         resp = client.get(LIST_URL)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data['total'], 0)
@@ -217,7 +218,7 @@ class NotificationListTests(TestCase):
     def setUp(self):
         self.admin = _create_staff('super2@mirubro.com', role='superadmin')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_default_list_excludes_archived(self):
         _make_notif(title='Active', status=AdminNotification.Status.UNREAD)
@@ -311,7 +312,7 @@ class NotificationUnreadCountTests(TestCase):
     def setUp(self):
         self.admin = _create_staff('super3@mirubro.com', role='superadmin')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_counts_only_unread_visible(self):
         _make_notif(title='U1', status=AdminNotification.Status.UNREAD)
@@ -338,7 +339,7 @@ class NotificationUnreadCountTests(TestCase):
         _make_notif(title='Ops', target_role='operations', status=AdminNotification.Status.UNREAD)
         _make_notif(title='Support', target_role='support_agent', status=AdminNotification.Status.UNREAD)
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.get(UNREAD_COUNT_URL)
         self.assertEqual(resp.data['count'], 1)
 
@@ -350,7 +351,7 @@ class NotificationMarkReadTests(TestCase):
     def setUp(self):
         self.admin = _create_staff('super4@mirubro.com', role='superadmin')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_read_changes_unread_to_read(self):
         n = _make_notif(status=AdminNotification.Status.UNREAD)
@@ -379,7 +380,7 @@ class NotificationMarkReadTests(TestCase):
         ops = _create_staff('ops_rd@mirubro.com', role='operations')
         n = _make_notif(title='Support only', target_role='support_agent')
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.post(READ_URL.format(n.pk))
         self.assertEqual(resp.status_code, 404)
 
@@ -391,7 +392,7 @@ class NotificationArchiveTests(TestCase):
     def setUp(self):
         self.admin = _create_staff('super5@mirubro.com', role='superadmin')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_archive_changes_status_to_archived(self):
         n = _make_notif(status=AdminNotification.Status.UNREAD)
@@ -420,7 +421,7 @@ class NotificationArchiveTests(TestCase):
         ops = _create_staff('ops_ar@mirubro.com', role='operations')
         n = _make_notif(title='Support only', target_role='support_agent')
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.post(ARCHIVE_URL.format(n.pk))
         self.assertEqual(resp.status_code, 404)
 
@@ -432,7 +433,7 @@ class NotificationResolveTests(TestCase):
     def setUp(self):
         self.admin = _create_staff('super6@mirubro.com', role='superadmin')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_resolve_changes_unread_to_resolved(self):
         n = _make_notif(status=AdminNotification.Status.UNREAD)
@@ -467,7 +468,7 @@ class NotificationResolveTests(TestCase):
         ops = _create_staff('ops_rs@mirubro.com', role='operations')
         n = _make_notif(title='Support only', target_role='support_agent')
         client = APIClient()
-        client.force_authenticate(user=ops)
+        force_admin_authenticate(client, ops)
         resp = client.post(RESOLVE_URL.format(n.pk))
         self.assertEqual(resp.status_code, 404)
 
@@ -480,7 +481,7 @@ class NotificationNoEmailTests(TestCase):
         self.admin = _create_staff('super7@mirubro.com', role='superadmin')
         self.n = _make_notif(status=AdminNotification.Status.UNREAD)
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
     def test_no_send_mail_on_list(self):
         with patch('django.core.mail.send_mail') as m:

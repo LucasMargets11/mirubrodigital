@@ -7,7 +7,7 @@
  */
 
 /** Verticals within canonical pricing scope. */
-export type Vertical = 'commercial' | 'menu_qr' | 'qr_reviews' | 'appointments';
+export type Vertical = 'commercial' | 'menu_qr' | 'qr_reviews' | 'appointments' | 'reception';
 
 export type BillingCycle = 'monthly' | 'yearly';
 
@@ -42,7 +42,7 @@ export interface ProductDef {
 
 export type UsageTierDef = {
   code: string;
-  planCode: 'appointments_ai';
+  planCode: 'appointments_ai' | 'reception';
   name: string;
 } & (
   | {
@@ -61,6 +61,19 @@ export type UsageTierDef = {
       includedConversations: null;
       extraConversationPrice: null;
       defaultExtraSpendLimit: null;
+    }
+  | {
+      /**
+       * PROD-02E2A: internal/manual offer (never purchasable) with a fixed
+       * included allowance and NO overage: no overage price, spend limit 0.
+       */
+      purchaseMode: 'internal';
+      billingMode: 'manual';
+      monthlyPrice: null;
+      annualPrice: null;
+      includedConversations: number;
+      extraConversationPrice: null;
+      defaultExtraSpendLimit: 0;
     }
 );
 
