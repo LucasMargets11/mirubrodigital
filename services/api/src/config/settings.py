@@ -69,6 +69,7 @@ INSTALLED_APPS = [
   'apps.notifications',
   'apps.leads',
   'apps.imports',
+  'apps.fiscal',
 ]
 
 MIDDLEWARE = [
@@ -427,6 +428,14 @@ MP_TOKEN_ENCRYPTION_KEY = os.getenv('MP_TOKEN_ENCRYPTION_KEY', '')
 # provisioning/verifying agent credentials fails closed (never plaintext).
 # Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 AGENT_SECRET_ENCRYPTION_KEY = os.getenv('AGENT_SECRET_ENCRYPTION_KEY', '')
+
+# Fernet key for TusFacturasAPP credentials stored per fiscal point of sale
+# (apps.fiscal). Dedicated key, separate from the others. Empty: credentials
+# cannot be saved or used, and the rest of the app keeps working. Present but
+# invalid: system check fiscal.E001. F1 has no emission; no setting enables it.
+FISCAL_PROVIDER_ENCRYPTION_KEY = os.getenv('FISCAL_PROVIDER_ENCRYPTION_KEY', '')
+FISCAL_PROVIDER_BASE_URL = 'https://www.tusfacturas.app/app/api/v2'
+FISCAL_PROVIDER_TIMEOUT_SECONDS = 30
 
 # AGENT 02B: habilita el receiver PUT /api/v1/integrations/agent/leads/<uuid>/.
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY

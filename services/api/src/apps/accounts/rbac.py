@@ -52,6 +52,9 @@ GESTION_PERMISSIONS: Set[str] = {
   'manage_users',
   'manage_settings',
   'manage_commercial_settings',
+  # Facturación electrónica (fiscal F1): credenciales del proveedor, datos del
+  # emisor y alícuotas/unidades por producto. Solo owner/admin.
+  'manage_fiscal_settings',
   'view_finance',
   'manage_finance',
 
@@ -154,7 +157,7 @@ SERVICE_ROLE_PERMISSIONS: Dict[str, Dict[str, Set[str]]] = {
   'gestion': {
     'owner': set(GESTION_PERMISSIONS),
     'admin': set(GESTION_PERMISSIONS),
-    'manager': GESTION_PERMISSIONS - {'manage_users'},
+    'manager': GESTION_PERMISSIONS - {'manage_users', 'manage_fiscal_settings'},
     'cashier': {
       'view_dashboard',
       'view_sales',
