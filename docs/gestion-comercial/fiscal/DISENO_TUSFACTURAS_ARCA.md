@@ -60,12 +60,15 @@ ayuda (`ayuda.tusfacturas.app`). Leído el 2026-12-05.
 **Antecedente confirmado por el proveedor (no documentado públicamente):** dentro de un mismo
 espacio de TusFacturasAPP se comparten clientes y productos. El diseño lo toma como dato (§3).
 
-**No confirmado** (hay que preguntarle al proveedor; los que afectan el pedido se registran en el
-código como `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2):
+**No confirmado.** Las preguntas formales, con su impacto, están en
+[`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`](PREGUNTAS_PROVEEDOR_TUSFACTURAS.md) (P01–P20). En el
+código figuran en `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2. No se supone su
+respuesta. Resumen:
 1. Si un espacio admite varios CUIT y si las credenciales valen por punto de venta o por espacio.
 2. Idempotencia: no existe. No está documentado qué pasa con dos envíos iguales en modo
    instantáneo ni si hay un criterio concluyente de «no emitido» (§5).
-3. Entorno de pruebas: plan API DEV sin URL, modo *testing* ni CUIT de prueba documentados.
+3. Entorno de pruebas: plan API DEV sin URL, modo *testing* ni CUIT de prueba documentados. No
+   se supone que API DEV autorice ante ARCA, devuelva CAE reales o se comporte igual que producción.
 4. Restricción de credenciales por IP; catálogo numérico de errores; tiempos de espera.
 5. `tipo` en `numeracion`: la tabla dice numérico y el ejemplo usa texto (`"FACTURA B"`). F1 usa
    texto.
@@ -77,10 +80,10 @@ código como `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2):
 9. Cómo se aplica `bonificacion` global sobre el subtotal antes del IVA y su redondeo exacto.
 10. Precio unitario: la tabla dice 2 decimales; la página de redondeos recomienda 3. F1 usa 3.
 11. Plazo de las notas de crédito sobre el comprobante asociado (se mencionan 15 días).
-12. Si la emisión **instantánea** guarda `external_reference`: la tabla de campos lo presenta
-    como propio del modo asíncrono. La conciliación del §5.3 depende de poder buscar por
-    `EXT_REF`; si no se confirma, F2 necesita otra estrategia antes de emitir.
-13. `vencimiento` según la condición de pago (F1 usa la fecha del comprobante).
+12. Si la emisión **instantánea** acepta y guarda `external_reference`: la tabla de campos lo
+    presenta como propio del modo asíncrono. No se supone ninguna de las dos respuestas. La
+    conciliación del §5.3 depende de poder buscar por `EXT_REF`; sin confirmación, F2 no emite.
+13. Significado exacto de `comprobante.vencimiento` (§7.1).
 
 ## 3. Aislamiento por negocio
 
@@ -164,7 +167,8 @@ persistido:
 ### 5.3 Conciliación de un comprobante incierto
 
 - Se consulta `consulta_avanzada` con `EXT_REF` (mismas credenciales del punto de venta),
-  sujeto a la confirmación 12 del §2.
+  **solo si** el proveedor confirma que la emisión instantánea guarda la referencia (P01). Sin esa
+  confirmación, este paso no existe y F2 no se habilita.
 - **Encontrar la referencia no implica emisión.** Para marcar `issued`, la coincidencia debe ser
   **única** y cumplir todo:
   - estado emitido y CAE presente;
@@ -263,6 +267,40 @@ configuración fiscal; rubro y grupo contable cargados.
 **Condición de pago** (`condicion_pago`): la elige quien prepara (decisión §9.2); sin ella se
 bloquea. No se deduce del medio de cobro.
 
+### 7.1 Vencimientos
+
+Son dos datos distintos y no se mezclan:
+
+| Dato | Qué es | Origen | En Mi Rubro |
+|---|---|---|---|
+| `comprobante.vencimiento` (pedido) | Fecha obligatoria del pedido, `dd/mm/aaaa`. Por su relación con `condicion_pago` (que trae días: 30, 60…), se entiende como **vencimiento de pago**; el significado exacto se pregunta (P13). | Lo envía Mi Rubro. | F1 la completa **provisoriamente con la fecha del comprobante**, como si todo fuera de contado, y la guarda en la copia como `payment_due_date` con regla `provisional_issue_date`. No se calcula desde la condición de pago hasta la respuesta P13 y la decisión §9.2. |
+| `vencimiento_cae` (respuesta) | Vencimiento del CAE que otorga ARCA. | Solo la respuesta fiscal del proveedor (emisión o consulta verificada). | `ElectronicVoucher.cae_due_date`, vacío en todo borrador. F1 nunca lo completa ni lo estima; F2 lo registra únicamente desde una respuesta verificada. |
+
+«El vencimiento usa la fecha del comprobante» se refiere solo a la primera fila: es un valor
+provisorio del pedido, no un vencimiento del CAE.
+
+### 7.2 Casos bloqueados
+
+Cada caso devuelve un código explícito y no genera borrador. Ninguno se resuelve modificando la
+venta ni sus cobros.
+
+| Caso | Código | Por qué | Qué lo destraba |
+|---|---|---|---|
+| Recargo (descuento negativo, `allow_negative_price_or_discount`) | `sale_surcharge_unsupported` | El pedido no tiene un campo de recargo documentado; representarlo como ítem extra o subiendo precios cambia lo facturado respecto de la venta sin regla fiscal confirmada. | Respuesta P15 y decisión de producto sobre cómo mostrarlo. |
+| Descuento con varias alícuotas | `discount_multiple_rates_unsupported` | `bonificacion` global se aplica al primer subtotal; `bonificacion_porcentaje` por ítem tiene 2 decimales y no reproduce el importe exacto. | Respuesta P09 (bonificación global con varias alícuotas) o una regla de prorrateo aprobada que dé el total exacto. |
+| Precios con IVA sin confirmar / precios sin IVA | `prices_include_vat_pending` / `prices_exclude_vat_unsupported` | Sin el dato no se puede separar neto e IVA; con precios sin IVA la venta no representa el total facturado. | Confirmación del comercio (B6). |
+| Producto sin alícuota o sin unidad; ítem sin producto | `product_vat_rate_missing`, `product_unit_missing`, `item_without_product` | No se asignan valores por defecto. | Carga explícita por producto. |
+| Cliente sin condición de IVA soportada o sin documento | `receiver_condition_missing`, `receiver_document_missing` | No se infiere la condición. | Corregir el cliente. |
+| A sin CUIT válido del receptor | `class_a_requires_cuit`, `receiver_cuit_invalid` | Requisito de la clase A. | Corregir el cliente. |
+| Provincia del cliente fuera de la tabla | `receiver_province_unknown` | No se infieren alias («CABA», «Bs As»). | Corregir el cliente. |
+| Autorización A con leyenda o sin autorización A | `class_a_variant_unsupported`, `class_a_authorization_missing` | Variantes no soportadas. | Desarrollo específico / dato del emisor. |
+| Emisor sin condición soportada; receptor exterior o no categorizado | `issuer_condition_unsupported`, `receiver_condition_unsupported` | Fuera de la matriz §6. | — |
+| Consumidor final sin documento sin tope o por encima del tope | `consumer_threshold_missing`, `consumer_identification_required` | El tope no se asume. | Cargar el tope; identificar al cliente. |
+| Diferencia contra `Sale.total` mayor a $0,01 | `total_difference_exceeded` | No se compensa tocando la venta. | — (revisar la venta o los datos). |
+| Venta inconsistente, cancelada, sin ítems, total no positivo, más de 130 ítems | `sale_*`, `too_many_items` | Integridad. | — |
+| Venta con factura enviada, emitida o sin resolver | `invoice_already_in_progress` | Una sola factura activa por venta. | Resolver la anterior (F2/F3). |
+| CUIT del perfil distinto del configurado; integración deshabilitada | `issuer_cuit_mismatch`, `fiscal_disabled` | Aislamiento. | Corregir la configuración. |
+
 ## 8. Flujo de pantalla y cuándo se emite
 
 - Detalle de venta (Gestión) y ticket de POS muestran **Venta / Cobro / Factura** como tres
@@ -345,8 +383,8 @@ Criterios de aceptación:
 - **Compatibilidad.** Migraciones aditivas; `makemigrations --check` limpio; suites de ventas y
   permisos en verde.
 
-Siguientes bloques (no incluidos): F2, emisión manual con la conciliación del §5 contra la
-cuenta de prueba de B2; F3, PDF, nota de crédito y bloqueo de anulación; F4, POS.
+Siguientes bloques (no incluidos): F2 (§13), **pendiente de las respuestas del proveedor**; F3,
+PDF y nota de crédito; F4, POS.
 
 ## 12. Resultado de F1 (2026-12-05)
 
@@ -362,7 +400,7 @@ API (`/api/v1/fiscal/`): `readiness/`, `settings/`, `points-of-sale/`,
 el proveedor.
 
 Verificación (PostgreSQL 16 descartable en red `--internal`, sin credenciales reales ni salida a
-internet): `apps.fiscal` 56 tests OK; `makemigrations --check` sin cambios; `check` sin errores y
+internet): `apps.fiscal` 57 tests OK al cierre de F1; `makemigrations --check` sin cambios; `check` sin errores y
 `fiscal.E001` con clave inválida. Suites vecinas (permisos, POS, pedidos, facturas internas,
 catálogo): 131 tests con 12 fallas **idénticas en la base `4aab76b`** (PDF de facturas internas,
 login POS, `test_no_new_role` de leads), no introducidas por F1.
@@ -370,7 +408,72 @@ login POS, `test_no_new_role` de leads), no introducidas por F1.
 Límites de F1:
 - No emite, no concilia y no consulta al proveedor fuera de los tests.
 - No hay pantallas web; solo API.
-- La anulación de ventas todavía no mira los comprobantes (F3).
-- Una venta modificada después de preparar deja el borrador desactualizado; F2 debe comparar la
-  huella antes de enviar.
+- La anulación de ventas todavía no mira los comprobantes: es alcance **obligatorio de F2**
+  (§13.1), no de F3.
+- Una venta modificada después de preparar deja el borrador desactualizado; la comprobación del
+  §13.2 lo detecta antes de enviar.
+- `comprobante.vencimiento` es provisorio (§7.1); `cae_due_date` queda vacío.
 - Las confirmaciones pendientes del §2 siguen bloqueando la emisión.
+
+## 13. F2: alcance obligatorio y condiciones de inicio
+
+**Estado: pendiente de las respuestas del proveedor** (P01–P05 como mínimo, ver
+`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`). No se empieza a implementar la emisión sin ellas.
+
+### 13.1 Protecciones obligatorias (todas en F2, no diferibles)
+
+1. **Exclusión por punto de venta.** Un solo comprobante en `sending`, `uncertain` o `review` por
+   punto de venta (índice único de F1). El paso a `sending` se hace en una transacción corta y
+   confirmada antes de llamar al proveedor; un conflicto del índice se informa como «punto de
+   venta ocupado», nunca se reintenta solo.
+2. **Una sola factura por venta.** Índice único de F1 (una factura `draft`, `sending`,
+   `uncertain`, `review` o `issued` por venta) más la comprobación del §13.2 bajo bloqueo de la
+   venta. Una factura `rejected` o `not_issued` (confirmado) no cuenta; nada más la libera.
+3. **Anulación de ventas.** `SaleCancelSerializer.save` (única ruta que pasa una venta a
+   `cancelled`) bloquea la anulación, dentro del mismo `select_for_update` de la venta, si existe
+   un comprobante `sending`, `uncertain`, `review` o `issued`. Un borrador `draft` no la impide:
+   pasa a `discarded` en la misma transacción. Con factura emitida, la anulación queda bloqueada
+   hasta que exista la nota de crédito total (F3); F2 no ofrece otro camino.
+4. **Cambios de la venta.** `orders/serializers.py::_update_existing_sale` puede cambiar descuento
+   y total de una venta existente: debe bloquearse con las mismas condiciones que la anulación, y
+   descartar un borrador si lo modifica.
+
+Criterios de aceptación de estas protecciones (tests obligatorios de F2): dos procesos que pasan a
+`sending` por el mismo punto de venta (uno falla por el índice); segunda factura para la misma
+venta rechazada en base y en servicio; anulación y actualización de venta rechazadas con
+comprobante en cada uno de los cuatro estados; anulación con borrador lo descarta.
+
+### 13.2 Comprobación del borrador antes de enviar
+
+Se ejecuta en la transacción que pasa el borrador a `sending`, con la venta y el punto de venta
+bloqueados. Si **cualquier** punto falla, no se envía: el borrador pasa a `discarded` con el motivo
+y hay que preparar uno nuevo (con otra `external_reference`). El borrador nunca se edita.
+
+1. **Borrador vigente.** Estado `draft`, del mismo negocio, y es el borrador más reciente de la
+   venta.
+2. **Venta vigente.** Existe, es del negocio, está `completed` y no hay otro comprobante activo
+   para ella.
+3. **Importes sin cambios.** La huella recalculada desde la base (estado, cliente, subtotal,
+   descuento, total y cada ítem con producto, cantidad, precio e importe) es igual a
+   `sale_fingerprint`.
+4. **Datos fiscales sin cambios.** Se vuelve a ejecutar la preparación **sin guardar** con la misma
+   condición de pago y punto de venta, y el resultado debe ser idéntico a la copia guardada:
+   - emisor (CUIT, condición, autorización A, rubro, grupo contable) y CUIT de la configuración;
+   - receptor (condición, documento, nombre, domicilio, provincia);
+   - alícuota y unidad de cada ítem; «precios con IVA»;
+   - tipo de comprobante, precios unitarios, totales por alícuota y total;
+   - pedido completo, salvo `fecha` y `vencimiento` (ver 5).
+   Cualquier bloqueo nuevo de la preparación también descarta el borrador.
+5. **Fecha.** La fecha del borrador debe ser la del día del envío; si cambió el día, se prepara de
+   nuevo (no se corrige la fecha sobre el borrador).
+6. **Configuración operativa.** Integración habilitada, punto de venta activo con el mismo número,
+   credenciales descifrables con la clave actual, lista `PROVIDER_CONFIRMATIONS_PENDING` vacía y
+   ningún otro comprobante pendiente en el punto de venta.
+
+### 13.3 Qué falta para habilitar F2
+
+- Respuestas P01–P05 (referencia en emisión instantánea, duplicados y no emisión, API DEV,
+  alcance de credenciales, datos de la consulta para verificar) y las que afecten al pedido real
+  de Chascomús (P06–P15).
+- Cuenta de pruebas propia (B2) y datos fiscales del comercio (B5, B6).
+- Decisiones §9.1 y §9.2.
