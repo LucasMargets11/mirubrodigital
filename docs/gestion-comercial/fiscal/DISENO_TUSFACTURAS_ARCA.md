@@ -1,11 +1,14 @@
-# Facturación electrónica: Mi Rubro → TusFacturasAPP → ARCA (diseño, bloque 0)
+# Facturación electrónica: Mi Rubro → TusFacturasAPP → ARCA (diseño)
 
-- Fecha: 2026-12-05. Comercio objetivo: Pinturería Chascomús (Gestión Comercial).
+- Fecha: 2026-12-05 (revisión 2, con F1). Comercio objetivo: Pinturería Chascomús (Gestión).
 - Rama: `feat/fiscal-tusfacturas`, creada desde `pub/chascomus-gestion` `4aab76b` (base con el
   circuito vigente de Gestión: ingreso por línea de cobro, CAJA-1, stock por ubicación).
-  Relevamiento de código hecho sobre ese commit.
-- Alcance: relevamiento y diseño. **No se emitió ningún comprobante**, no se usaron credenciales
-  y no hay código nuevo en esta rama.
+- Alcance: diseño y bloque F1 (base fiscal **sin emisión**). No se emitió ningún comprobante ni
+  se usaron credenciales reales.
+- Revisión 2: se eliminó la regla que reenviaba tras consultas vacías y numeración sin cambios;
+  la exclusión entre procesos pasa a estado persistido; matriz fiscal con fuentes de ARCA
+  (RI → monotributista = A); precios con IVA, alícuotas y unidades sin valores por defecto;
+  cálculo desde los importes guardados en la venta.
 
 ## 1. Qué existe hoy en el código
 
@@ -16,13 +19,13 @@
 | `business.BusinessBillingProfile` | Razón social, CUIT, condición de IVA (RI, monotributo, exento…), IIBB, inicio de actividades, domicilio fiscal en texto libre. | Sí: datos del emisor. Falta provincia codificada y validación de CUIT. |
 | `customers.Customer` | `doc_type` (dni, cuit, passport, other), `doc_number`, `tax_condition` (consumer, registered, monotax, exempt, other), dirección y provincia en texto libre. | Sí, con mapeo y validaciones (ver §6). |
 | `catalog.Product` | `price` y `cost`; **sin alícuota de IVA** ni indicador de precio con o sin IVA. | Falta el dato fiscal. |
-| `sales.Sale` / `SaleItem` | Estados `completed`/`cancelled`; `discount` global; ítems con `quantity` (2 decimales), `unit_price`, `line_total` y nombre de producto copiado. Sin datos fiscales. | Sí: origen de los ítems. |
+| `sales.Sale` / `SaleItem` | Estados `completed`/`cancelled`; `discount` global en pesos (§7); ítems con `quantity` (2 decimales), `unit_price`, `line_total` (lo cobrado) y nombre copiado. Sin datos fiscales. | Sí: origen de importes y cantidades. |
 | Cobros (`cash.Payment`) y Tesorería | Líneas de pago por medio; `sale_treasury_status` calcula `pending_collection` (saldo por cobrar). | Sí: el estado de cobro ya está separado y se mantiene así. |
-| Anulación (`SaleCancelSerializer`) | Revierte stock y pasa la venta a `cancelled`; **no mira comprobantes**. | Hay que bloquearla o condicionarla si hay factura electrónica (§7). |
+| Anulación (`SaleCancelSerializer`) | Revierte stock y pasa la venta a `cancelled`; **no mira comprobantes**. | Hay que bloquearla o condicionarla si hay factura electrónica (§8). |
 | `tax_backup` | Respaldo de comprobantes de **compras/gastos** (`FiscalDocument`). | No es emisión. Ojo: el nombre `FiscalDocument` ya está usado. |
 | Cifrado (`merchant_payments.fields.EncryptedTextField`, `crypto.py`; también `leads/crypto.py`) | Fernet con clave dedicada por propósito, con *checks*. | Sí: patrón para las credenciales del proveedor, con clave propia. |
-| Ciclo de vida y outbox (`billing.WebhookDelivery`, `leads.IntegrationOutbox`) | Reintentos con lease, `SKIP LOCKED`, estados finales. | Patrón reutilizable para la conciliación de emisiones inciertas. |
-| Permisos y plan | `gestion.invoices` (entitlement) e `issue_invoices` / `view_invoices` (RBAC). | Sí: se reutilizan; la emisión electrónica agrega un permiso propio si se decide (§9). |
+| Ciclo de vida y outbox (`billing.WebhookDelivery`, `leads.IntegrationOutbox`) | Reintentos con lease, `SKIP LOCKED`, estados finales. | Patrón para la conciliación (F2), sin reintento automático de emisiones. |
+| Permisos y plan | `gestion.invoices` (entitlement) e `issue_invoices` / `view_invoices` (RBAC). | Sí: se reutilizan; F1 agrega `manage_fiscal_settings` para credenciales y configuración (§11). |
 | Web | `app/gestion/facturas`, `ventas/invoice-actions.tsx`, `components/invoicing/*`. | Base para la pantalla; hoy muestran el comprobante interno. |
 
 POS y Gestión crean la misma `Sale`, así que el diseño cubre ambos canales. Las ventas de
@@ -50,54 +53,66 @@ ayuda (`ayuda.tusfacturas.app`). Leído el 2026-12-05.
 | ARCA | Certificado de enlace para el CUIT de la sesión; punto de venta habilitado para web service (RECE); «Recuperar numeración desde ARCA» una vez; error conocido «El comprobante existe en ARCA pero no en TusFacturasAPP» tras caídas de ARCA. | `mi-cuenta/solicitar-certificado-de-enlace-con-afip`, `errores-comunes-de-arca-en-tusfacturasapp` |
 | Plan API DEV | Existe; una cuenta enlazada con ARCA ya no puede usarlo (sugieren otra cuenta). | `como-paso-a-produccion` |
 | Tope consumidor final | `/facturacion/topecf` devuelve el monto. | `…consulta-de-tope-para-ventas-a-consumidor-final` |
+| Payload de emisión | `cliente` (`documento_tipo`, `documento_nro`, `razon_social`, `domicilio`, `provincia` codificada, `condicion_iva`, `condicion_pago`, `envia_por_mail`), `comprobante` (`fecha`, `tipo`, `operacion`, `punto_venta`, `moneda`, `cotizacion`, `vencimiento`, `rubro`, `rubro_grupo_contable`, `detalle`, `bonificacion`, `total`). Ítem: `cantidad` (2 decimales), `producto` (`descripcion` 4–255, `codigo`, `lista_precios`, `unidad_bulto`, `precio_unitario_sin_iva`, `alicuota`, `unidad_medida`), `afecta_stock`. Tablas de provincias (1 CABA, 2 Buenos Aires… 24 Tucumán) y de unidades (1 kg, 2 m, 5 l, 7 unidades…). Máximo 130 ítems. | `referencia-api-afip-arca`, `parametros/tablas-de-referencia` |
+| Leyenda RI → monotributista | El proveedor la imprime automáticamente en sus PDF; indica **no** enviarla. | `referencia-api-afip-arca` |
+| Límite | 25 solicitudes cada 10 s; HTTP 429 al excederlo. | `referencia-api-afip-arca` |
 
-**No confirmado por la documentación** (hay que preguntarle al proveedor):
-1. Si una cuenta o espacio admite varios CUIT, y si las credenciales son por punto de venta o por
-   espacio. Solo hay indicios: la grilla «CUITs/PDV».
-2. Alcance de clientes y productos: el proveedor nos dijo que se comparten dentro de un espacio;
-   la documentación no lo dice.
-3. Idempotencia: no existe. Tampoco está documentado qué pasa con dos envíos iguales en modo
-   instantáneo.
-4. Entorno de pruebas: el plan API DEV existe, pero no hay URL de prueba, modo *testing* ni CUIT de
-   prueba documentados, y no se sabe si devuelve CAE reales.
-5. Límite de solicitudes: un resumen dice 25 cada 10 s, sin verificar. Tampoco hay catálogo
-   numérico de errores ni tiempos de espera.
-6. Restricción de credenciales por IP: solo hay un título de artículo en el centro de ayuda.
-7. El campo `tipo` en `numeracion`: la documentación lo describe como numérico pero el ejemplo usa
+**Antecedente confirmado por el proveedor (no documentado públicamente):** dentro de un mismo
+espacio de TusFacturasAPP se comparten clientes y productos. El diseño lo toma como dato (§3).
+
+**No confirmado** (hay que preguntarle al proveedor; los que afectan el pedido se registran en el
+código como `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2):
+1. Si un espacio admite varios CUIT y si las credenciales valen por punto de venta o por espacio.
+2. Idempotencia: no existe. No está documentado qué pasa con dos envíos iguales en modo
+   instantáneo ni si hay un criterio concluyente de «no emitido» (§5).
+3. Entorno de pruebas: plan API DEV sin URL, modo *testing* ni CUIT de prueba documentados.
+4. Restricción de credenciales por IP; catálogo numérico de errores; tiempos de espera.
+5. `tipo` en `numeracion`: la tabla dice numérico y el ejemplo usa texto (`"FACTURA B"`). F1 usa
    texto.
-8. El plazo de las notas de crédito sobre el comprobante asociado: se mencionan 15 días, sin
-   confirmar.
+6. Valor de `alicuota` en ítems de Factura C (la documentación solo dice «precio final»).
+7. Datos del receptor anónimo (consumidor final sin documento): `razon_social`, `domicilio` y
+   `provincia` son obligatorios y no hay valor documentado.
+8. `periodo_facturado_desde/hasta` en facturas solo de productos: «obligatorio, salvo que la
+   configuración del CUIT/PDV lo permita».
+9. Cómo se aplica `bonificacion` global sobre el subtotal antes del IVA y su redondeo exacto.
+10. Precio unitario: la tabla dice 2 decimales; la página de redondeos recomienda 3. F1 usa 3.
+11. Plazo de las notas de crédito sobre el comprobante asociado (se mencionan 15 días).
 
 ## 3. Aislamiento por negocio
 
-- **Un negocio = un CUIT = un espacio de TusFacturasAPP propio.** No se comparte un espacio entre
-  negocios: allí se comparten clientes y productos, y un `cliente.codigo` o un producto de un
-  negocio podría actualizar los de otro. Mientras el proveedor no confirme lo contrario, el alta
-  exige un espacio dedicado por negocio.
-- Las credenciales se guardan **por negocio y por punto de venta** (`FiscalPointOfSale`), cifradas
-  con una clave propia (`FISCAL_PROVIDER_ENCRYPTION_KEY`). Nunca vuelven por la API ni van a logs.
-- Cada operación resuelve las credenciales desde `sale.business`, nunca desde un parámetro del
-  cliente. El permiso se verifica con el negocio activo (`HasBusinessMembership`).
-- En los envíos van `afecta_stock = "N"` y `actualiza_precio = "N"`, para que el proveedor no
-  altere su catálogo. Mi Rubro sigue siendo la fuente de stock y precios.
-- Las consultas de conciliación usan las mismas credenciales del punto de venta del comprobante:
-  la consulta avanzada solo ve ese punto de venta.
+- **Un negocio = un CUIT = un espacio de TusFacturasAPP propio.** El proveedor confirmó que en un
+  espacio se comparten clientes y productos: un `cliente.codigo` o un producto de un negocio
+  podría actualizar los de otro. El alta exige un espacio dedicado por negocio.
+- Un punto de venta **no** aísla datos: solo separa la numeración y las credenciales. Dos
+  negocios nunca comparten espacio aunque usen puntos de venta distintos.
+- Las credenciales se guardan **por negocio y por punto de venta** (`FiscalPointOfSale`),
+  cifradas con una clave propia (`FISCAL_PROVIDER_ENCRYPTION_KEY`). No vuelven por la API ni van a
+  logs ni a los intentos registrados. Sin la clave no se pueden guardar ni leer.
+- Cada operación resuelve las credenciales desde el negocio del comprobante, nunca desde un
+  parámetro del cliente. Los permisos se verifican con el negocio activo.
+- En los envíos van `afecta_stock = "N"` y `actualiza_precio = "N"`: Mi Rubro sigue siendo la
+  fuente de stock y precios.
+- Antes de usar un punto de venta se compara el CUIT del emisor guardado en la configuración
+  fiscal con el del perfil de facturación del negocio; si difieren, se bloquea.
 
 ## 4. Vínculo venta ↔ comprobantes y estados separados
 
 Nueva app `fiscal`; el nombre evita choques con `tax_backup.FiscalDocument`.
 
-- `FiscalProviderAccount`: negocio (1:1), proveedor (`tusfacturas`), entorno (`dev`/`prod`),
-  CUIT del emisor copiado, estado de habilitación.
-- `FiscalPointOfSale`: cuenta, número de punto de venta, credenciales cifradas, token del webhook
-  cifrado, activo.
+- `FiscalSettings` (1:1 negocio): habilitación (apagada por defecto), entorno, CUIT del emisor
+  copiado, autorización para clase A, precios con IVA (**sin valor por defecto**: pendiente hasta
+  confirmarlo), rubro y grupo contable, provincia del emisor, tope de identificación de consumidor
+  final (sin valor por defecto).
+- `FiscalPointOfSale`: negocio, número, credenciales cifradas, activo.
+- `ProductFiscalData` (1:1 producto, opcional): alícuota y unidad de medida, **ambas sin valor por
+  defecto**. No se crean automáticamente para productos existentes ni importados.
 - `ElectronicVoucher`: negocio, `sale` (FK, **no** 1:1), punto de venta, `kind`
-  (`invoice`/`credit_note`), tipo (`FACTURA B`…), `associated_voucher` (para la nota de crédito),
-  `external_reference` (único en nuestra base), `status`, número, CAE, vencimiento del CAE, QR,
-  totales enviados (neto, IVA por alícuota, total), copia del receptor y de los ítems enviados,
-  PDF guardado por nosotros, intentos y última conciliación.
-- `ElectronicVoucherAttempt`: cada envío y cada consulta, con request saneado (sin credenciales),
-  respuesta, código HTTP, duración y resultado. Solo se agrega, nunca se edita.
+  (`invoice`/`credit_note`), tipo (`FACTURA B`…), comprobante asociado, `external_reference`
+  (única en nuestra base), estado, número, CAE, vencimiento, totales calculados, diferencia contra
+  la venta y una **copia de los datos fiscales usados** (emisor, receptor, ítems con alícuota y
+  unidad, condición de pago, pedido sin credenciales) más una huella de la venta.
+- `ElectronicVoucherAttempt`: cada llamada al proveedor con pedido saneado, respuesta, código
+  HTTP, duración y resultado. Solo se agrega: no se edita ni se borra.
 
 Tres estados independientes:
 
@@ -105,184 +120,225 @@ Tres estados independientes:
 |---|---|---|
 | Venta | `Sale.status` | `completed`, `cancelled` |
 | Cobro | `sale_treasury_status` / `pending_collection` | sin cobrar, parcial, cobrada (ya existe) |
-| Facturación | derivado de `ElectronicVoucher` | `not_invoiced`, `in_progress`, `uncertain`, `invoiced`, `partially_credited`, `credited`, `rejected` |
+| Facturación | derivado de `ElectronicVoucher` | `not_invoiced`, `prepared`, `in_progress`, `uncertain`, `review`, `invoiced`, `partially_credited`, `credited`, `rejected` |
 
-Estados del comprobante: `draft` (validado, sin enviar) → `sending` → `issued` | `rejected` |
-`uncertain`. Desde `uncertain`, la conciliación lleva a `issued` o a `not_issued`; solo
-`not_issued` habilita un nuevo envío. No se borra ningún comprobante.
+Estados del comprobante: `draft` (preparado, sin enviar) → `sending` → `issued` | `rejected` |
+`uncertain`. Desde `uncertain`: `issued` (verificado), `review` (revisión manual) o `not_issued`
+(solo con confirmación concluyente, §5). `discarded` reemplaza a un borrador. No se borra ningún
+comprobante. La preparación no modifica la venta ni sus cobros.
 
 ## 5. Respuestas perdidas y reintentos
 
-El proveedor **no tiene idempotencia**: `external_reference` no se valida como único. Reglas:
+El proveedor **no tiene idempotencia**: `external_reference` no se valida como único.
 
-1. **Un envío a la vez por punto de venta.** Se bloquea la fila `FiscalPointOfSale`
-   (`select_for_update`), como pide la documentación.
-2. **Antes de enviar** se consulta `/facturacion/numeracion` y se guarda el último número N0. Se
-   crea el comprobante en `sending` con un `external_reference` nuevo, en transacción propia y
-   confirmada antes de llamar al proveedor.
-3. **Envío instantáneo** (`/facturacion/nuevo`) sin `numero`, para que lo asigne el proveedor.
-4. Resultados:
-   - Respuesta con `error = "N"` y CAE: queda `issued`. Se guarda el PDF.
-   - `error = "S"` con rechazo de validación (datos, ARCA rechaza): queda `rejected`, con los
-     errores. Se puede corregir y crear **otro** comprobante.
-   - Timeout, error de red, 5xx, 429, mantenimiento o respuesta ilegible: queda **`uncertain`**.
-     **No se reintenta automáticamente.**
-5. **Conciliación de `uncertain`** (tarea periódica y botón «Verificar»):
-   - `consulta_avanzada` con `EXT_REF`. Si aparece, se completa como `issued` con sus datos.
-   - Si no aparece, se compara `numeracion` con N0. Si sigue en N0 tras al menos dos consultas
-     espaciadas, queda `not_issued` y se puede reenviar, con un **nuevo** `external_reference`.
-   - Si el número avanzó y no aparece nuestra referencia (emisión desde la web del proveedor,
-     otro sistema o el caso «existe en ARCA pero no en TusFacturasAPP»), queda en **revisión
-     manual**. Nunca se reenvía.
-   - Mientras ARCA o el proveedor no respondan, sigue `uncertain`, con aviso en pantalla.
-6. Un comprobante `uncertain` bloquea emitir otro para la misma venta y punto de venta, y también
-   anular la venta.
-7. El modo asíncrono (`nuevo_encola` con webhook) queda como alternativa. No resuelve la
-   idempotencia, agrega un *endpoint* público con token fijo y la documentación exige orden
-   secuencial. No va en el primer bloque.
+### 5.1 Exclusión entre procesos
 
-## 6. Datos fiscales faltantes
+Un `select_for_update` solo protege mientras dura la transacción; la llamada al proveedor ocurre
+**después** de confirmarla, así que el bloqueo de fila no alcanza. La exclusión se apoya en estado
+persistido:
 
-**Emisor** (`BusinessBillingProfile` más la configuración nueva):
-- CUIT validado (dígito verificador) y condición de IVA real. Si es **monotributo**, emite
-  Factura C sin IVA discriminado; si es **RI**, emite A o B con alícuotas.
-- Domicilio fiscal y provincia con código del proveedor; inicio de actividades; IIBB.
-- Punto de venta habilitado para web service en ARCA; certificado de enlace; numeración
-  recuperada.
-- Rubro y `rubro_grupo_contable` (campos obligatorios del proveedor). Concepto: productos.
+1. En una transacción corta se bloquea la fila del punto de venta y se crea (o pasa) el
+   comprobante a `sending`. Se confirma **antes** de llamar al proveedor.
+2. Un índice único parcial de la base impide que exista más de un comprobante en `sending`,
+   `uncertain` o `review` por punto de venta (ya está en el modelo de F1). Un segundo proceso falla
+   al intentar pasar a `sending` aunque el primero haya terminado su transacción.
+3. Si el proceso muere durante la llamada, el comprobante queda en `sending`. Pasado el tiempo
+   máximo de la llamada se trata como `uncertain`; **nunca** se libera solo.
+4. Mientras exista ese comprobante, el punto de venta no admite otro envío, la venta no admite
+   otro comprobante y no se puede anular.
 
-**Receptor** (`Customer`):
-- Mapeo de `doc_type`: dni → DNI, cuit → CUIT, passport → PASAPORTE, other → OTRO. Agregar CUIL.
-- Mapeo de `tax_condition`: consumer → CF, registered → RI, monotax → M, exempt → E. `other` no
-  tiene mapeo y se bloquea hasta corregirlo.
-- Domicilio y provincia codificada, obligatorios para el proveedor. Email si se envía por correo.
-- Consumidor final anónimo: «OTRO» sin número, hasta el tope de `/facturacion/topecf`; por encima
-  se exige identificación.
-- Reglas de tipo: emisor RI y receptor RI → A; RI con CF, M o E → B; emisor monotributo → C.
-  Validación de CUIT del receptor para A.
+### 5.2 Envío y resultado
 
-**Productos y precios:**
-- Alícuota de IVA por producto (pinturería: probablemente 21 % en general; confirmar excepciones).
-- Definir si `Product.price` es **final con IVA**; lo esperable en mostrador es que sí. Para A y B
-  se calcula `precio_unitario_sin_iva = precio / (1 + alícuota)` con 3 decimales; para C, el
-  precio final.
-- Unidad de medida (código 7 = unidades por defecto; litros = 5, kilogramos = 1, metros = 2). Las
-  cantidades fraccionadas ya existen (2 decimales).
+- Envío instantáneo (`/facturacion/nuevo`) sin `numero`. Antes se guarda el último número de
+  `numeracion` (N0) solo como dato de auditoría: **no prueba nada por sí mismo**.
+- Respuesta legible con `error = "N"` y CAE: se verifica (5.3) antes de marcar `issued`.
+- Respuesta legible con `error = "S"`: `rejected`, con los errores. Corregir implica **otro**
+  comprobante con otra referencia.
+- Timeout, error de red, 5xx, 429, mantenimiento o respuesta ilegible: **`uncertain`**, sin
+  reintento automático. Se conservan el comprobante, su `external_reference` y su pedido.
 
-**Descuentos y redondeos:**
-- `Sale.discount` es global y con IVA. Se convierte a `bonificacion` sin IVA prorrateada por
-  alícuota, o se distribuye en `bonificacion_porcentaje` por ítem. Recomendación: prorrateo por
-  ítem, que es más fácil de auditar.
-- Cálculo local idéntico al del proveedor: subtotal por alícuota, IVA por alícuota sobre el
-  subtotal sin redondear, *round half even* a 2 decimales. Antes de enviar, el total calculado
-  se compara con `Sale.total`:
-  - una diferencia de hasta 0,01 se informa;
-  - una mayor bloquea la emisión con el detalle.
-- Límite de 130 ítems por comprobante.
+### 5.3 Conciliación de un comprobante incierto
 
-## 7. Flujo de pantalla y cuándo se emite
+- Se consulta `consulta_avanzada` con `EXT_REF` (mismas credenciales del punto de venta).
+- **Encontrar la referencia no implica emisión.** Para marcar `issued`, la coincidencia debe ser
+  **única** y cumplir todo:
+  - estado emitido y CAE presente;
+  - CUIT del emisor, punto de venta y tipo iguales a los guardados;
+  - documento del receptor igual;
+  - total (y neto/IVA por alícuota, si vienen) iguales a los calculados.
+- Más de una coincidencia o cualquier diferencia: **`review`** (revisión manual). No se envía
+  nada.
+- Sin coincidencias: **sigue `uncertain`**. Que la numeración no haya avanzado, o varias consultas
+  vacías, **no** prueban que no se emitió (puede existir en ARCA y no en el proveedor).
+- Solo una **confirmación concluyente de no emisión** pasa a `not_issued` y habilita otro
+  intento, con una referencia nueva. Qué cuenta como concluyente queda pendiente con el proveedor
+  (B3). Hasta entonces, únicamente una resolución manual de un usuario autorizado, con la evidencia
+  registrada (respuesta escrita del proveedor o consulta en ARCA del rango de números del punto de
+  venta).
+- El modo asíncrono (`nuevo_encola`) no resuelve la idempotencia y agrega un webhook con token
+  fijo; no va en los primeros bloques.
+
+## 6. Reglas fiscales: tipo de comprobante
+
+Fuentes oficiales de ARCA:
+[Régimen general: comprobantes](https://www.afip.gob.ar/facturacion/regimen-general/comprobantes.asp)
+(menciona la RG 5762, vigente desde el 01/12/2025, que derogó la RG 1575 y la clase M) y
+[Monotributo: facturación](https://www.afip.gob.ar/monotributo/ayuda/facturacion.asp).
+Consultadas el 2026-12-05.
+
+| Emisor | Receptor | Clase | Soporte en Mi Rubro |
+|---|---|---|---|
+| RI con autorización «A» simple | RI | A | Soportado |
+| RI con autorización «A» simple | Monotributista | A, con la leyenda del crédito fiscal (Ley 27.618). La imprime el proveedor. | Soportado |
+| RI | Consumidor final, exento | B | Soportado |
+| RI | No categorizado / sin condición informada | B según ARCA | **Bloqueado**: el cliente debe tener la condición cargada (no se infiere) |
+| RI con «A con leyenda Pago en CBU informada» u «Operación sujeta a retención» | RI o monotributista | A con leyenda | **Bloqueado** (no soportado en F1) |
+| RI sin autorización de clase A declarada | RI o monotributista | — | **Bloqueado** hasta declararla |
+| Monotributista | Cualquiera | C | Soportado (pendiente confirmación 6) |
+| Exento en IVA | Cualquiera | C | Soportado (pendiente confirmación 6) |
+| Cualquiera | Exterior (exportación) | E | **Bloqueado** |
+| Turista del extranjero | — | B o T | **Bloqueado** |
+| Emisor sin condición, «consumidor final» o «no responsable» | — | — | **Bloqueado** |
+
+Además:
+- Clase A exige CUIT del receptor con dígito verificador válido.
+- Consumidor final sin documento solo hasta el tope de identificación configurado; sin tope
+  configurado, se bloquea (el valor se obtiene de `/facturacion/topecf` o de la normativa vigente,
+  no se asume).
+- Condición del receptor: `consumer` → CF, `registered` → RI, `monotax` → M, `exempt` → E.
+  `other` o vacío se bloquean.
+- Documento: `dni` → DNI, `cuit` → CUIT (validado), `passport` → PASAPORTE. `other` se bloquea.
+- Provincia del receptor: se traduce el texto libre a la tabla del proveedor; si no coincide
+  exactamente con un nombre de la tabla, se bloquea.
+
+## 7. Datos y cálculos
+
+**Origen de los importes.** Se usan los ítems guardados en la venta (`SaleItem.quantity` y
+`line_total`, que es lo cobrado), `Sale.subtotal`, `Sale.discount` y `Sale.total`. Nunca el precio
+actual del catálogo. Se verifica que `Σ line_total = subtotal` y `subtotal − discount = total`; si
+no, se bloquea.
+
+**Qué es `Sale.discount`** (verificado en `sales/serializers.py` y `orders/serializers.py`):
+importe global absoluto en pesos, restado del subtotal de los ítems a precio cobrado. Puede ser
+negativo (recargo) si el negocio activa `allow_negative_price_or_discount`. Además, el circuito de
+pedidos puede actualizar el descuento de una venta existente (`_update_existing_sale`): por eso la
+preparación guarda una huella de la venta y F2 la vuelve a comparar antes de enviar.
+
+**Precios con IVA.** Dato del negocio sin valor por defecto. Sin confirmar, se bloquea la
+preparación para A y B. Si se confirmara que los precios **no** incluyen IVA, la venta no
+representaría el total facturado: también se bloquea (no soportado).
+
+**Alícuota y unidad.** Por producto en `ProductFiscalData`, cargadas explícitamente. No se
+asignan 21 % ni «unidades» por defecto. Un ítem sin producto, sin alícuota o sin unidad bloquea.
+La alícuota usada queda copiada en el comprobante.
+
+**Cálculo (A y B).** Por ítem, `precio_unitario_sin_iva = line_total / (1 + alícuota) / cantidad`
+con 3 decimales (*round half even*); exento y no gravado sin IVA. Se reproduce el cálculo del
+proveedor: subtotal por alícuota sin redondear (Σ cantidad × precio), IVA por alícuota sobre ese
+subtotal redondeado a 2 decimales, total = Σ subtotales redondeados + Σ IVA, a 2 decimales. Para
+C, el precio final por unidad y total = Σ cantidad × precio.
+
+**Descuento.**
+- Una sola alícuota: `bonificacion` global = descuento sin IVA (a 2 decimales).
+- Varias alícuotas con descuento: **bloqueado** en F1. El proveedor aplica `bonificacion` solo al
+  primer subtotal y un porcentaje por ítem con 2 decimales no reproduce el importe exacto.
+- Descuento negativo (recargo): **bloqueado**.
+
+**Diferencia contra la venta.** Se envía el total recalculado (desde el 01/02/2027 el proveedor
+exige que coincida con su cálculo). Diferencia contra `Sale.total`: 0 → sin aviso; hasta 0,01 →
+aviso registrado en la copia; mayor → bloqueo. Nunca se modifica la venta ni los cobros para
+compensarla.
+
+**Otros bloqueos:** más de 130 ítems, cantidad o importe no positivo, descripción de menos de 4
+caracteres, total no positivo, venta cancelada, venta de otro negocio.
+
+**Emisor:** perfil de facturación con CUIT válido y condición de IVA; CUIT igual al de la
+configuración fiscal; rubro y grupo contable cargados.
+
+**Condición de pago** (`condicion_pago`): la elige quien prepara (decisión §9.2); sin ella se
+bloquea. No se deduce del medio de cobro.
+
+## 8. Flujo de pantalla y cuándo se emite
 
 - Detalle de venta (Gestión) y ticket de POS muestran **Venta / Cobro / Factura** como tres
   indicadores separados.
 - **Emitir factura**:
-  1. Abre un panel de vista previa: tipo, receptor, ítems con neto, IVA y total, y advertencias
-     (datos faltantes, diferencias de redondeo).
+  1. Panel de vista previa (la preparación de F1): tipo, receptor, ítems con neto, IVA y total, y
+     bloqueos o avisos.
   2. Al confirmar se envía y la pantalla muestra «Emitiendo…».
   3. Termina en «Emitida», con CAE y PDF; en «Rechazada», con el motivo; o en «Resultado
      incierto — verificando», que no deja reintentar.
 - POS: después del cobro, «Facturar» con los mismos pasos. Si el resultado es incierto, la venta
   queda hecha igual y la factura pendiente de verificación.
 - **Nota de crédito**: desde una factura emitida; total o parcial por ítems; motivo obligatorio.
-- **Anular una venta con factura emitida**: no se permite sin nota de crédito total (y se ofrece
-  emitirla). Con comprobante `uncertain`, se bloquea hasta conciliar.
-- Configuración (dueño o administrador): datos fiscales del emisor, alícuotas por producto,
+- **Anular una venta con factura emitida**: no se permite sin nota de crédito total. Con un
+  comprobante `sending`, `uncertain` o `review`, se bloquea hasta resolverlo.
+- Configuración (dueño o administrador): datos del emisor, alícuotas y unidades por producto,
   credenciales por punto de venta (solo carga y reemplazo, nunca lectura), prueba de conexión con
-  `numeracion` (de solo lectura) y una lista de verificación de lo que falta.
+  `numeracion` y la lista de lo que falta.
 
-## 8. Decisiones pendientes (del negocio)
+## 9. Decisiones pendientes (del negocio)
 
 1. **¿Emisión automática o manual?** Recomendación: manual con confirmación en el primer tramo.
-   Automática al cobrar en POS solo después de un período estable.
-2. **Ventas sin cobrar (Gestión):**
-   - (a) facturar al vender, el comprobante con condición «Cuenta corriente» o a plazo;
-   - (b) facturar recién al cobrar el total;
-   - (c) permitir ambas según la venta.
+2. **Ventas sin cobrar (Gestión)** y condición de pago del comprobante: (a) facturar al vender,
+   con «Cuenta corriente» o a plazo; (b) facturar recién al cobrar el total; (c) ambas según la
+   venta. No se usa el medio `account` (CAJA-1).
+3. **Notas de crédito:** ¿parciales por ítem o solo totales? ¿quién las emite? ¿reemplazan la
+   anulación de venta? ¿qué pasa con el stock en una parcial?
+4. ¿Se envía el comprobante por email desde el proveedor o desde Mi Rubro?
+5. ¿El comprobante interno «X» sigue disponible en paralelo?
+6. Condición de IVA de Chascomús, autorización de clase A y tipo habitual.
+7. ¿Los precios cargados incluyen IVA?
 
-   Afecta D1 y CAJA-1: no se acepta `account` en cobros nuevos, así que la condición de pago del
-   comprobante sale de la venta, no de un medio `account`.
-3. **Notas de crédito:**
-   - ¿parciales por ítem o solo totales?
-   - ¿quién las emite?
-   - ¿la anulación de venta queda reemplazada por la nota de crédito?
-   - ¿qué pasa con el stock en una nota de crédito parcial?
-4. ¿Se envía el comprobante por email desde el proveedor (`envia_por_mail`) o desde Mi Rubro?
-5. ¿El comprobante interno «X» sigue disponible en paralelo, o se oculta cuando el negocio
-   factura electrónicamente?
-6. Condición de IVA de Chascomús y tipo de comprobante habitual (B o C).
-
-## 9. Bloqueantes
+## 10. Bloqueantes
 
 | # | Bloqueante | Quién |
 |---|---|---|
-| B1 | Confirmar con TusFacturasAPP: espacio por CUIT, alcance de credenciales (punto de venta o espacio), qué se comparte, si un espacio admite varios CUIT. | Proveedor |
-| B2 | Entorno de pruebas: cuenta API DEV propia, si devuelve CAE, límites, tolerancia y si puede usar un CUIT de prueba. | Proveedor |
-| B3 | Comportamiento ante envíos duplicados en modo instantáneo, límite de solicitudes y si las credenciales se restringen por IP (la egress de producción es fija). | Proveedor |
-| B4 | Datos fiscales de Chascomús: CUIT, condición de IVA, domicilio fiscal, punto de venta web service, certificado, rubro. | Comercio |
-| B5 | Alícuotas por producto y confirmación de que los precios cargados incluyen IVA. | Comercio |
-| B6 | Decisiones del §8 (emisión, ventas sin cobrar, notas de crédito, anulación). | Producto / comercio |
-| B7 | PUB-1B integrado y desplegado (la rama parte de él); D1/D2 pendientes. | Equipo |
+| B1 | Confirmar con TusFacturasAPP si un espacio admite varios CUIT y el alcance de las credenciales. | Proveedor |
+| B2 | Entorno de pruebas: cuenta API DEV propia, si devuelve CAE, si admite CUIT de prueba. | Proveedor |
+| B3 | Envíos duplicados en modo instantáneo y **criterio concluyente de no emisión**; restricción por IP. | Proveedor |
+| B4 | Confirmaciones 5–11 del §2 (campos del pedido). | Proveedor |
+| B5 | Datos fiscales de Chascomús: CUIT, condición de IVA, autorización A, punto de venta web service, certificado, rubro. | Comercio |
+| B6 | Alícuota y unidad por producto; si los precios incluyen IVA; tope de consumidor final. | Comercio |
+| B7 | Decisiones del §9. | Producto / comercio |
+| B8 | Para **publicar**: PUB-1B integrado (la rama parte de él); D1/D2 pendientes. No bloquea el desarrollo local. | Equipo |
 
-## 10. Primer bloque implementable (F1): base fiscal sin emisión
-
-Objetivo: dejar el modelo, el aislamiento y los cálculos listos y probados, sin llamar a la
-emisión del proveedor.
+## 11. Primer bloque (F1): base fiscal sin emisión
 
 Contenido:
-1. App `fiscal`: modelos `FiscalProviderAccount`, `FiscalPointOfSale`, `ElectronicVoucher` y
-   `ElectronicVoucherAttempt`, con migraciones nuevas y sin tocar tablas existentes.
-2. Credenciales cifradas con `FISCAL_PROVIDER_ENCRYPTION_KEY` (patrón de `merchant_payments`),
-   *check* de arranque y API de alta y reemplazo de solo escritura.
-3. Datos fiscales:
-   - `Product.vat_rate` (nullable);
-   - parámetro de negocio «precios con IVA» (por defecto, sí);
-   - mapeos de cliente (CUIL, códigos de provincia).
-
-   Son migraciones aditivas y no cambian ventas existentes.
-4. `build_voucher_payload(sale, kind, options)`: arma el pedido para el proveedor sin credenciales.
-   - Elige el tipo A, B o C.
-   - Pasa precios a sin IVA y prorratea el descuento.
-   - Redondea *round half even* por alícuota y compara contra `Sale.total`.
-   - Devuelve la lista de faltantes que bloquean.
-5. Cliente HTTP `TusFacturasClient` con transporte inyectable. En F1 solo se habilita
-   `numeracion`, de solo lectura, para la prueba de conexión; `nuevo` existe pero queda
-   deshabilitado por *flag* (`FISCAL_EMISSION_ENABLED=false`) y sin ruta.
-6. Endpoint de solo lectura `GET /api/v1/fiscal/readiness/`: lista de verificación del negocio
-   (emisor, punto de venta, credenciales cargadas, productos sin alícuota, clientes con datos
-   faltantes).
+1. App `fiscal` con `FiscalSettings`, `FiscalPointOfSale`, `ProductFiscalData`,
+   `ElectronicVoucher` y `ElectronicVoucherAttempt`. Migraciones nuevas; ninguna tabla existente
+   cambia.
+2. Credenciales cifradas con `FISCAL_PROVIDER_ENCRYPTION_KEY`. Sin clave (o con una inválida) se
+   rechaza guardar y usar credenciales; el resto de Mi Rubro, incluida la lectura de la
+   configuración fiscal, sigue funcionando.
+3. Permiso nuevo `manage_fiscal_settings` (solo dueño y administrador) para configuración,
+   credenciales y datos fiscales de productos; `issue_invoices` para preparar; entitlement
+   `gestion.invoices`.
+4. Preparación del comprobante (`prepare_invoice`): matriz del §6, cálculos del §7, copia de los
+   datos usados y borrador `draft` con `external_reference` propia. No modifica la venta.
+5. `GET /api/v1/fiscal/readiness/`: estado de preparación del negocio, incluidas las
+   confirmaciones pendientes del proveedor.
+6. Cliente `TusFacturasClient` con transporte inyectable que **solo** implementa `numeracion`. No
+   existe código que llame a `facturacion/nuevo` ni variable que lo habilite. La prueba de
+   conexión se ejecuta solo con transporte simulado en los tests.
 
 Criterios de aceptación:
-- **Aislamiento.** Un usuario del negocio A no puede leer, cargar ni usar credenciales o
-  comprobantes del negocio B (tests con dos negocios). Las credenciales no aparecen en respuestas,
-  logs ni `ElectronicVoucherAttempt`.
-- **Cifrado.** Sin `FISCAL_PROVIDER_ENCRYPTION_KEY`, el *check* falla y no se puede guardar una
-  credencial. Con la clave, el valor en la base no es el texto plano.
-- **Cálculo.** Casos fijos con resultado esperado escrito a mano:
-  - RI→CF (B, 21 %), RI→RI (A), monotributo (C);
-  - descuento global prorrateado y cantidades fraccionadas;
-  - ejemplos de *round half even* de la documentación (66,165 → 66,16; 66,115 → 66,12);
-  - diferencia contra `Sale.total` mayor a 0,01, que bloquea.
-- **Faltantes.** Producto sin alícuota, cliente `tax_condition=other`, A sin CUIT válido o
-  emisor sin punto de venta devuelven bloqueos explícitos y no generan pedido.
-- **Sin emisión.** No existe ruta HTTP que llame a `facturacion/nuevo`; un test verifica que con
-  el *flag* apagado el cliente rechaza `nuevo` sin abrir conexión.
-- **Prueba de conexión.** `numeracion` con transporte simulado:
-  - éxito: devuelve el último número;
-  - `error = "S"` y timeout: se informan como «no verificado».
+- **Aislamiento.** Un usuario del negocio A no puede leer, cargar ni usar configuración,
+  credenciales ni comprobantes del negocio B. Las credenciales no aparecen en respuestas, logs ni
+  intentos.
+- **Cifrado.** Sin clave: guardar y leer credenciales fallan con error explícito; la vista de
+  preparación y el resto de la API responden. Con clave: la base guarda texto cifrado.
+- **Cálculo.** Casos con resultado escrito a mano: cantidades fraccionadas, varias alícuotas,
+  exento y no gravado, Factura C, descuento con una alícuota, ejemplos de la página de redondeos.
+- **Bloqueos explícitos.** Precios con IVA sin confirmar, producto sin alícuota o unidad, cliente
+  sin condición, A sin CUIT válido, autorización A no soportada, descuento con varias alícuotas,
+  recargo, diferencia mayor a 0,01, venta inconsistente o cancelada.
+- **Venta intacta.** Preparar no cambia la venta, sus ítems ni sus cobros.
+- **Sin emisión.** El cliente no tiene operación de emisión y ninguna ruta la expone.
+- **Sin red.** `numeracion` solo con transporte simulado (éxito, `error = "S"`, timeout).
+- **Compatibilidad.** Migraciones aditivas; `makemigrations --check` limpio; suites de ventas y
+  permisos en verde.
 
-  Ninguna prueba sale a internet.
-- **Compatibilidad.** Las migraciones son aditivas. Las suites de PUB-1B (ventas, POS, Caja,
-  Tesorería) siguen en verde y `makemigrations --check` queda limpio.
-
-Siguientes bloques (no incluidos): F2, emisión manual instantánea con estados y conciliación
-(§5), contra la cuenta de prueba de B2; F3, PDF guardado, nota de crédito y bloqueo de anulación;
-F4, POS y la decisión de emisión automática.
+Siguientes bloques (no incluidos): F2, emisión manual con la conciliación del §5 contra la
+cuenta de prueba de B2; F3, PDF, nota de crédito y bloqueo de anulación; F4, POS.
