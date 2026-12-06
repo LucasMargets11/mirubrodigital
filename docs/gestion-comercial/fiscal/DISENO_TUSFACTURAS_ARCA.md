@@ -62,8 +62,9 @@ espacio de TusFacturasAPP se comparten clientes y productos. El diseño lo toma 
 
 **No confirmado.** Las preguntas formales, con su impacto, están en
 [`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`](PREGUNTAS_PROVEEDOR_TUSFACTURAS.md) (P01–P20). En el
-código figuran en `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2. No se supone su
-respuesta. Resumen:
+código figuran en `PROVIDER_QUESTIONS`, clasificadas en **bloqueantes generales** (P01–P05,
+P08), **bloqueantes por operación** (P06, P07, P09–P13, P15, P18) y **decisiones internas** (P14,
+P16, P17, P19, P20, que no bloquean). No se supone su respuesta. Resumen:
 1. Si un espacio admite varios CUIT y si las credenciales valen por punto de venta o por espacio.
 2. Idempotencia: no existe. No está documentado qué pasa con dos envíos iguales en modo
    instantáneo ni si hay un criterio concluyente de «no emitido» (§5).
@@ -159,8 +160,11 @@ persistido:
 - Envío instantáneo (`/facturacion/nuevo`) sin `numero`. Antes se guarda el último número de
   `numeracion` (N0) solo como dato de auditoría: **no prueba nada por sí mismo**.
 - Respuesta legible con `error = "N"` y CAE: se verifica (5.3) antes de marcar `issued`.
-- Respuesta legible con `error = "S"`: `rejected`, con los errores. Corregir implica **otro**
-  comprobante con otra referencia.
+- Respuesta legible con `error = "S"`: `rejected`, con los errores. Sin catálogo de errores (P17)
+  no se distingue un rechazo de una falla transitoria, así que la regla interna es conservadora:
+  un `rejected` **no** habilita otro comprobante para esa venta hasta la confirmación concluyente
+  de no emisión (P02) o una resolución manual registrada. Corregir implica **otro** comprobante
+  con otra referencia.
 - Timeout, error de red, 5xx, 429, mantenimiento o respuesta ilegible: **`uncertain`**, sin
   reintento automático. Se conservan el comprobante, su `external_reference` y su pedido.
 
@@ -273,7 +277,7 @@ Son dos datos distintos y no se mezclan:
 
 | Dato | Qué es | Origen | En Mi Rubro |
 |---|---|---|---|
-| `comprobante.vencimiento` (pedido) | Fecha obligatoria del pedido, `dd/mm/aaaa`. Por su relación con `condicion_pago` (que trae días: 30, 60…), se entiende como **vencimiento de pago**; el significado exacto se pregunta (P13). | Lo envía Mi Rubro. | F1 la completa **provisoriamente con la fecha del comprobante**, como si todo fuera de contado, y la guarda en la copia como `payment_due_date` con regla `provisional_issue_date`. No se calcula desde la condición de pago hasta la respuesta P13 y la decisión §9.2. |
+| `comprobante.vencimiento` (pedido) | Fecha obligatoria del pedido, `dd/mm/aaaa`. Por su relación con `condicion_pago` (que trae días: 30, 60…), se entiende como **vencimiento de pago**; el significado exacto se pregunta (P13). | Lo envía Mi Rubro. | F1 la completa **provisoriamente con la fecha del comprobante**, como si todo fuera de contado, y la guarda en la copia como `payment_due_date` con regla `provisional_issue_date`. **Mientras la regla sea provisoria, ese borrador no puede enviarse** (`payment_due_date_provisional` en `send_blockers`). Se resuelve con la decisión interna §9.2 sobre la condición de pago y, solo para condiciones a plazo, con la respuesta P13; el borrador provisorio se descarta y se prepara uno nuevo. |
 | `vencimiento_cae` (respuesta) | Vencimiento del CAE que otorga ARCA. | Solo la respuesta fiscal del proveedor (emisión o consulta verificada). | `ElectronicVoucher.cae_due_date`, vacío en todo borrador. F1 nunca lo completa ni lo estima; F2 lo registra únicamente desde una respuesta verificada. |
 
 «El vencimiento usa la fecha del comprobante» se refiere solo a la primera fila: es un valor
@@ -400,7 +404,7 @@ API (`/api/v1/fiscal/`): `readiness/`, `settings/`, `points-of-sale/`,
 el proveedor.
 
 Verificación (PostgreSQL 16 descartable en red `--internal`, sin credenciales reales ni salida a
-internet): `apps.fiscal` 57 tests OK al cierre de F1; `makemigrations --check` sin cambios; `check` sin errores y
+internet): `apps.fiscal` 63 tests OK al cierre de F1 (2026-12-06); `makemigrations --check` sin cambios; `check` sin errores y
 `fiscal.E001` con clave inválida. Suites vecinas (permisos, POS, pedidos, facturas internas,
 catálogo): 131 tests con 12 fallas **idénticas en la base `4aab76b`** (PDF de facturas internas,
 login POS, `test_no_new_role` de leads), no introducidas por F1.
@@ -417,8 +421,9 @@ Límites de F1:
 
 ## 13. F2: alcance obligatorio y condiciones de inicio
 
-**Estado: pendiente de las respuestas del proveedor** (P01–P05 como mínimo, ver
-`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`). No se empieza a implementar la emisión sin ellas.
+**Estado: pendiente de las respuestas generales del proveedor** (P01–P05 y P08, ver
+`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`). No se empieza a implementar la emisión sin ellas. F1 sigue
+cerrado: `send_blockers` siempre incluye `emission_not_implemented`.
 
 ### 13.1 Protecciones obligatorias (todas en F2, no diferibles)
 
@@ -428,7 +433,8 @@ Límites de F1:
    venta ocupado», nunca se reintenta solo.
 2. **Una sola factura por venta.** Índice único de F1 (una factura `draft`, `sending`,
    `uncertain`, `review` o `issued` por venta) más la comprobación del §13.2 bajo bloqueo de la
-   venta. Una factura `rejected` o `not_issued` (confirmado) no cuenta; nada más la libera.
+   venta. Solo una factura `not_issued` (confirmado) o una `rejected` con confirmación de no
+   emisión o resolución manual registrada (P17, decisión interna) libera la venta.
 3. **Anulación de ventas.** `SaleCancelSerializer.save` (única ruta que pasa una venta a
    `cancelled`) bloquea la anulación, dentro del mismo `select_for_update` de la venta, si existe
    un comprobante `sending`, `uncertain`, `review` o `issued`. Un borrador `draft` no la impide:
@@ -467,13 +473,19 @@ y hay que preparar uno nuevo (con otra `external_reference`). El borrador nunca 
 5. **Fecha.** La fecha del borrador debe ser la del día del envío; si cambió el día, se prepara de
    nuevo (no se corrige la fecha sobre el borrador).
 6. **Configuración operativa.** Integración habilitada, punto de venta activo con el mismo número,
-   credenciales descifrables con la clave actual, lista `PROVIDER_CONFIRMATIONS_PENDING` vacía y
-   ningún otro comprobante pendiente en el punto de venta.
+   credenciales descifrables con la clave actual y ningún otro comprobante pendiente en el punto
+   de venta.
+7. **Puerta de envío.** `send_blockers` del borrador sin bloqueos: preguntas generales
+   respondidas, preguntas de las operaciones que **ese** borrador incluye respondidas (las de
+   operaciones ajenas no cuentan) y vencimiento de pago no provisorio.
 
 ### 13.3 Qué falta para habilitar F2
 
-- Respuestas P01–P05 (referencia en emisión instantánea, duplicados y no emisión, API DEV,
-  alcance de credenciales, datos de la consulta para verificar) y las que afecten al pedido real
-  de Chascomús (P06–P15).
+- Respuestas generales P01–P05 y P08 (referencia en emisión instantánea, duplicados y no
+  emisión, API DEV, alcance de credenciales, datos de la consulta, período facturado).
+- Para cada operación que se quiera habilitar, solo las preguntas de esa operación. Ejemplo:
+  Factura B a cliente identificado, de contado, sin descuento y con precios de dos decimales no
+  requiere ninguna pregunta por operación.
+- Las decisiones internas (P14, P16, P17, P19, P20) no esperan respuesta.
 - Cuenta de pruebas propia (B2) y datos fiscales del comercio (B5, B6).
 - Decisiones §9.1 y §9.2.
