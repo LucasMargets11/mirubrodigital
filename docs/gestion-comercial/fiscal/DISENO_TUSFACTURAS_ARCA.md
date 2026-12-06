@@ -77,6 +77,10 @@ código como `PROVIDER_CONFIRMATIONS_PENDING` y bloquean la emisión de F2):
 9. Cómo se aplica `bonificacion` global sobre el subtotal antes del IVA y su redondeo exacto.
 10. Precio unitario: la tabla dice 2 decimales; la página de redondeos recomienda 3. F1 usa 3.
 11. Plazo de las notas de crédito sobre el comprobante asociado (se mencionan 15 días).
+12. Si la emisión **instantánea** guarda `external_reference`: la tabla de campos lo presenta
+    como propio del modo asíncrono. La conciliación del §5.3 depende de poder buscar por
+    `EXT_REF`; si no se confirma, F2 necesita otra estrategia antes de emitir.
+13. `vencimiento` según la condición de pago (F1 usa la fecha del comprobante).
 
 ## 3. Aislamiento por negocio
 
@@ -159,7 +163,8 @@ persistido:
 
 ### 5.3 Conciliación de un comprobante incierto
 
-- Se consulta `consulta_avanzada` con `EXT_REF` (mismas credenciales del punto de venta).
+- Se consulta `consulta_avanzada` con `EXT_REF` (mismas credenciales del punto de venta),
+  sujeto a la confirmación 12 del §2.
 - **Encontrar la referencia no implica emisión.** Para marcar `issued`, la coincidencia debe ser
   **única** y cumplir todo:
   - estado emitido y CAE presente;
@@ -342,3 +347,30 @@ Criterios de aceptación:
 
 Siguientes bloques (no incluidos): F2, emisión manual con la conciliación del §5 contra la
 cuenta de prueba de B2; F3, PDF, nota de crédito y bloqueo de anulación; F4, POS.
+
+## 12. Resultado de F1 (2026-12-05)
+
+Commits locales en `feat/fiscal-tusfacturas`, sin push:
+- `e19759d` diseño revisado (este documento);
+- `d2ac480` modelos, cifrado de credenciales y permiso `manage_fiscal_settings`;
+- `d29b892` preparación del comprobante (matriz y cálculo);
+- `84b305b` estado de preparación, configuración y cliente de numeración.
+
+API (`/api/v1/fiscal/`): `readiness/`, `settings/`, `points-of-sale/`,
+`points-of-sale/<id>/credentials/` (solo escritura), `products/<id>/`,
+`sales/<id>/prepare-invoice/` y `sales/<id>/vouchers/`. No hay ruta de emisión ni de conexión con
+el proveedor.
+
+Verificación (PostgreSQL 16 descartable en red `--internal`, sin credenciales reales ni salida a
+internet): `apps.fiscal` 56 tests OK; `makemigrations --check` sin cambios; `check` sin errores y
+`fiscal.E001` con clave inválida. Suites vecinas (permisos, POS, pedidos, facturas internas,
+catálogo): 131 tests con 12 fallas **idénticas en la base `4aab76b`** (PDF de facturas internas,
+login POS, `test_no_new_role` de leads), no introducidas por F1.
+
+Límites de F1:
+- No emite, no concilia y no consulta al proveedor fuera de los tests.
+- No hay pantallas web; solo API.
+- La anulación de ventas todavía no mira los comprobantes (F3).
+- Una venta modificada después de preparar deja el borrador desactualizado; F2 debe comparar la
+  huella antes de enviar.
+- Las confirmaciones pendientes del §2 siguen bloqueando la emisión.
