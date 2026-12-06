@@ -93,18 +93,29 @@ CENT = Decimal('0.01')
 # valor se registra un aviso; por encima, se bloquea.
 MAX_SALE_TOTAL_DIFFERENCE = Decimal('0.01')
 
-# Puntos que la documentación no resuelve y que afectan el pedido. La
-# preparación los registra; la emisión (F2) exige que esta lista esté vacía.
+# Preguntas al proveedor sin respuesta (docs/gestion-comercial/fiscal/
+# PREGUNTAS_PROVEEDOR_TUSFACTURAS.md, P01–P20). No se supone su respuesta. La
+# preparación las registra en la copia; la emisión (F2) exige que esté vacía.
+# Cada respuesta escrita se registra en ese documento y se quita de aquí.
 PROVIDER_CONFIRMATIONS_PENDING: tuple[tuple[str, str], ...] = (
-    ('test_environment', 'Entorno de pruebas (plan API DEV) y si devuelve CAE.'),
-    ('duplicate_and_non_emission', 'Comportamiento ante envíos duplicados y criterio concluyente de no emisión.'),
-    ('credential_scope', 'Si un espacio admite varios CUIT y el alcance de las credenciales.'),
-    ('c_item_vat_rate', 'Valor de «alicuota» en los ítems de Factura C.'),
-    ('anonymous_receiver', 'Razón social, domicilio y provincia del consumidor final sin documento.'),
-    ('product_period', 'Si «periodo_facturado» se omite en facturas solo de productos.'),
-    ('global_discount', 'Aplicación y redondeo exactos de «bonificacion» global.'),
-    ('unit_price_decimals', 'Decimales del precio unitario (2 según la tabla, 3 según redondeos).'),
-    ('numbering_type', 'Si «tipo» en numeración es texto o código.'),
-    ('instant_external_reference', 'Si la emisión instantánea guarda «external_reference» para buscarla con consulta avanzada.'),
-    ('due_date', 'Vencimiento a informar según la condición de pago (F1 usa la fecha del comprobante).'),
+    ('instant_external_reference', 'P01: si la emisión instantánea guarda «external_reference» y se puede consultar.'),
+    ('duplicate_and_non_emission', 'P02: envíos duplicados y criterio concluyente de no emisión.'),
+    ('test_environment', 'P03: comportamiento del plan API DEV (ARCA, CAE, CUIT de prueba, límites).'),
+    ('credential_scope', 'P04: varios CUIT por espacio, alcance y restricción de las credenciales.'),
+    ('consult_fields', 'P05: campos que devuelven las consultas para verificar un comprobante.'),
+    ('c_item_vat_rate', 'P06: valor de «alicuota» en los ítems de Factura C.'),
+    ('anonymous_receiver', 'P07: datos del consumidor final sin documento.'),
+    ('product_period', 'P08: si «periodo_facturado» se omite en facturas solo de productos.'),
+    ('global_discount', 'P09: aplicación y redondeo de «bonificacion» global y por ítem.'),
+    ('unit_price_decimals', 'P10: decimales del precio unitario.'),
+    ('numbering_type', 'P11: «tipo» en numeración y número siguiente.'),
+    ('class_a_legend_trigger', 'P12: qué dispara la leyenda de la Ley 27.618 en la factura A.'),
+    ('due_date', 'P13: significado de «comprobante.vencimiento» (vencimiento de pago).'),
+    ('issue_date_range', 'P14: rango de fecha admitido para productos.'),
+    ('surcharge_representation', 'P15: cómo se informa un recargo.'),
+    ('rate_limits_timeouts', 'P16: límites de solicitudes, tiempos de espera y mantenimiento.'),
+    ('error_catalog', 'P17: catálogo de errores y rechazo frente a falla transitoria.'),
+    ('credit_note_deadline', 'P18: plazo y alcance de las notas de crédito.'),
+    ('arca_outage_case', 'P19: comprobante existente en ARCA y no en el proveedor.'),
+    ('pdf_storage', 'P20: plazo para regenerar el PDF.'),
 )

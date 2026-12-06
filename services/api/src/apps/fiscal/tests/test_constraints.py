@@ -45,3 +45,12 @@ class FiscalPermissionTests(TestCase):
         roles = SERVICE_ROLE_PERMISSIONS['gestion']
         holders = sorted(role for role, perms in roles.items() if 'manage_fiscal_settings' in perms)
         self.assertEqual(holders, ['admin', 'owner'])
+
+
+class ProviderQuestionsTests(TestCase):
+    def test_pending_confirmations_match_registered_questions(self):
+        from apps.fiscal.constants import PROVIDER_CONFIRMATIONS_PENDING
+
+        labels = [message.split(':')[0] for _, message in PROVIDER_CONFIRMATIONS_PENDING]
+        self.assertEqual(labels, [f'P{n:02d}' for n in range(1, 21)])
+        self.assertEqual(len({code for code, _ in PROVIDER_CONFIRMATIONS_PENDING}), 20)

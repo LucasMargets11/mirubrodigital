@@ -48,6 +48,14 @@ class PrepareInvoiceTests(TestCase):
         self.assertEqual(voucher.snapshot['items'][0]['vat_rate'], '21')
         self.assertTrue(voucher.snapshot['provider_confirmations_pending'])
         self.assertTrue(voucher.external_reference.startswith('MR-'))
+        # Vencimiento de pago provisorio; el del CAE solo llega con la respuesta fiscal.
+        comprobante = voucher.snapshot['payload']['comprobante']
+        self.assertEqual(comprobante['vencimiento'], comprobante['fecha'])
+        self.assertEqual(voucher.snapshot['payment_due_date_rule'], 'provisional_issue_date')
+        self.assertEqual(voucher.snapshot['payment_due_date'], voucher.snapshot['issue_date'])
+        self.assertIsNone(voucher.cae_due_date)
+        self.assertEqual(voucher.cae, '')
+        self.assertIsNone(voucher.number)
 
     def test_snapshot_has_no_credentials(self):
         pos = FiscalPointOfSale.objects.get(business=self.business)
