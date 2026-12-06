@@ -22,6 +22,9 @@ export interface PosCashSessionTotals {
   total_sales: string;
   total_in: string;
   total_out: string;
+  /** Parte en efectivo de total_in / total_out (la que entra en cash_expected_total). */
+  cash_in: string;
+  cash_out: string;
   cash_expected_total: string;
   cash_in_from_sales: string;
 }
@@ -41,7 +44,21 @@ export interface PosCashSession {
   opened_at: string; // ISO 8601
   closed_at: string | null;
   opened_by_employee: PosEmployeeSummary | null;
+  /** Caja física de la sesión; null si el negocio no tiene cajas configuradas. */
+  register?: { id: string; name: string } | null;
   totals: PosCashSessionTotals;
+}
+
+/** GET /api/v1/pos/cash/registers/ — cajas físicas en las que se puede abrir sesión. */
+export interface PosCashRegisterOption {
+  id: string;
+  name: string;
+  /** Ya tiene una sesión abierta (de este u otro operador). */
+  in_use: boolean;
+}
+
+export interface PosCashRegistersResponse {
+  registers: PosCashRegisterOption[];
 }
 
 /** Wrapper returned by GET /pos/cash/current/, POST /pos/cash/open/, POST /pos/cash/current/close/ */
@@ -68,7 +85,7 @@ export interface PosCashCloseRequest {
 
 export type PosCashMovementType = 'in' | 'out';
 export type PosCashMovementCategory = 'expense' | 'withdraw' | 'deposit' | 'other';
-export type PosCashMovementMethod = 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account';
+export type PosCashMovementMethod = 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' | 'other';
 
 /** POST /api/v1/pos/cash/current/movements/ */
 export interface PosCashMovementRequest {
@@ -113,18 +130,48 @@ export interface PosProduct {
   sku: string;
   /** Decimal string, e.g. "150.00" */
   price: string;
-  /** Decimal string, e.g. "12.00" */
+  /** Decimal string, e.g. "12.00" — físico en la ubicación principal */
   stock_quantity: string;
+  /** Decimal string — reservado por pedidos confirmados (bloque A) */
+  reserved_quantity?: string;
+  /** Decimal string — físico − reservado; puede ser negativo (bloque A) */
+  available_quantity?: string;
+  /** Decimal string — max(físico − reservado, 0): lo vendible en Caja (bloque A) */
+  sellable_quantity?: string;
   /** Decimal string — minimum stock threshold for low-stock warning */
   stock_min: string;
   /** UUID of the category, or null when uncategorised */
   category_id: string | null;
   is_active: boolean;
+  /**
+   * Bloque F. `null`: una sola ubicación activa (vista compacta). Objeto:
+   * nombre de la ubicación de venta y **físico** en las demás ubicaciones
+   * activas (información; no se vende desde Caja). Ausente (`undefined`):
+   * servidor o snapshot anterior, sin información de otras ubicaciones.
+   */
+  location_stock?: PosLocationStock | null;
+}
+
+export interface PosOtherLocationStock {
+  location_id: string;
+  location_name: string;
+  /** Decimal string: existencia física, sin descontar reservas. "0.00" es un cero confirmado. */
+  physical_quantity: string;
+}
+
+export interface PosLocationStock {
+  sale_location_name: string;
+  others: PosOtherLocationStock[];
 }
 
 export interface PosProductsResponse {
   results: PosProduct[];
   count: number;
+  /**
+   * CommercialSettings.allow_sell_without_stock del negocio (aditivo). Ausente
+   * en respuestas de servidores anteriores.
+   */
+  allow_sell_without_stock?: boolean;
 }
 
 // ── POS Catalog — categories ──────────────────────────────────────────────────
@@ -146,7 +193,8 @@ export interface PosCategoriesResponse {
 
 export interface PosSaleItemPayload {
   product_id: string;
-  quantity: number;
+  /** Hasta 2 decimales. El POS envía texto exacto ("1.5"), ver pos-quantity. */
+  quantity: number | string;
   /** Decimal string when provided, e.g. "150.00" */
   unit_price?: string;
 }
@@ -154,7 +202,7 @@ export interface PosSaleItemPayload {
 /** A single payment line in a split-payment sale. */
 export interface PosSalePaymentLine {
   /** Payment method matching cash.Payment.Method choices */
-  method: 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account';
+  method: 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' | 'other';
   /** Decimal string, e.g. "10000.00" */
   amount: string;
   /** Optional reference/note for this payment line */
@@ -175,7 +223,8 @@ export interface PosSalePayload {
   items: PosSaleItemPayload[];
   payments?: PosSalePaymentLine[];
   customer_id?: string | null;
-  discount?: number;
+  /** Importe en pesos; el POS envía texto con 2 decimales ("150.25"). */
+  discount?: number | string;
   notes?: string;
 }
 

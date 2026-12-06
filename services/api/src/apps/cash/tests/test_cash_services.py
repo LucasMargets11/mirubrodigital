@@ -28,6 +28,13 @@ class CashServicesTests(TestCase):
       discount=Decimal('0.00'),
       total=Decimal('0.00'),
     )
+    # Fixture: esta venta de $0 es solo el soporte de los pagos de otras
+    # pruebas. Creada después de abrir la caja y sin caja asociada, caía en la
+    # ventana de ventas «legacy» de la sesión (get_session_sales_queryset) y el
+    # cobro masivo la contaba como omitida (nada pendiente), lo que rompía las
+    # verificaciones de skipped_count desde que se escribieron (fe12480). Se
+    # la fecha antes de la apertura: queda fuera de la ventana.
+    Sale.objects.filter(pk=self.sale.pk).update(created_at=self.session.opened_at - timedelta(minutes=1))
 
   def test_compute_session_totals_tracks_cash_expectation(self):
     Payment.objects.create(
@@ -140,6 +147,9 @@ class CashServicesTests(TestCase):
         'closing_cash_counted': Decimal('540.00'),
         'note': 'Cierre turno mañana',
         'collect_pending_sales': True,
+        # CAJA-1: cobrar al cerrar exige confirmar lo que se registra.
+        'confirmed_pending_count': 2,
+        'confirmed_pending_total': '350.00',
       },
       context={'session': self.session, 'user': self.user},
     )

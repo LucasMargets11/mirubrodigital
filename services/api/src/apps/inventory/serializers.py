@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework import serializers
 
+from apps.accounts.permissions import request_has_permission
 from apps.catalog.models import Product
 from apps.catalog.serializers import ProductSummarySerializer
 from apps.treasury.models import Account, TransactionCategory
@@ -17,9 +18,11 @@ from .models import (
   StockTransferLine,
 )
 from .services import (
+  available_stock_quantity,
   confirm_stock_transfer,
   create_stock_replenishment,
   register_stock_movement,
+  sellable_stock_quantity,
   void_stock_replenishment,
 )
 
@@ -27,11 +30,26 @@ from .services import (
 class ProductStockSerializer(serializers.ModelSerializer):
   product = ProductSummarySerializer(read_only=True)
   status = serializers.SerializerMethodField()
+  # Aditivos (bloque A). `quantity` y `status` siguen siendo el físico.
+  # available_quantity = físico − reservado (puede ser negativo: Stock
+  # conserva la diferencia real); sellable_quantity = max(disponible, 0).
+  available_quantity = serializers.SerializerMethodField()
+  sellable_quantity = serializers.SerializerMethodField()
 
   class Meta:
     model = ProductStock
-    fields = ['id', 'product', 'quantity', 'status', 'updated_at']
+    fields = [
+      'id', 'product', 'quantity', 'reserved_quantity', 'available_quantity',
+      'sellable_quantity', 'status', 'updated_at',
+    ]
     read_only_fields = fields
+
+  # Mismo formato que `quantity`/`reserved_quantity` (DecimalField → "5.00").
+  def get_available_quantity(self, obj: ProductStock) -> str:
+    return str(available_stock_quantity(obj))
+
+  def get_sellable_quantity(self, obj: ProductStock) -> str:
+    return str(sellable_stock_quantity(obj))
 
   def get_status(self, obj: ProductStock) -> str:
     if obj.quantity <= 0:
@@ -43,12 +61,56 @@ class ProductStockSerializer(serializers.ModelSerializer):
 
 class StockMovementSerializer(serializers.ModelSerializer):
   product = ProductSummarySerializer(read_only=True)
-  replenishment_id = serializers.UUIDField(source='replenishment.id', read_only=True, allow_null=True)
+  replenishment_id = serializers.UUIDField(read_only=True, allow_null=True)
+  # Bloque D: ubicación efectiva. null = movimiento anterior a PR3 (nunca
+  # registró ubicación; su saldo es el que hoy es la principal).
+  location_id = serializers.UUIDField(read_only=True, allow_null=True)
+  location_name = serializers.SerializerMethodField()
+  created_by_name = serializers.SerializerMethodField()
+
+  # Costo y compra solo para quien ve compras (`view_purchases`). Antes de D
+  # la definición efectiva no los exponía: un rol con solo stock (p. ej.
+  # view_stock + receive_stock) conserva ese contrato (bloque E).
+  PURCHASE_FIELDS = ('unit_cost', 'replenishment_id')
 
   class Meta:
     model = StockMovement
-    fields = ['id', 'product', 'movement_type', 'quantity', 'note', 'unit_cost', 'replenishment_id', 'created_at']
+    fields = [
+      'id', 'product', 'movement_type', 'quantity', 'note', 'unit_cost', 'replenishment_id',
+      'location_id', 'location_name', 'created_by_name', 'created_at',
+    ]
     read_only_fields = fields
+
+  def get_fields(self):
+    fields = super().get_fields()
+    request = self.context.get('request')
+    if request is None or not request_has_permission(request, 'view_purchases'):
+      for name in self.PURCHASE_FIELDS:
+        fields.pop(name, None)
+    return fields
+
+  def get_location_name(self, obj):
+    return obj.location.name if obj.location_id else None
+
+  def get_created_by_name(self, obj):
+    user = obj.created_by
+    if user is None:
+      return None
+    return user.get_full_name() or user.email
+
+
+def _resolve_active_location(request, value):
+  """Ubicación activa del negocio autenticado o error de campo (sin escrituras)."""
+  business = getattr(request, 'business', None)
+  try:
+    location = StockLocation.objects.get(pk=value, business=business)
+  except StockLocation.DoesNotExist as exc:
+    raise serializers.ValidationError('Ubicación no encontrada en este negocio.', code='LOCATION_NOT_FOUND') from exc
+  if not location.is_active:
+    raise serializers.ValidationError(
+      f'La ubicación «{location.name}» está desactivada.', code='LOCATION_INACTIVE',
+    )
+  return location
 
 
 class StockMovementCreateSerializer(serializers.Serializer):
@@ -56,11 +118,26 @@ class StockMovementCreateSerializer(serializers.Serializer):
   movement_type = serializers.ChoiceField(choices=StockMovement.MovementType.choices)
   quantity = serializers.DecimalField(max_digits=12, decimal_places=2)
   note = serializers.CharField(allow_blank=True, required=False)
+  # Bloque D: omitido o null = principal (comportamiento previo).
+  location_id = serializers.UUIDField(required=False, allow_null=True)
+
+  def validate_location_id(self, value):
+    if value is None:
+      return value
+    self.context['location'] = _resolve_active_location(self.context['request'], value)
+    return value
 
   def validate_quantity(self, value: Decimal) -> Decimal:
-    if value <= 0:
+    if value < 0:
       raise serializers.ValidationError('La cantidad debe ser mayor a cero.')
     return value
+
+  def validate(self, attrs):
+    # Bloque E: ADJUST es un conteo absoluto y admite 0 («no queda ninguna»).
+    # Los demás tipos siguen exigiendo cantidad > 0.
+    if attrs.get('quantity') == 0 and attrs.get('movement_type') != StockMovement.MovementType.ADJUST:
+      raise serializers.ValidationError({'quantity': ['La cantidad debe ser mayor a cero.']})
+    return attrs
 
   def validate_product_id(self, value):
     request = self.context['request']
@@ -85,6 +162,7 @@ class StockMovementCreateSerializer(serializers.Serializer):
         quantity=validated_data['quantity'],
         note=note,
         created_by=request.user,
+        location=self.context.get('location'),
       )
     except DjangoValidationError as exc:
       message = getattr(exc, 'message', None) or '; '.join(exc.messages)
@@ -92,7 +170,7 @@ class StockMovementCreateSerializer(serializers.Serializer):
     return movement
 
   def to_representation(self, instance):
-    return StockMovementSerializer(instance).data
+    return StockMovementSerializer(instance, context=self.context).data
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +193,14 @@ class StockReplenishmentCreateSerializer(serializers.Serializer):
   purchase_category_id = serializers.IntegerField(required=False, allow_null=True)
   notes = serializers.CharField(allow_blank=True, required=False, default='')
   items = ReplenishmentItemInputSerializer(many=True, min_length=1)
+  # Bloque D: destino de toda la compra. Omitido o null = principal.
+  location_id = serializers.UUIDField(required=False, allow_null=True)
+
+  def validate_location_id(self, value):
+    if value is None:
+      return value
+    self.context['location'] = _resolve_active_location(self.context['request'], value)
+    return value
 
   def validate_account_id(self, value):
     request = self.context['request']
@@ -165,6 +251,7 @@ class StockReplenishmentCreateSerializer(serializers.Serializer):
         notes=validated_data.get('notes', ''),
         items=items,
         created_by=request.user,
+        location=self.context.get('location'),
       )
     except DjangoValidationError as exc:
       message = getattr(exc, 'message', None) or '; '.join(exc.messages)
@@ -195,7 +282,12 @@ class ReplenishmentMovementSummarySerializer(serializers.Serializer):
   quantity = serializers.DecimalField(max_digits=12, decimal_places=2)
   unit_cost = serializers.DecimalField(max_digits=19, decimal_places=4, allow_null=True)
   line_total = serializers.SerializerMethodField()
+  location_id = serializers.UUIDField(allow_null=True)
+  location_name = serializers.SerializerMethodField()
   created_at = serializers.DateTimeField()
+
+  def get_location_name(self, obj):
+    return obj.location.name if obj.location_id else None
 
   def get_product_name(self, obj):
     return obj.product.name if obj.product_id else None
@@ -227,6 +319,7 @@ class StockReplenishmentDetailSerializer(serializers.ModelSerializer):
   account_name = serializers.CharField(source='account.name', read_only=True, allow_null=True)
   purchase_category_name = serializers.CharField(source='purchase_category.name', read_only=True, allow_null=True)
   transaction = serializers.SerializerMethodField()
+  destination_location = serializers.SerializerMethodField()
   items = serializers.SerializerMethodField()
 
   class Meta:
@@ -236,9 +329,45 @@ class StockReplenishmentDetailSerializer(serializers.ModelSerializer):
       'account_id', 'account_name',
       'purchase_category_id', 'purchase_category_name',
       'total_amount', 'notes', 'status', 'created_at',
-      'transaction', 'items',
+      'transaction', 'destination_location', 'items',
     ]
     read_only_fields = fields
+
+  def _in_movements(self, obj):
+    cache = getattr(obj, '_in_movements_cache', None)
+    if cache is None:
+      cache = list(
+        obj.stock_movements.filter(
+          movement_type=StockMovement.MovementType.IN,
+          reason='replenishment',
+        ).select_related('product', 'location')
+      )
+      obj._in_movements_cache = cache
+    return cache
+
+  def get_destination_location(self, obj):
+    """Bloque D: dónde ingresó la compra, leído de sus movimientos IN.
+
+    `historical=True` cuando los IN no registraron ubicación (anteriores a
+    PR3): vale la regla histórica, la principal actual. La anulación revierte
+    en esta misma ubicación.
+    """
+    movements = self._in_movements(obj)
+    if not movements:
+      return None
+    location_ids = {movement.location_id for movement in movements}
+    if location_ids == {None}:
+      primary = StockLocation.objects.filter(business_id=obj.business_id, is_primary=True).first()
+      return {
+        'id': str(primary.pk) if primary else None,
+        'name': primary.name if primary else None,
+        'is_active': primary.is_active if primary else None,
+        'historical': True,
+      }
+    if len(location_ids) == 1:
+      location = movements[0].location
+      return {'id': str(location.pk), 'name': location.name, 'is_active': location.is_active, 'historical': False}
+    return None  # renglones en ubicaciones distintas (no lo genera D): ver cada item
 
   def get_transaction(self, obj):
     tx = getattr(obj, 'transaction', None)
@@ -255,11 +384,7 @@ class StockReplenishmentDetailSerializer(serializers.ModelSerializer):
     }
 
   def get_items(self, obj):
-    movements = obj.stock_movements.filter(
-      movement_type=StockMovement.MovementType.IN,
-      reason='replenishment',
-    ).select_related('product')
-    return ReplenishmentMovementSummarySerializer(movements, many=True).data
+    return ReplenishmentMovementSummarySerializer(self._in_movements(obj), many=True).data
 
 
 # ---------------------------------------------------------------------------
@@ -409,103 +534,31 @@ class InventoryImportJobSerializer(serializers.ModelSerializer):
     return obj.result_url or None
 
 
+# ---------------------------------------------------------------------------
+# Stock location serializers (bloque B)
+# ---------------------------------------------------------------------------
 
-class ProductStockSerializer(serializers.ModelSerializer):
-  product = ProductSummarySerializer(read_only=True)
-  status = serializers.SerializerMethodField()
-
+class StockLocationSerializer(serializers.ModelSerializer):
   class Meta:
-    model = ProductStock
-    fields = ['id', 'product', 'quantity', 'status', 'updated_at']
-    read_only_fields = fields
-
-  def get_status(self, obj: ProductStock) -> str:
-    if obj.quantity <= 0:
-      return 'out'
-    if obj.quantity < obj.product.stock_min:
-      return 'low'
-    return 'ok'
-
-
-class StockMovementSerializer(serializers.ModelSerializer):
-  product = ProductSummarySerializer(read_only=True)
-
-  class Meta:
-    model = StockMovement
-    fields = ['id', 'product', 'movement_type', 'quantity', 'note', 'created_at']
+    model = StockLocation
+    fields = ['id', 'name', 'is_primary', 'is_active', 'created_at', 'updated_at']
     read_only_fields = fields
 
 
-class StockMovementCreateSerializer(serializers.Serializer):
-  product_id = serializers.UUIDField()
-  movement_type = serializers.ChoiceField(choices=StockMovement.MovementType.choices)
-  quantity = serializers.DecimalField(max_digits=12, decimal_places=2)
-  note = serializers.CharField(allow_blank=True, required=False)
+class StockLocationNameSerializer(serializers.Serializer):
+  """Entrada de alta y renombrado: solo `name`.
 
-  def validate_quantity(self, value: Decimal) -> Decimal:
-    if value <= 0:
-      raise serializers.ValidationError('La cantidad debe ser mayor a cero.')
-    return value
+  Los campos `is_primary` / `is_active` no se aceptan: la principal no se
+  reasigna por la API y la desactivación tiene su propia acción.
+  """
 
-  def validate_product_id(self, value):
-    request = self.context['request']
-    business = getattr(request, 'business', None)
-    try:
-      product = Product.objects.get(pk=value, business=business)
-    except Product.DoesNotExist as exc:
-      raise serializers.ValidationError('Producto no encontrado en este negocio.') from exc
-    self.context['product'] = product
-    return value
+  name = serializers.CharField(allow_blank=True, trim_whitespace=False)
 
-  def create(self, validated_data):
-    request = self.context['request']
-    business = getattr(request, 'business')
-    product = self.context['product']
-    note = validated_data.get('note', '')
-    try:
-      movement, _ = register_stock_movement(
-        business=business,
-        product=product,
-        movement_type=validated_data['movement_type'],
-        quantity=validated_data['quantity'],
-        note=note,
-        created_by=request.user,
-      )
-    except DjangoValidationError as exc:
-      message = getattr(exc, 'message', None) or '; '.join(exc.messages)
-      raise serializers.ValidationError({'detail': message}) from exc
-    return movement
-
-  def to_representation(self, instance):
-    return StockMovementSerializer(instance).data
-
-
-class InventoryImportJobSerializer(serializers.ModelSerializer):
-  summary = serializers.SerializerMethodField()
-  result_url = serializers.SerializerMethodField()
-
-  class Meta:
-    model = InventoryImportJob
-    fields = [
-      'id',
-      'filename',
-      'status',
-      'summary',
-      'created_count',
-      'updated_count',
-      'adjusted_count',
-      'skipped_count',
-      'error_count',
-      'warning_count',
-      'result_url',
-      'errors',
-      'created_at',
-      'updated_at',
-    ]
-    read_only_fields = fields
-
-  def get_summary(self, obj: InventoryImportJob):
-    return obj.summary or None
-
-  def get_result_url(self, obj: InventoryImportJob):
-    return obj.result_url or None
+  def to_internal_value(self, data):
+    if isinstance(data, dict):
+      unexpected = sorted(set(data) - {'name'})
+      if unexpected:
+        raise serializers.ValidationError(
+          {field: 'Campo no admitido.' for field in unexpected}
+        )
+    return super().to_internal_value(data)

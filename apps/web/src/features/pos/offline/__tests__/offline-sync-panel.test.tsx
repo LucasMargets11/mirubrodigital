@@ -180,9 +180,10 @@ describe('OfflineSalesPanel', () => {
 
     renderPanel();
 
-    expect(
-      await screen.findByText('Stock insuficiente para uno o más productos.'),
-    ).toBeInTheDocument();
+    // TJ.2: el rechazo no reintentable agrega «Requiere revisión».
+    const error = await screen.findByTestId('offline-sale-error');
+    expect(error).toHaveTextContent('Stock insuficiente para uno o más productos.');
+    expect(error).toHaveTextContent('Requiere revisión');
   });
 
   it('shows the last successful sync timestamp when there are synced sales', async () => {
@@ -269,7 +270,7 @@ describe('OfflineSalesPanel', () => {
     expect(mocks.posCreateSaleFromOffline).not.toHaveBeenCalled();
   });
 
-  it('"Limpiar historial" removes synced, failed and conflict but keeps pending', async () => {
+  it('«Limpiar sincronizadas» removes only synced sales and keeps every unresolved one (TJ.2)', async () => {
     mocks.isOnline = false; // stay offline so no sync run fires
     await storage.add(makeSale({ local_id: 'p1', status: 'pending' }));
     await storage.add(makeSale({ local_id: 'fa', status: 'failed', retryable: false, last_error: 'x' }));
@@ -280,24 +281,19 @@ describe('OfflineSalesPanel', () => {
 
     renderPanel();
 
-    const clearButton = await screen.findByRole('button', { name: /Limpiar historial/i });
+    expect(screen.queryByRole('button', { name: /Limpiar historial/i })).not.toBeInTheDocument();
+    const clearButton = await screen.findByRole('button', { name: /Limpiar sincronizadas/i });
+    expect(screen.getByText(/solo las ventas ya registradas en el servidor/i)).toBeInTheDocument();
     fireEvent.click(clearButton);
 
     await waitFor(async () => {
       const remaining = await listOfflineSales(storage);
-      expect(remaining.map((s) => s.local_id)).toEqual(['p1']);
+      expect(remaining.map((s) => s.local_id).sort()).toEqual(['co', 'fa', 'p1']);
     });
-    // Synced, failed and conflict are gone; only the pending sale remains.
-    const remaining = await listOfflineSales(storage);
-    expect(remaining.some((s) => s.status === 'synced')).toBe(false);
-    expect(remaining.some((s) => s.status === 'failed')).toBe(false);
-    expect(remaining.some((s) => s.status === 'conflict')).toBe(false);
-    expect(remaining.some((s) => s.status === 'pending')).toBe(true);
   });
 
-  it('after "Limpiar historial" the failed sale error no longer shows in the panel', async () => {
+  it('a non-retryable failure shows «Requiere revisión» and survives «Limpiar sincronizadas» (TJ.2)', async () => {
     mocks.isOnline = false;
-    await storage.add(makeSale({ local_id: 'p1', status: 'pending' }));
     await storage.add(
       makeSale({
         local_id: 'fa',
@@ -306,22 +302,22 @@ describe('OfflineSalesPanel', () => {
         last_error: 'Stock insuficiente para el producto',
       }),
     );
+    await storage.add(
+      makeSale({ local_id: 'sy', status: 'synced', retryable: false, server_id: 'srv-1', synced_at: '2026-06-06T11:00:00.000Z' }),
+    );
 
     renderPanel();
 
-    // The error is visible before clearing.
-    expect(
-      await screen.findByText('Stock insuficiente para uno o más productos.'),
-    ).toBeInTheDocument();
+    expect(await screen.findByText('Requiere revisión')).toBeInTheDocument();
+    expect(screen.getByTestId('offline-sale-error')).toHaveTextContent('Stock insuficiente para uno o más productos.');
+    expect(screen.getByTestId('offline-sale-error')).toHaveTextContent('no se reenvía sola');
+    expect(screen.queryByRole('button', { name: /^Reintentar$/i })).not.toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole('button', { name: /Limpiar historial/i }));
-
-    // The error row disappears, the pending sale survives.
-    await waitFor(() => {
-      expect(screen.queryByTestId('offline-sale-error')).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /Limpiar sincronizadas/i }));
+    await waitFor(async () => {
+      expect((await listOfflineSales(storage)).map((s) => s.local_id)).toEqual(['fa']);
     });
-    const remaining = await listOfflineSales(storage);
-    expect(remaining.map((s) => s.local_id)).toEqual(['p1']);
+    expect(screen.getByText('Requiere revisión')).toBeInTheDocument();
   });
 
   it('"Reintentar errores" returns retryable failures to pending and clears the error', async () => {
@@ -386,6 +382,48 @@ describe('OfflineSalesPanel', () => {
 
     await waitFor(() => {
       expect(mocks.posCreateSaleFromOffline).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ── Bloque TJ: pendiente antiguo `card` ────────────────────────────────
+  it('pendiente antiguo «Tarjeta»: pide Débito o Crédito y recién entonces sincroniza', async () => {
+    const legacy = makeSale({
+      local_id: 'card-1',
+      client_order_id: '88888888-8888-4888-8888-888888888888',
+      status: 'failed',
+      retryable: false,
+      last_error: 'rechazada',
+    });
+    legacy.sale_payload = { ...legacy.sale_payload, payments: [{ method: 'card', amount: '1000.00' }] };
+    legacy.payment_snapshot = [{ method: 'card', amount: '1000.00' }];
+    await storage.add(legacy);
+
+    renderPanel();
+
+    expect(await screen.findByTestId('offline-needs-classification')).toHaveTextContent('Débito o Crédito');
+    expect(screen.getByText('Tarjeta (sin clasificar)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sincronizar ahora/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Reintentar$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Limpiar sincronizadas/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Débito' }));
+
+    const sync = await screen.findByRole('button', { name: /Sincronizar ahora/i });
+    expect(await screen.findByText('Débito')).toBeInTheDocument();
+    fireEvent.click(sync);
+
+    await waitFor(() => expect(mocks.posCreateSaleFromOffline).toHaveBeenCalledTimes(1));
+    expect(mocks.posCreateSaleFromOffline).toHaveBeenCalledWith(
+      'tok-pos',
+      expect.objectContaining({
+        client_order_id: '88888888-8888-4888-8888-888888888888',
+        payments: [{ method: 'debit', amount: '1000.00' }],
+      }),
+    );
+    await waitFor(async () => {
+      const [stored] = await listOfflineSales(storage);
+      expect(stored.status).toBe('synced');
+      expect(stored.payment_classification?.classified_method).toBe('debit');
     });
   });
 });

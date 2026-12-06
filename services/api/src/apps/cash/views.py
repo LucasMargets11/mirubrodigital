@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from django.db.models import Exists, OuterRef
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
@@ -15,23 +16,110 @@ from .serializers import (
 	CashMovementSerializer,
 	CashPaymentCreateSerializer,
 	CashPaymentSerializer,
-	CashRegisterSerializer,
+	CashRegisterAdminSerializer,
+	CashRegisterNameSerializer,
 	CashSessionCloseSerializer,
 	CashSessionOpenSerializer,
 	CashSessionSerializer,
 )
+from .registers import (
+	CashRegisterError,
+	create_cash_register,
+	deactivate_cash_register,
+	reactivate_cash_register,
+	rename_cash_register,
+)
 from .services import collect_pending_session_sales, get_active_session
 
 
-class CashRegisterListView(generics.ListAPIView):
-	serializer_class = CashRegisterSerializer
+def _register_error_response(exc: CashRegisterError):
+	body = {'error': {'code': exc.error_code, 'message': exc.messages[0]}}
+	body['error'].update(exc.detail)
+	return Response(body, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _registers_with_usage(business):
+	open_session = CashSession.objects.filter(register_id=OuterRef('pk'), status=CashSession.Status.OPEN)
+	return CashRegister.objects.filter(business=business).annotate(in_use=Exists(open_session))
+
+
+def _register_payload(business, register_id):
+	return CashRegisterAdminSerializer(_registers_with_usage(business).get(pk=register_id)).data
+
+
+class CashRegisterListView(APIView):
+	"""Cajas físicas del negocio (bloque A13).
+
+	GET (`view_cash`): todas, activas e inactivas, con `in_use` (sesión abierta).
+	No crea nada: un negocio sin cajas recibe una lista vacía.
+	POST (`manage_settings`): alta {name}. Abrir o cerrar caja (`manage_cash`)
+	no alcanza para administrar cajas.
+	"""
+
 	permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
 	required_entitlement = 'gestion.cash'
-	required_permission = 'view_cash'
+	permission_map = {
+		'GET': 'view_cash',
+		'POST': 'manage_settings',
+	}
 
-	def get_queryset(self):
-		business = getattr(self.request, 'business')
-		return CashRegister.objects.filter(business=business).order_by('name')
+	def get(self, request):
+		business = getattr(request, 'business')
+		queryset = _registers_with_usage(business).order_by('-is_active', 'name')
+		return Response(CashRegisterAdminSerializer(queryset, many=True).data)
+
+	def post(self, request):
+		business = getattr(request, 'business')
+		serializer = CashRegisterNameSerializer(data=request.data)
+		serializer.is_valid(raise_exception=True)
+		try:
+			register = create_cash_register(business=business, name=serializer.validated_data['name'])
+		except CashRegisterError as exc:
+			return _register_error_response(exc)
+		return Response(_register_payload(business, register.pk), status=status.HTTP_201_CREATED)
+
+
+class _RegisterAdminView(APIView):
+	permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
+	required_entitlement = 'gestion.cash'
+	required_permission = 'manage_settings'
+
+	@staticmethod
+	def _not_found():
+		return Response({'detail': 'Caja no encontrada.'}, status=status.HTTP_404_NOT_FOUND)
+
+	def _run(self, request, pk, action, **kwargs):
+		business = getattr(request, 'business')
+		if not CashRegister.objects.filter(pk=pk, business=business).exists():
+			return self._not_found()
+		try:
+			register = action(business=business, register_id=pk, **kwargs)
+		except CashRegisterError as exc:
+			return _register_error_response(exc)
+		return Response(_register_payload(business, register.pk))
+
+
+class CashRegisterDetailView(_RegisterAdminView):
+	"""PATCH {name}: renombra. Sesiones, pagos y reportes siguen en el mismo id."""
+
+	def patch(self, request, pk):
+		serializer = CashRegisterNameSerializer(data=request.data)
+		serializer.is_valid(raise_exception=True)
+		return self._run(request, pk, rename_cash_register, name=serializer.validated_data['name'])
+
+
+class CashRegisterDeactivateView(_RegisterAdminView):
+	"""POST: deja de ofrecerla para abrir. 400 REGISTER_IN_USE con sesión abierta."""
+
+	def post(self, request, pk):
+		return self._run(request, pk, deactivate_cash_register)
+
+
+class CashRegisterReactivateView(_RegisterAdminView):
+	"""POST: vuelve a ofrecerla para abrir."""
+
+	def post(self, request, pk):
+		return self._run(request, pk, reactivate_cash_register)
 
 
 class CashSessionOpenView(generics.CreateAPIView):
@@ -172,6 +260,16 @@ class CashPaymentView(generics.ListCreateAPIView):
 		if self.request.method == 'POST':
 			return CashPaymentCreateSerializer
 		return CashPaymentSerializer
+
+	def create(self, request, *args, **kwargs):
+		# T2b: un reintento con la misma client_payment_id devuelve el cobro
+		# existente con 200 (no se crea otro pago ni otro ingreso).
+		serializer = self.get_serializer(data=request.data)
+		serializer.is_valid(raise_exception=True)
+		serializer.save()
+		data = dict(serializer.data)
+		data['duplicate'] = bool(getattr(serializer, 'duplicate', False))
+		return Response(data, status=status.HTTP_200_OK if data['duplicate'] else status.HTTP_201_CREATED)
 
 	def get_serializer_context(self):
 		context = super().get_serializer_context()

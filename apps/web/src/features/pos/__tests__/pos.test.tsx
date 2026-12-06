@@ -20,7 +20,7 @@ import {
   waitFor,
 } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/lib/api/client';
 import {
   isPinChangeRequired,
@@ -341,21 +341,26 @@ describe('POS type contract—PosCapabilitySet', () => {
 
 // ── 4. Login page smoke test ──────────────────────────────────────────────────
 
+// vi.mock se eleva al inicio del módulo: se declara una sola vez y a la vista.
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: vi.fn() }),
+  usePathname: () => '/pos/login',
+}));
+
 // Dynamic import to avoid next/navigation issues in tests
 describe('Login page — field rendering', () => {
-  it('renders all form fields', async () => {
-    // Lazy load after mocking next/navigation
-    vi.mock('next/navigation', () => ({
-      useRouter: () => ({ replace: vi.fn() }),
-      usePathname: () => '/pos/login',
-    }));
+  // Cada prueba arma su propio fetch; ninguna respuesta sin consumir pasa a
+  // la siguiente ni a los bloques de la API de Caja.
+  beforeEach(() => { vi.restoreAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); });
 
+  it('renders all form fields', async () => {
     const { default: PosLoginPage } = await import('@/app/pos/login/page');
 
     render(<PosLoginPage />, { wrapper: Wrapper });
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/id de negocio/i)).toBeInTheDocument();
+      expect(screen.getByLabelText(/código de negocio/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/código de empleado/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/^pin$/i)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /ingresar/i })).toBeInTheDocument();
@@ -363,11 +368,6 @@ describe('Login page — field rendering', () => {
   });
 
   it('shows error message on 401 login failure', async () => {
-    vi.mock('next/navigation', () => ({
-      useRouter: () => ({ replace: vi.fn() }),
-      usePathname: () => '/pos/login',
-    }));
-
     vi.spyOn(global, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Invalid credentials' }), {
         status: 401,
@@ -381,8 +381,8 @@ describe('Login page — field rendering', () => {
 
     await waitFor(() => screen.getByRole('button', { name: /ingresar/i }));
 
-    fireEvent.change(screen.getByLabelText(/id de negocio/i), {
-      target: { value: '5' },
+    fireEvent.change(screen.getByLabelText(/código de negocio/i), {
+      target: { value: 'mi-negocio' },
     });
     fireEvent.change(screen.getByLabelText(/código de empleado/i), {
       target: { value: 'EMP-001' },
@@ -402,11 +402,6 @@ describe('Login page — field rendering', () => {
   });
 
   it('shows rate-limit error on 429', async () => {
-    vi.mock('next/navigation', () => ({
-      useRouter: () => ({ replace: vi.fn() }),
-      usePathname: () => '/pos/login',
-    }));
-
     vi.spyOn(global, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ detail: 'Rate limited' }), {
         status: 429,
@@ -420,7 +415,7 @@ describe('Login page — field rendering', () => {
 
     await waitFor(() => screen.getByRole('button', { name: /ingresar/i }));
 
-    fireEvent.change(screen.getByLabelText(/id de negocio/i), { target: { value: '5' } });
+    fireEvent.change(screen.getByLabelText(/código de negocio/i), { target: { value: 'mi-negocio' } });
     fireEvent.change(screen.getByLabelText(/código de empleado/i), { target: { value: 'EMP-001' } });
     fireEvent.change(screen.getByLabelText(/^pin$/i), { target: { value: '1234' } });
 
@@ -457,6 +452,8 @@ function makePosCashSession(overrides: Partial<PosCashSession> = {}): PosCashSes
       total_sales: '0.00',
       total_in: '0.00',
       total_out: '0.00',
+      cash_in: '0.00',
+      cash_out: '0.00',
       cash_expected_total: '500.00',
       cash_in_from_sales: '0.00',
     },
@@ -465,6 +462,8 @@ function makePosCashSession(overrides: Partial<PosCashSession> = {}): PosCashSes
 }
 
 describe('Cash POS API — posGetCurrentCashSession', () => {
+  beforeEach(() => { vi.restoreAllMocks(); });
+
   it('returns { session } when a session is open', async () => {
     const session = makePosCashSession();
     vi.spyOn(global, 'fetch').mockResolvedValueOnce(

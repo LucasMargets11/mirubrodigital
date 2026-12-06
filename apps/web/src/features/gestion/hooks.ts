@@ -8,6 +8,7 @@ import {
     createProductCategory,
     createSale,
     fetchCommercialSettings,
+    fetchSaleRules,
     fetchInventorySummary,
     fetchInventoryValuation,
     fetchLowStockAlerts,
@@ -55,6 +56,7 @@ import {
 } from './api';
 import type {
     CommercialSettings,
+    SaleRules,
     InventoryValuationFilters,
     ProductPayload,
     OrdersFilters,
@@ -78,6 +80,7 @@ const quotesBaseKey = ['gestion', 'quotes'];
 const valuationBaseKey = ['gestion', 'inventory', 'valuation'];
 const dashboardBaseKey = ['gestion', 'dashboard'];
 const settingsBaseKey = ['gestion', 'commercial-settings'];
+const saleRulesKey = ['gestion', 'sale-rules'];
 
 export function useProducts(search: string, includeInactive: boolean, category?: string | null, options?: { enabled?: boolean }) {
     return useQuery({
@@ -314,6 +317,19 @@ export function useCommercialSettingsQuery(options?: CommercialSettingsQueryOpti
     });
 }
 
+/**
+ * Reglas de venta en lectura para quien vende (Caja incluida). No requiere
+ * `manage_commercial_settings`; el servidor vuelve a validar cada venta.
+ */
+export function useSaleRulesQuery(options?: { enabled?: boolean }) {
+    return useQuery<SaleRules>({
+        queryKey: saleRulesKey,
+        queryFn: fetchSaleRules,
+        enabled: options?.enabled ?? true,
+        staleTime: 60_000,
+    });
+}
+
 export function useUpdateCommercialSettingsMutation() {
     const queryClient = useQueryClient();
     return useMutation({
@@ -337,6 +353,7 @@ export function useUpdateCommercialSettingsMutation() {
         },
         onSettled: () => {
             queryClient.invalidateQueries({ queryKey: settingsBaseKey });
+            queryClient.invalidateQueries({ queryKey: saleRulesKey });
         },
     });
 }

@@ -23,6 +23,8 @@ import {
 import { createReplenishment } from '@/lib/api/replenishment';
 import { listAccounts } from '@/lib/api/treasury';
 import { useProducts } from '@/features/gestion/hooks';
+import { activeLocations, stockApiErrorText } from '@/features/gestion/stock-locations/format';
+import { useStockLocations } from '@/features/gestion/stock-locations/hooks';
 import { todayDateString } from '@/lib/dates';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -89,6 +91,13 @@ export function ReponerClient() {
     const [invoiceNumber, setInvoiceNumber] = useState('');
     const [occurredAt, setOccurredAt] = useState(() => todayDateString());
     const [notes, setNotes] = useState('');
+    // Bloque D/E: destino de toda la compra. '' = principal (se omite).
+    const [locationId, setLocationId] = useState('');
+    const locationsQuery = useStockLocations();
+    const locations = useMemo(() => activeLocations(locationsQuery.data), [locationsQuery.data]);
+    const primaryLocation = locations.find((l) => l.is_primary);
+    const destination = locations.find((l) => l.id === locationId) ?? primaryLocation;
+    const destinationName = destination?.name ?? 'Local principal';
 
     // -- Restock lines (the "cart") --
     const [lines, setLines] = useState<RestockLine[]>([]);
@@ -265,8 +274,8 @@ export function ReponerClient() {
         onSuccess: (data) => {
             router.push(`/app/gestion/stock/compras/${data.id}`);
         },
-        onError: (err: any) => {
-            setGlobalError(err?.message ?? 'Error al guardar la reposición.');
+        onError: (err: unknown) => {
+            setGlobalError(stockApiErrorText(err, 'Error al guardar la reposición.'));
         },
     });
 
@@ -282,6 +291,8 @@ export function ReponerClient() {
             invoice_number: invoiceNumber.trim() || undefined,
             occurred_at: occurredAt,
             notes: notes.trim() || undefined,
+            // Nunca la columna virtual: sin ubicaciones o con la principal, se omite.
+            location_id: destination && !destination.is_primary ? destination.id : undefined,
             items: lines.map((l) => ({
                 product_id: l.product_id,
                 quantity: parseFloat(l.qty),
@@ -384,6 +395,28 @@ export function ReponerClient() {
                         />
                     </div>
                 </div>
+
+                {/* Destino (bloque E): visible solo con varias ubicaciones activas */}
+                {locations.length > 1 && (
+                    <div>
+                        <label htmlFor="location-select" className="block text-sm font-medium text-slate-700 mb-1">
+                            Ubicación de destino <span className="text-rose-500">*</span>
+                        </label>
+                        <select
+                            id="location-select"
+                            value={destination?.id ?? ''}
+                            onChange={(e) => setLocationId(e.target.value)}
+                            className="w-full rounded-xl border border-slate-300 text-sm px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-orange-400"
+                        >
+                            {locations.map((l) => (
+                                <option key={l.id} value={l.id}>
+                                    {l.is_primary ? `${l.name} (principal)` : l.name}
+                                </option>
+                            ))}
+                        </select>
+                        <p className="text-xs text-slate-500 mt-1">Dónde se recibe físicamente toda la compra.</p>
+                    </div>
+                )}
 
                 {/* Notes */}
                 <div>
@@ -656,6 +689,18 @@ export function ReponerClient() {
                             ) : lines.length > 0 ? (
                                 <span className="text-xs text-slate-400">Completá los costos para ver el total</span>
                             ) : null}
+                        </div>
+
+                        {/* Qué hace la compra con el stock (bloque E) */}
+                        <div className="rounded-xl border border-orange-200 bg-orange-50 p-3 text-xs text-orange-800 space-y-1" data-testid="purchase-stock-note">
+                            <p>
+                                Al registrar la compra, las unidades se suman al stock de <strong>{destinationName}</strong> y se
+                                registra el pago en la cuenta elegida.
+                            </p>
+                            <p>
+                                Si estas unidades ya se cargaron como entrada manual, no registres la compra: se sumarían dos
+                                veces. Vincular una factura posterior con una entrada ya cargada todavía no está disponible.
+                            </p>
                         </div>
 
                         {/* Global error */}

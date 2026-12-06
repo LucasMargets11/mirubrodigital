@@ -9,20 +9,27 @@
  */
 
 import type {
-  OfflinePaymentMethodCode,
   OfflineSalePaymentSnapshot,
   OfflineSaleQueueItem,
+  StoredOfflinePaymentMethodCode,
 } from './offline-sales-types';
+import {
+  PAYMENT_CLASSIFICATION_REQUIRED_MESSAGE,
+  requiresPaymentClassification,
+} from './offline-payment-classification';
 
-const PAYMENT_METHOD_LABELS: Record<OfflinePaymentMethodCode, string> = {
+const PAYMENT_METHOD_LABELS: Record<StoredOfflinePaymentMethodCode, string> = {
   cash: 'Efectivo',
   transfer: 'Transferencia',
-  card: 'Tarjeta',
+  debit: 'Débito',
+  credit: 'Crédito',
   other: 'Otro',
+  // Bloque TJ: pendiente antiguo, no se sabe si fue débito o crédito.
+  card: 'Tarjeta (sin clasificar)',
 };
 
 /** Label for a single payment method code. */
-export function paymentMethodLabel(method: OfflinePaymentMethodCode): string {
+export function paymentMethodLabel(method: StoredOfflinePaymentMethodCode): string {
   return PAYMENT_METHOD_LABELS[method] ?? 'Otro';
 }
 
@@ -53,6 +60,10 @@ export function describeOfflineSalePayments(
  * raw message or a generic "unknown error" copy.
  */
 export function describeOfflineSaleError(sale: OfflineSaleQueueItem): string | null {
+  // Bloque TJ: el 400 viejo de `card` no es un error genérico; tiene salida.
+  if (requiresPaymentClassification(sale)) {
+    return PAYMENT_CLASSIFICATION_REQUIRED_MESSAGE;
+  }
   if (sale.status !== 'failed' && sale.status !== 'conflict') {
     return null;
   }
@@ -62,24 +73,36 @@ export function describeOfflineSaleError(sale: OfflineSaleQueueItem): string | n
   }
 
   const raw = (sale.last_error ?? '').toLowerCase();
+  const needsReview = sale.status === 'failed' && sale.retryable === false;
+  // Bloque TJ.2: un rechazo no reintentable no se reenvía solo. La venta se
+  // conserva tal como se capturó (clave, renglones, precios y pagos) hasta que
+  // alguien la revise; no se inventa la causa ni una resolución.
+  const withReview = (text: string) =>
+    needsReview
+      ? `${text} Requiere revisión: la venta se conserva sin cambios y no se reenvía sola.`
+      : text;
 
+  // «caja» antes que «sesión»: «Necesitás abrir una sesión de caja…» es caja
+  // cerrada, no una sesión POS vencida.
+  if (raw.includes('caja')) {
+    return withReview('La caja está cerrada. Abrí una caja para registrar la venta.');
+  }
   if (raw.includes('autoriz') || raw.includes('sesión') || raw.includes('sesion')) {
-    return 'Sesión no autorizada. Volvé a iniciar sesión en el POS.';
+    return withReview('Sesión no autorizada. Volvé a iniciar sesión en el POS.');
   }
   if (raw.includes('stock')) {
-    return 'Stock insuficiente para uno o más productos.';
+    return withReview('Stock insuficiente para uno o más productos.');
   }
-  if (raw.includes('caja')) {
-    return 'La caja está cerrada. Abrí una caja para registrar la venta.';
-  }
+  // Solo una falla reintentable puede prometer reintento automático.
   if (
-    raw.includes('red') ||
-    raw.includes('conexión') ||
-    raw.includes('conexion') ||
-    raw.includes('network')
+    !needsReview &&
+    (raw.includes('red') ||
+      raw.includes('conexión') ||
+      raw.includes('conexion') ||
+      raw.includes('network'))
   ) {
     return 'Error de red al sincronizar. Se reintentará automáticamente.';
   }
 
-  return sale.last_error || 'Error desconocido al sincronizar.';
+  return withReview(sale.last_error || 'Error desconocido al sincronizar.');
 }

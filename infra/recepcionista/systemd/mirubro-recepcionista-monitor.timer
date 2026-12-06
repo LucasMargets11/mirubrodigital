@@ -1,0 +1,11 @@
+# PROD-13F — Monitor cada 5 min (lo funcional de Mi Rubro, cada 15 min).
+[Unit]
+Description=Mi Rubro Recepcionista: monitor cada 5 min (PROD-13F)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

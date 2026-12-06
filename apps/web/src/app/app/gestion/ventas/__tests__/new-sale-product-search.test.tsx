@@ -81,6 +81,16 @@ let mockUseProductsReturn: {
 
 vi.mock('@/features/gestion/hooks', () => ({
     useProducts: () => mockUseProductsReturn,
+    useSaleRulesQuery: () => ({
+        data: {
+            require_customer_for_sales: false,
+            allow_sell_without_stock: false,
+            allow_negative_price_or_discount: false,
+            block_sales_if_no_open_cash_session: false,
+        },
+        isError: false,
+        isLoading: false,
+    }),
     useCommercialSettingsQuery: () => ({
         data: {
             require_customer_for_sales: false,

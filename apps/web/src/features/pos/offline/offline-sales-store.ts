@@ -9,7 +9,12 @@
  * This layer only stores pending sales locally. It NEVER contacts the backend.
  */
 
-import type { OfflineSaleQueueItem, OfflineSaleStatus } from './offline-sales-types';
+import type {
+  CardPaymentClassification,
+  OfflineSaleQueueItem,
+  OfflineSaleStatus,
+} from './offline-sales-types';
+import { classifyLegacyCardPayment } from './offline-payment-classification';
 
 const DB_NAME = 'mirubro-pos-offline-sales';
 const DB_VERSION = 1;
@@ -26,6 +31,17 @@ export interface OfflineSalesStorage {
   remove(localId: string): Promise<void>;
   /** Counts sales, optionally filtered by status. */
   count(status?: OfflineSaleStatus): Promise<number>;
+  /**
+   * Bloque TJ.1: lectura-modificación-escritura atómica de una venta. `fn`
+   * recibe la versión guardada (o undefined) y devuelve la nueva, o null para no
+   * escribir. En IndexedDB corre en una sola transacción `readwrite`, que el
+   * navegador serializa entre pestañas: dos sincronizadores no pueden tomar la
+   * misma venta a la vez. Devuelve lo escrito, o null si no se escribió.
+   */
+  update(
+    localId: string,
+    fn: (current: OfflineSaleQueueItem | undefined) => OfflineSaleQueueItem | null,
+  ): Promise<OfflineSaleQueueItem | null>;
 }
 
 // ── Native IndexedDB adapter ────────────────────────────────────────────────
@@ -34,9 +50,9 @@ function isIndexedDbAvailable(): boolean {
   return typeof indexedDB !== 'undefined';
 }
 
-function openDb(): Promise<IDBDatabase> {
+function openDb(name: string = DB_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    const request = indexedDB.open(name, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_SALES)) {
@@ -69,9 +85,12 @@ function sortNewestFirst(items: OfflineSaleQueueItem[]): OfflineSaleQueueItem[] 
   return [...items].sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
-class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
+export class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
+  /** `dbName` solo cambia en pruebas de navegador, para no tocar la cola real. */
+  constructor(private readonly dbName: string = DB_NAME) {}
+
   async list(): Promise<OfflineSaleQueueItem[]> {
-    const db = await openDb();
+    const db = await openDb(this.dbName);
     try {
       const tx = db.transaction(STORE_SALES, 'readonly');
       const items = await requestToPromise<OfflineSaleQueueItem[]>(
@@ -84,7 +103,7 @@ class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
   }
 
   async add(item: OfflineSaleQueueItem): Promise<void> {
-    const db = await openDb();
+    const db = await openDb(this.dbName);
     try {
       const tx = db.transaction(STORE_SALES, 'readwrite');
       tx.objectStore(STORE_SALES).add(item);
@@ -95,7 +114,7 @@ class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
   }
 
   async put(item: OfflineSaleQueueItem): Promise<void> {
-    const db = await openDb();
+    const db = await openDb(this.dbName);
     try {
       const tx = db.transaction(STORE_SALES, 'readwrite');
       tx.objectStore(STORE_SALES).put(item);
@@ -106,7 +125,7 @@ class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
   }
 
   async remove(localId: string): Promise<void> {
-    const db = await openDb();
+    const db = await openDb(this.dbName);
     try {
       const tx = db.transaction(STORE_SALES, 'readwrite');
       tx.objectStore(STORE_SALES).delete(localId);
@@ -119,6 +138,32 @@ class IndexedDbOfflineSalesStorage implements OfflineSalesStorage {
   async count(status?: OfflineSaleStatus): Promise<number> {
     const items = await this.list();
     return status ? items.filter((i) => i.status === status).length : items.length;
+  }
+
+  async update(
+    localId: string,
+    fn: (current: OfflineSaleQueueItem | undefined) => OfflineSaleQueueItem | null,
+  ): Promise<OfflineSaleQueueItem | null> {
+    const db = await openDb(this.dbName);
+    try {
+      const tx = db.transaction(STORE_SALES, 'readwrite');
+      const store = tx.objectStore(STORE_SALES);
+      let written: OfflineSaleQueueItem | null = null;
+      // Leer y escribir dentro de la misma transacción, sin esperar promesas
+      // ajenas a IndexedDB en el medio (eso la cerraría).
+      const getRequest = store.get(localId) as IDBRequest<OfflineSaleQueueItem | undefined>;
+      getRequest.onsuccess = () => {
+        const next = fn(getRequest.result);
+        if (next) {
+          written = next;
+          store.put(next);
+        }
+      };
+      await promisifyTx(tx);
+      return written;
+    } finally {
+      db.close();
+    }
   }
 }
 
@@ -154,6 +199,18 @@ export class InMemoryOfflineSalesStorage implements OfflineSalesStorage {
   async count(status?: OfflineSaleStatus): Promise<number> {
     const all = Array.from(this.items.values());
     return status ? all.filter((i) => i.status === status).length : all.length;
+  }
+
+  async update(
+    localId: string,
+    fn: (current: OfflineSaleQueueItem | undefined) => OfflineSaleQueueItem | null,
+  ): Promise<OfflineSaleQueueItem | null> {
+    // Síncrono entre la lectura y la escritura: atómico dentro del proceso.
+    const current = this.items.get(localId);
+    const next = fn(current ? JSON.parse(JSON.stringify(current)) : undefined);
+    if (!next) return null;
+    this.items.set(localId, JSON.parse(JSON.stringify(next)));
+    return JSON.parse(JSON.stringify(next));
   }
 }
 
@@ -212,58 +269,31 @@ export function countOfflineSales(
 }
 
 /**
- * Removes only `synced` sales from the local queue. These already exist in the
- * backend (confirmed by the sync engine via `server_id`), so dropping them from
- * IndexedDB is safe and purely a local cleanup — no data is lost server-side.
+ * Bloque TJ.2: la única limpieza de la cola. Quita **solo** ventas `synced`:
+ * el motor las marca así únicamente cuando el servidor confirmó la venta
+ * (201, o 200 `duplicate` de un contenido equivalente) y guarda su `server_id`.
  *
- * `pending`, `failed` and `conflict` sales are NEVER touched: they still need
- * to be synced, retried or reviewed by the operator.
+ * Todo lo demás se conserva, porque puede ser un cobro ya hecho que el
+ * servidor todavía no registró: `pending`, `syncing`, `failed` (reintentable o
+ * no), `conflict`, «Tarjeta» sin clasificar y cualquier estado antiguo o
+ * desconocido. Antes de TJ.2, «Limpiar historial» también borraba `failed`, y
+ * con eso una venta rechazada (p. ej. por suma de pagos) perdía su única copia.
  *
  * Returns the number of sales removed.
  */
+export function isClearableHistorySale(sale: OfflineSaleQueueItem): boolean {
+  return sale.status === 'synced';
+}
+
 export async function clearSyncedOfflineSales(
   storage: OfflineSalesStorage = getOfflineSalesStorage(),
 ): Promise<number> {
   const all = await storage.list();
-  const synced = all.filter((s) => s.status === 'synced');
+  const synced = all.filter(isClearableHistorySale);
   for (const sale of synced) {
     await storage.remove(sale.local_id);
   }
   return synced.length;
-}
-
-/** Statuses removed by {@link clearResolvedAndErroredOfflineSales}. */
-const CLEARABLE_HISTORY_STATUSES: ReadonlySet<OfflineSaleStatus> = new Set([
-  'synced',
-  'failed',
-  'conflict',
-]);
-
-/**
- * "Limpiar historial" (PR-OFF-11). Clears the panel of every sale that no
- * longer needs to be sent: `synced` (already on the server), `failed` and
- * `conflict` (terminal local states the operator wants gone). These are removed
- * from IndexedDB locally.
- *
- * `pending` and `syncing` sales are NEVER removed: they still represent sales
- * that must reach the backend, so dropping them would lose money. Only states
- * in {@link CLEARABLE_HISTORY_STATUSES} are cleared.
- *
- * For this offline MVP, deleting local `failed`/`conflict` sales is an accepted
- * tradeoff: the operator explicitly asked to clear errors, and these are local
- * copies that were never accepted by the server.
- *
- * Returns the number of sales removed.
- */
-export async function clearResolvedAndErroredOfflineSales(
-  storage: OfflineSalesStorage = getOfflineSalesStorage(),
-): Promise<number> {
-  const all = await storage.list();
-  const clearable = all.filter((s) => CLEARABLE_HISTORY_STATUSES.has(s.status));
-  for (const sale of clearable) {
-    await storage.remove(sale.local_id);
-  }
-  return clearable.length;
 }
 
 /**
@@ -303,4 +333,23 @@ export async function resetRetryableFailedOfflineSales(
     });
   }
   return retryableFailed.length;
+}
+
+/**
+ * Bloque TJ: el operador elige Débito o Crédito para un pendiente antiguo
+ * `card`. Reemplaza solo el medio (misma clave, renglones e importes), deja la
+ * venta `pending` y la persiste. Ver offline-payment-classification.ts.
+ */
+export async function classifyOfflineSalePayment(
+  localId: string,
+  method: CardPaymentClassification,
+  storage: OfflineSalesStorage = getOfflineSalesStorage(),
+  now: string = new Date().toISOString(),
+): Promise<OfflineSaleQueueItem> {
+  const all = await storage.list();
+  const item = all.find((s) => s.local_id === localId);
+  if (!item) throw new Error('No encontramos la venta offline.');
+  const classified = classifyLegacyCardPayment(item, method, now);
+  await storage.put(classified);
+  return classified;
 }

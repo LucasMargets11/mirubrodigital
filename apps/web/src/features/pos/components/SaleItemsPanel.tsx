@@ -14,6 +14,7 @@
 import { formatCurrency } from '@/features/cash/utils';
 import type { PosProduct } from '@/types/pos-cash';
 import { SaleItemRow } from './SaleItemRow';
+import { formatPosQuantity } from '../pos-quantity';
 
 export interface CartItem {
   product: PosProduct;
@@ -26,6 +27,8 @@ interface SaleItemsPanelProps {
   onChangeQty: (productId: string, delta: number) => void;
   onSetQty: (productId: string, qty: number) => void;
   onRemove: (productId: string) => void;
+  /** Renglón con edición de cantidad abierta (bloquea el cobro). */
+  onEditingChange?: (productId: string, editing: boolean) => void;
   subtotal: number;
   itemCount: number;
   disabled?: boolean;
@@ -36,6 +39,7 @@ export function SaleItemsPanel({
   onChangeQty,
   onSetQty,
   onRemove,
+  onEditingChange,
   subtotal,
   itemCount,
   disabled,
@@ -58,7 +62,7 @@ export function SaleItemsPanel({
     <section aria-label="Productos en la venta">
       <ul
         className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white"
-        aria-label={`${itemCount} producto${itemCount !== 1 ? 's' : ''} en la venta`}
+        aria-label={`${items.length} producto${items.length !== 1 ? 's' : ''} en la venta`}
       >
         {items.map((item) => (
           <SaleItemRow
@@ -68,6 +72,7 @@ export function SaleItemsPanel({
             onChangeQty={(delta) => onChangeQty(item.product.id, delta)}
             onSetQty={(qty) => onSetQty(item.product.id, qty)}
             onRemove={() => onRemove(item.product.id)}
+            onEditingChange={(editing) => onEditingChange?.(item.product.id, editing)}
             disabled={disabled}
           />
         ))}
@@ -77,7 +82,7 @@ export function SaleItemsPanel({
       <dl className="mt-3 flex items-center justify-between px-1 text-sm">
         <div className="flex gap-1">
           <dt className="text-slate-500">
-            {itemCount} {itemCount === 1 ? 'ítem' : 'ítems'}
+            {formatPosQuantity(itemCount)} {itemCount === 1 ? 'ítem' : 'ítems'}
           </dt>
         </div>
         <div className="flex items-baseline gap-2">

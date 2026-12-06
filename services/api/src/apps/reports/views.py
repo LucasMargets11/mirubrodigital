@@ -34,7 +34,8 @@ from rest_framework.views import APIView
 
 from apps.accounts.access import resolve_business_context, resolve_request_membership
 from apps.accounts.permissions import HasBusinessMembership, HasPermission, HasEntitlement
-from apps.cash.models import CashMovement, CashSession, Payment
+from apps.accounts.models import EmployeeProfile, Membership
+from apps.cash.models import CashMovement, CashRegister, CashSession, Payment
 from apps.inventory.models import ProductStock
 from apps.cash.services import compute_session_totals, get_session_sales_queryset
 from apps.sales.models import Sale, SaleItem
@@ -180,6 +181,48 @@ def _parse_list(value: Optional[str], allowed: Iterable[str]) -> List[str]:
 	return [item for item in parsed if item in allowed_set]
 
 
+def _parse_choice_list(params, key: str, allowed: Iterable[str]) -> List[str]:
+	"""Lista separada por comas que solo admite valores conocidos.
+
+	A diferencia de `_parse_list`, un valor desconocido no se descarta en
+	silencio: responde 400 con los valores aceptados. Un filtro de medio que se
+	ignora hace parecer filtrado un listado que no lo está (bloque PR).
+	"""
+	raw = params.get(key)
+	if not raw:
+		return []
+	allowed_list = list(allowed)
+	parsed = [item.strip() for item in raw.split(',') if item.strip()]
+	invalid = [item for item in parsed if item not in allowed_list]
+	if invalid:
+		raise ValidationError({
+			key: (
+				f"Valor no válido: {', '.join(invalid)}. "
+				f"Valores aceptados: {', '.join(allowed_list)}."
+			)
+		})
+	return parsed
+
+
+def _parse_sale_payment_methods(params) -> List[str]:
+	"""`payment_method` de los reportes por venta: el medio resumido de la venta.
+
+	`Sale.payment_method` solo distingue efectivo, tarjeta, transferencia y otro
+	(una venta dividida guarda el medio de mayor importe; billetera se guarda
+	como transferencia y cuenta corriente como otro). El medio de cada línea
+	(`method`: débito, crédito, billetera, cuenta corriente…) solo se filtra en
+	`/reports/payments/`; en estos reportes se rechaza para no ignorarlo.
+	"""
+	if params.get('method'):
+		raise ValidationError({
+			'method': (
+				'Este reporte filtra por el medio de la venta (payment_method). '
+				'El medio de cada pago se filtra en /reports/payments/.'
+			)
+		})
+	return _parse_choice_list(params, 'payment_method', Sale.PaymentMethod.values)
+
+
 def _parse_group_by(params) -> str:
 	value = (params.get('group_by') or 'day').lower()
 	if value not in {'day', 'week', 'month'}:
@@ -221,14 +264,119 @@ def _parse_products_ordering(raw_value: Optional[str]) -> str:
 	return ordering_map.get(value, '-total_amount')
 
 
-def _apply_sale_filters(queryset, statuses: List[str], payment_methods: List[str], user_id: Optional[UUID]):
+NO_REGISTER = 'none'
+
+
+@dataclass(frozen=True)
+class ActorFilters:
+	"""Filtros de caja y operador (bloque CJ).
+
+	- `register_id`: CashRegister (UUID) o `none` = sin caja física registrada.
+	- `user_id`: usuario de Gestión (`auth.User`, id entero).
+	- `employee_id`: empleado POS (`EmployeeProfile`, UUID).
+
+	Los ids de usuario y de empleado no son intercambiables; se piden en
+	parámetros distintos y no se combinan.
+	"""
+	register_id: Optional[object] = None
+	user_id: Optional[int] = None
+	employee_id: Optional[UUID] = None
+
+	@property
+	def no_register(self) -> bool:
+		return self.register_id == NO_REGISTER
+
+
+def _parse_actor_filters(params, business_ids) -> ActorFilters:
+	register_raw = (params.get('register_id') or '').strip()
+	user_raw = (params.get('user_id') or '').strip()
+	employee_raw = (params.get('employee_id') or '').strip()
+	if user_raw and employee_raw:
+		raise ValidationError({'employee_id': 'Filtrá por un usuario de Gestión o por un empleado del POS, no por ambos.'})
+
+	register_id = None
+	if register_raw:
+		if register_raw == NO_REGISTER:
+			register_id = NO_REGISTER
+		else:
+			register_id = _parse_uuid(register_raw)
+			if register_id is None or not CashRegister.objects.filter(pk=register_id, business__in=business_ids).exists():
+				raise ValidationError({'register_id': 'La caja no existe en este negocio.'})
+
+	user_id = None
+	if user_raw:
+		if not user_raw.isdigit():
+			raise ValidationError({'user_id': 'user_id debe ser el id numérico de un usuario de Gestión.'})
+		user_id = int(user_raw)
+		if not Membership.objects.filter(user_id=user_id, business__in=business_ids).exists():
+			raise ValidationError({'user_id': 'El usuario no pertenece a este negocio.'})
+
+	employee_id = None
+	if employee_raw:
+		employee_id = _parse_uuid(employee_raw)
+		if employee_id is None or not EmployeeProfile.objects.filter(
+			Q(business__in=business_ids) | Q(branch__in=business_ids), pk=employee_id,
+		).exists():
+			raise ValidationError({'employee_id': 'El empleado no pertenece a este negocio.'})
+
+	return ActorFilters(register_id=register_id, user_id=user_id, employee_id=employee_id)
+
+
+def _sale_actor_q(actor: ActorFilters, prefix: str = '') -> Q:
+	"""Ventas: caja de su sesión y quién la registró (`created_by` o `created_by_employee`)."""
+	q = Q()
+	if actor.no_register:
+		q &= Q(**{f'{prefix}cash_session__register__isnull': True})
+	elif actor.register_id:
+		q &= Q(**{f'{prefix}cash_session__register_id': actor.register_id})
+	if actor.user_id:
+		q &= Q(**{f'{prefix}created_by_id': actor.user_id})
+	if actor.employee_id:
+		q &= Q(**{f'{prefix}created_by_employee_id': actor.employee_id})
+	return q
+
+
+def _payment_actor_q(actor: ActorFilters) -> Q:
+	"""Líneas de pago: caja de la sesión del pago y la misma regla que `operator`
+	de ReportPaymentSerializer (usuario de Gestión o empleado POS de la venta en
+	la misma sesión)."""
+	q = Q()
+	if actor.no_register:
+		q &= Q(session__register__isnull=True)
+	elif actor.register_id:
+		q &= Q(session__register_id=actor.register_id)
+	if actor.user_id:
+		q &= Q(created_by_id=actor.user_id)
+	if actor.employee_id:
+		same_session = Q(session_id=F('sale__cash_session_id')) | Q(session__isnull=True, sale__cash_session__isnull=True)
+		q &= Q(
+			created_by__isnull=True,
+			sale__created_by__isnull=True,
+			sale__created_by_employee_id=actor.employee_id,
+		) & same_session
+	return q
+
+
+def _session_actor_q(actor: ActorFilters) -> Q:
+	"""Cierres: caja de la sesión y quién la abrió o la cerró."""
+	q = Q()
+	if actor.no_register:
+		q &= Q(register__isnull=True)
+	elif actor.register_id:
+		q &= Q(register_id=actor.register_id)
+	if actor.user_id:
+		q &= Q(opened_by_id=actor.user_id) | Q(closed_by_id=actor.user_id)
+	if actor.employee_id:
+		q &= Q(opened_by_employee_id=actor.employee_id) | Q(closed_by_employee_id=actor.employee_id)
+	return q
+
+
+def _apply_sale_filters(queryset, statuses: List[str], payment_methods: List[str], actor: ActorFilters):
 	if statuses:
 		queryset = queryset.filter(status__in=statuses)
 	if payment_methods:
 		queryset = queryset.filter(payment_method__in=payment_methods)
-	if user_id:
-		queryset = queryset.filter(created_by__id=user_id)
-	return queryset
+	return queryset.filter(_sale_actor_q(actor))
 
 
 def _apply_payment_sale_filters(queryset, statuses: List[str], payment_methods: List[str]):
@@ -290,15 +438,15 @@ class ReportSummaryView(APIView):
 		date_range = _parse_date_range(request.query_params, tzinfo)
 		group_by = _parse_group_by(request.query_params)
 		statuses = _parse_statuses(request.query_params)
-		sale_payment_methods = _parse_list(request.query_params.get('payment_method'), Sale.PaymentMethod.values)
-		user_id = _parse_uuid(request.query_params.get('user_id'))
+		sale_payment_methods = _parse_sale_payment_methods(request.query_params)
+		actor = _parse_actor_filters(request.query_params, business_ids)
 
 		sale_queryset = Sale.objects.filter(
 			business__in=business_ids,
 			created_at__gte=date_range.start,
 			created_at__lte=date_range.end,
 		)
-		sale_queryset = _apply_sale_filters(sale_queryset, statuses, sale_payment_methods, user_id)
+		sale_queryset = _apply_sale_filters(sale_queryset, statuses, sale_payment_methods, actor)
 
 		aggregates = sale_queryset.aggregate(
 			gross=Coalesce(Sum('subtotal'), Decimal('0')),
@@ -323,8 +471,7 @@ class ReportSummaryView(APIView):
 			items_queryset = items_queryset.filter(sale__status__in=statuses)
 		if sale_payment_methods:
 			items_queryset = items_queryset.filter(sale__payment_method__in=sale_payment_methods)
-		if user_id:
-			items_queryset = items_queryset.filter(sale__created_by__id=user_id)
+		items_queryset = items_queryset.filter(_sale_actor_q(actor, 'sale__'))
 		units_sold = items_queryset.aggregate(total=Coalesce(Sum('quantity'), Decimal('0')))['total'] or Decimal('0')
 
 		cancellations_count = Sale.objects.filter(
@@ -369,8 +516,7 @@ class ReportSummaryView(APIView):
 			created_at__lte=date_range.end,
 		)
 		payment_queryset = _apply_payment_sale_filters(payment_queryset, statuses, sale_payment_methods)
-		if user_id:
-			payment_queryset = payment_queryset.filter(created_by__id=user_id)
+		payment_queryset = payment_queryset.filter(_payment_actor_q(actor))
 
 		breakdown_rows = (
 			payment_queryset.values('method')
@@ -446,8 +592,8 @@ class ReportSalesListView(generics.ListAPIView):
 		tzinfo = _resolve_timezone(business)
 		date_range = _parse_date_range(self.request.query_params, tzinfo)
 		statuses = _parse_statuses(self.request.query_params)
-		payment_methods = _parse_list(self.request.query_params.get('payment_method'), Sale.PaymentMethod.values)
-		user_id = _parse_uuid(self.request.query_params.get('user_id'))
+		payment_methods = _parse_sale_payment_methods(self.request.query_params)
+		actor = _parse_actor_filters(self.request.query_params, business_ids)
 		search = (self.request.query_params.get('q') or '').strip()
 
 		queryset = (
@@ -456,7 +602,7 @@ class ReportSalesListView(generics.ListAPIView):
 			.prefetch_related('payments')
 			.annotate(items_count=Count('items'))
 		)
-		queryset = _apply_sale_filters(queryset, statuses, payment_methods, user_id)
+		queryset = _apply_sale_filters(queryset, statuses, payment_methods, actor)
 		queryset = _apply_sales_search(queryset, search)
 		queryset = _annotate_payments_total(queryset)
 		return queryset.order_by('-created_at', '-number')
@@ -490,10 +636,9 @@ class PaymentsReportView(APIView):
 		tzinfo = _resolve_timezone(business)
 		date_range = _parse_date_range(request.query_params, tzinfo)
 		statuses = _parse_statuses(request.query_params)
-		sale_payment_methods = _parse_list(request.query_params.get('payment_method'), Sale.PaymentMethod.values)
-		payment_methods = _parse_list(request.query_params.get('method'), Payment.Method.values)
-		user_id = _parse_uuid(request.query_params.get('user_id'))
-		register_id = _parse_uuid(request.query_params.get('register_id'))
+		sale_payment_methods = _parse_choice_list(request.query_params, 'payment_method', Sale.PaymentMethod.values)
+		payment_methods = _parse_choice_list(request.query_params, 'method', Payment.Method.values)
+		actor = _parse_actor_filters(request.query_params, business_ids)
 		sale_id = _parse_uuid(request.query_params.get('sale_id'))
 		search = (request.query_params.get('q') or '').strip()
 
@@ -501,14 +646,19 @@ class PaymentsReportView(APIView):
 			business__in=business_ids,
 			created_at__gte=date_range.start,
 			created_at__lte=date_range.end,
-		).select_related('sale', 'sale__customer', 'session__register', 'created_by')
+		).select_related(
+			'sale',
+			'sale__customer',
+			'sale__created_by_employee',
+			'session__register',
+			'session__terminal',
+			'session__opened_by',
+			'created_by',
+		)
 		queryset = _apply_payment_sale_filters(queryset, statuses, sale_payment_methods)
 		if payment_methods:
 			queryset = queryset.filter(method__in=payment_methods)
-		if user_id:
-			queryset = queryset.filter(created_by__id=user_id)
-		if register_id:
-			queryset = queryset.filter(session__register_id=register_id)
+		queryset = queryset.filter(_payment_actor_q(actor))
 		if sale_id:
 			queryset = queryset.filter(sale_id=sale_id)
 		if search:
@@ -571,8 +721,7 @@ class CashClosureListView(generics.ListAPIView):
 		business = getattr(self.request, 'business')
 		tzinfo = _resolve_timezone(business)
 		date_range = _parse_date_range(self.request.query_params, tzinfo)
-		register_id = _parse_uuid(self.request.query_params.get('register_id'))
-		user_id = _parse_uuid(self.request.query_params.get('user_id'))
+		actor = _parse_actor_filters(self.request.query_params, [business.id])
 		status_param = (self.request.query_params.get('status') or 'closed').lower()
 		if status_param not in {'open', 'closed', 'all', ''}:
 			raise ValidationError('status debe ser open, closed o all.')
@@ -590,23 +739,26 @@ class CashClosureListView(generics.ListAPIView):
 			opened_at__lte=date_range.end,
 		)
 
-		base_queryset = CashSession.objects.filter(business=business).select_related('register', 'opened_by', 'closed_by')
+		base_queryset = CashSession.objects.filter(business=business).select_related(
+			'register', 'opened_by', 'closed_by', 'closed_by_employee',
+		)
 		if status_param == 'open':
 			queryset = base_queryset.filter(open_q)
 		elif status_param == 'closed' or status_param == '':
 			queryset = base_queryset.filter(closed_q)
 		else:
 			queryset = base_queryset.filter(open_q | closed_q)
-		if register_id:
-			queryset = queryset.filter(register_id=register_id)
-		if user_id:
-			queryset = queryset.filter(Q(closed_by__id=user_id) | Q(opened_by__id=user_id))
+		queryset = queryset.filter(_session_actor_q(actor))
 		if search_query:
 			queryset = queryset.filter(
 				Q(register__name__icontains=search_query)
-				| Q(opened_by__name__icontains=search_query)
+				| Q(opened_by__first_name__icontains=search_query)
+				| Q(opened_by__last_name__icontains=search_query)
+				| Q(opened_by__email__icontains=search_query)
 				| Q(opened_by_name__icontains=search_query)
-				| Q(closed_by__name__icontains=search_query)
+				| Q(closed_by__first_name__icontains=search_query)
+				| Q(closed_by__last_name__icontains=search_query)
+				| Q(closed_by__email__icontains=search_query)
 			)
 		return queryset.annotate(report_sort_timestamp=Coalesce('closed_at', 'opened_at')).order_by('-report_sort_timestamp', '-opened_at')
 
@@ -619,17 +771,22 @@ class CashClosureDetailView(APIView):
 	def get(self, request, pk: str):
 		business = getattr(request, 'business')
 		session = get_object_or_404(
-			CashSession.objects.select_related('register', 'opened_by', 'closed_by'),
+			CashSession.objects.select_related('register', 'opened_by', 'closed_by', 'closed_by_employee'),
 			pk=pk,
 			business=business,
 		)
 		serializer = CashClosureListSerializer(session)
 		totals = compute_session_totals(session)
+		# Desglose recalculado con la fórmula vigente: sus términos suman
+		# expected_cash. Solo entran los movimientos manuales en efectivo; los de
+		# otros medios siguen en `movements`. En un cierre guardado, el esperado
+		# histórico es `expected_cash` del serializer (expected_cash_total), que
+		# no se reescribe.
 		expected_breakdown = {
 			'saldo_inicial': _format_money(session.opening_cash_amount or Decimal('0')),
 			'cash_sales_total': _format_money(totals['cash_payments_total']),
-			'movements_in_total': _format_money(totals['movements_in_total']),
-			'movements_out_total': _format_money(totals['movements_out_total']),
+			'cash_movements_in_total': _format_money(totals['movements_cash_in_total']),
+			'cash_movements_out_total': _format_money(totals['movements_cash_out_total']),
 			'expected_cash': _format_money(totals['cash_expected_total']),
 		}
 		movements_qs = session.movements.select_related('created_by').order_by('-created_at')
@@ -690,87 +847,6 @@ class CashClosureDetailView(APIView):
 		return Response(payload)
 
 
-class PaymentsReportView(APIView):
-	permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
-	required_entitlement = 'gestion.reports'
-	required_permission = 'view_reports'
-
-	def get(self, request):
-		business = getattr(request, 'business')
-		business_ids = _resolve_report_business_ids(request)
-		tzinfo = _resolve_timezone(business)
-		date_range = _parse_date_range(request.query_params, tzinfo)
-		statuses = _parse_statuses(request.query_params)
-		sale_payment_methods = _parse_list(request.query_params.get('payment_method'), Sale.PaymentMethod.values)
-		user_id = _parse_uuid(request.query_params.get('user_id'))
-		metric = (request.query_params.get('metric') or 'amount').lower()
-		if metric not in {'amount', 'units'}:
-			raise ValidationError('metric debe ser amount o units.')
-		limit = _parse_limit(request.query_params.get('limit'), default=10, max_value=25)
-
-		items_queryset = (
-			SaleItem.objects.filter(
-				sale__business__in=business_ids,
-				sale__created_at__gte=date_range.start,
-				sale__created_at__lte=date_range.end,
-			)
-		)
-		if statuses:
-			items_queryset = items_queryset.filter(sale__status__in=statuses)
-		if sale_payment_methods:
-			items_queryset = items_queryset.filter(sale__payment_method__in=sale_payment_methods)
-		if user_id:
-			items_queryset = items_queryset.filter(sale__created_by__id=user_id)
-
-		totals = items_queryset.aggregate(
-			total_amount=Coalesce(Sum('line_total'), Decimal('0')),
-			total_units=Coalesce(Sum('quantity'), Decimal('0')),
-		)
-		total_amount = totals['total_amount'] or Decimal('0')
-		total_units = totals['total_units'] or Decimal('0')
-		denominator = total_amount if metric == 'amount' else total_units
-
-		ordering = '-total_amount' if metric == 'amount' else '-total_quantity'
-		aggregated_rows = (
-			items_queryset.values('product_id', 'product_name_snapshot')
-			.annotate(
-				total_quantity=Coalesce(Sum('quantity'), Decimal('0')),
-				total_amount=Coalesce(Sum('line_total'), Decimal('0')),
-			)
-			.order_by(ordering, '-total_amount', 'product_name_snapshot')[:limit]
-		)
-
-		items: List[Dict[str, object]] = []
-		for row in aggregated_rows:
-			amount_value = row.get('total_amount') or Decimal('0')
-			units_value = row.get('total_quantity') or Decimal('0')
-			numerator = amount_value if metric == 'amount' else units_value
-			share_value = Decimal('0')
-			if denominator > 0 and numerator > 0:
-				share_value = numerator / denominator * Decimal('100')
-			product_id = row.get('product_id')
-			items.append(
-				{
-					'product_id': str(product_id) if product_id else None,
-					'name': row.get('product_name_snapshot') or 'Producto',
-					'units': _format_decimal(units_value),
-					'amount_total': _format_money(amount_value),
-					'share_pct': _format_percentage(share_value),
-				}
-			)
-
-		return Response(
-			{
-				'range': {
-					'from': date_range.start_local.date().isoformat(),
-					'to': date_range.end_local.date().isoformat(),
-				},
-				'metric': metric,
-				'items': items,
-			}
-		)
-
-
 class ReportProductsView(APIView):
 	permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
 	required_entitlement = 'gestion.reports'
@@ -782,8 +858,8 @@ class ReportProductsView(APIView):
 		tzinfo = _resolve_timezone(business)
 		date_range = _parse_date_range(request.query_params, tzinfo)
 		statuses = _parse_statuses(request.query_params)
-		sale_payment_methods = _parse_list(request.query_params.get('payment_method'), Sale.PaymentMethod.values)
-		user_id = _parse_uuid(request.query_params.get('user_id'))
+		sale_payment_methods = _parse_sale_payment_methods(request.query_params)
+		actor = _parse_actor_filters(request.query_params, business_ids)
 		ordering = _parse_products_ordering(request.query_params.get('ordering'))
 		search = (request.query_params.get('q') or '').strip()
 
@@ -799,8 +875,7 @@ class ReportProductsView(APIView):
 			items_queryset = items_queryset.filter(sale__status__in=statuses)
 		if sale_payment_methods:
 			items_queryset = items_queryset.filter(sale__payment_method__in=sale_payment_methods)
-		if user_id:
-			items_queryset = items_queryset.filter(sale__created_by__id=user_id)
+		items_queryset = items_queryset.filter(_sale_actor_q(actor, 'sale__'))
 		if search:
 			items_queryset = items_queryset.filter(
 				Q(product_name_snapshot__icontains=search) | Q(product__sku__icontains=search)
@@ -1008,3 +1083,57 @@ class TopProductsLeaderboardView(APIView):
 			'metric': metric,
 			'items': results,
 		})
+
+
+class ReportFilterOptionsView(APIView):
+	"""
+	GET /api/v1/reports/filter-options/
+
+	Opciones de los filtros «Caja» y «Operador» de los reportes (bloque CJ):
+	- `registers`: cajas físicas del alcance (activas e inactivas, para históricos);
+	- `users`: usuarios de Gestión con membresía en el alcance (`user_id`);
+	- `employees`: empleados del POS del alcance (`employee_id`).
+	Los ids de usuario y empleado son de modelos distintos y van en parámetros
+	distintos.
+	"""
+	permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
+	required_entitlement = 'gestion.reports'
+	required_permission = ('view_reports_sales', 'view_reports_products', 'view_reports_cash')
+
+	def get(self, request):
+		business_ids = _resolve_report_business_ids(request)
+		registers = CashRegister.objects.filter(business__in=business_ids).order_by('name')
+		memberships = (
+			Membership.objects.filter(business__in=business_ids)
+			.select_related('user')
+			.order_by('user__first_name', 'user__last_name', 'user__email')
+		)
+		users = {}
+		for membership in memberships:
+			user = membership.user
+			if user.pk in users:
+				continue
+			name = (user.get_full_name() or '').strip() or user.email or user.get_username()
+			users[user.pk] = {'id': str(user.pk), 'name': name}
+		employees = (
+			EmployeeProfile.objects.filter(Q(business__in=business_ids) | Q(branch__in=business_ids))
+			.distinct()
+			.order_by('first_name', 'last_name')
+		)
+		return Response(
+			{
+				'registers': [
+					{'id': str(r.id), 'name': r.name, 'is_active': r.is_active} for r in registers
+				],
+				'users': list(users.values()),
+				'employees': [
+					{
+						'id': str(e.id),
+						'name': (e.alias or f'{e.first_name} {e.last_name}').strip() or e.employee_code,
+						'code': e.employee_code,
+						'is_active': e.status == EmployeeProfile.Status.ACTIVE,
+					}
+					for e in employees
+				],
+			}
+		)

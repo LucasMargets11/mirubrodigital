@@ -8,6 +8,7 @@ import type {
     CustomerContactPreferences,
     CustomerContactPreferencesPayload,
     CustomerDelivery,
+    CustomerDataReviewDetail,
     CustomerDetail,
     CustomerFilters,
     CustomerNote,
@@ -128,6 +129,10 @@ export function updateCustomerReminder(
 
 // ── Preferencias de contacto (CUSTOMER 07D.1) ───────────────────────────────
 // Un solo recurso para todos los canales (GET/PATCH).
+
+export function getCustomerDataReview(customerId: string) {
+    return apiGet<CustomerDataReviewDetail>(`/api/v1/customers/${customerId}/data-review/`);
+}
 
 export function getCustomerContactPreferences(customerId: string) {
     return apiGet<CustomerContactPreferences>(`/api/v1/customers/${customerId}/contact-preferences/`);

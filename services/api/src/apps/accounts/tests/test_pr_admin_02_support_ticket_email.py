@@ -32,6 +32,7 @@ from apps.accounts.models import AccountProfile, Membership
 from apps.accounts.support_ticket import SupportTicket
 from apps.business.models import Business, Subscription
 from apps.notifications.services import render_email_template
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -227,7 +228,7 @@ class AdminTicketCreateNoEmailTest(TestCase):
         self.admin_user = _make_admin()
         self.business = _make_business("Biz Admin Test")
         self.api = APIClient()
-        self.api.force_authenticate(user=self.admin_user)
+        force_admin_authenticate(self.api, self.admin_user)
 
     @patch(_HELPER_TARGET)
     def test_admin_create_does_not_trigger_email(self, mock_helper):

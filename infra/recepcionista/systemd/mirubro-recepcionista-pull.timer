@@ -1,0 +1,11 @@
+# PROD-13F — EQUIPO EXTERNO: pull diario, después del backup de las 06:17 UTC.
+[Unit]
+Description=Mi Rubro Recepcionista: pull diario (PROD-13F)
+
+[Timer]
+OnCalendar=*-*-* 07:05:00 UTC
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

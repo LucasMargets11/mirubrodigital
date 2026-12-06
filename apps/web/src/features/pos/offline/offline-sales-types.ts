@@ -7,8 +7,35 @@
  * POST /api/v1/pos/sales/ so the future sync engine can submit it as-is.
  */
 
-/** Offline payment methods allowed by the snapshot (PR-OFF-02A static list). */
-export type OfflinePaymentMethodCode = 'cash' | 'transfer' | 'card' | 'other';
+/**
+ * Medios de pago de una venta offline NUEVA. Son valores canónicos de
+ * `cash.Payment.Method` en el servidor (bloque TJ: débito y crédito por
+ * separado). Billetera y cuenta corriente no se ofrecen offline.
+ */
+export type OfflinePaymentMethodCode = 'cash' | 'transfer' | 'debit' | 'credit' | 'other';
+
+/**
+ * Medio heredado: hasta el bloque TJ la venta offline guardaba «Tarjeta» como
+ * `card`, que el servidor nunca aceptó en las líneas de pago (400). La venta
+ * guardada no conserva nada que distinga débito de crédito, así que no se
+ * convierte sola: requiere que el operador elija el medio antes de sincronizar.
+ */
+export type LegacyOfflinePaymentMethodCode = 'card';
+
+/** Lo que puede haber en la cola local (ventas nuevas + pendientes antiguos). */
+export type StoredOfflinePaymentMethodCode =
+  | OfflinePaymentMethodCode
+  | LegacyOfflinePaymentMethodCode;
+
+/** Medios a los que se puede clasificar un pago heredado `card`. */
+export type CardPaymentClassification = 'debit' | 'credit';
+
+/** Registro local de la clasificación explícita de un pendiente `card`. */
+export interface OfflinePaymentClassification {
+  original_method: LegacyOfflinePaymentMethodCode;
+  classified_method: CardPaymentClassification;
+  classified_at: string;
+}
 
 export type OfflineSaleStatus =
   | 'pending'
@@ -29,7 +56,7 @@ export interface OfflineSalePayloadItem {
 
 /** Single payment in the offline sale payload. */
 export interface OfflineSalePayloadPayment {
-  method: OfflinePaymentMethodCode;
+  method: StoredOfflinePaymentMethodCode;
   /** Decimal string amount, e.g. "6500.00". */
   amount: string;
 }
@@ -56,7 +83,7 @@ export interface OfflineSaleTotals {
 
 /** Captured payment summary for display (local only). */
 export interface OfflineSalePaymentSnapshot {
-  method: OfflinePaymentMethodCode;
+  method: StoredOfflinePaymentMethodCode;
   amount: string;
 }
 
@@ -100,6 +127,25 @@ export interface OfflineSaleQueueItem {
   /** Provenance of the snapshot the sale was built from. */
   offline_snapshot_generated_at: string;
   offline_snapshot_saved_at: string;
+  /**
+   * Bloque TJ: presente solo si un pendiente antiguo `card` fue clasificado
+   * por el operador. Ausente en ventas nuevas y en pendientes sin clasificar.
+   */
+  payment_classification?: OfflinePaymentClassification;
+  /**
+   * Bloque TJ.1: quién está enviando la venta (`syncing`) y hasta cuándo. Una
+   * venta `syncing` con el plazo vencido se considera abandonada (app cerrada
+   * a mitad del envío) y otro sincronizador puede retomarla con la misma clave
+   * y el mismo contenido. Ausente fuera de `syncing` y en registros anteriores.
+   */
+  sync_lease?: OfflineSyncLease;
+}
+
+export interface OfflineSyncLease {
+  /** Identificador de la pestaña/sincronizador que tomó la venta. */
+  owner: string;
+  /** ISO: hasta cuándo vale la toma; se renueva mientras el envío sigue vivo. */
+  until: string;
 }
 
 /**

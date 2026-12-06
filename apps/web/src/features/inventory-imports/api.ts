@@ -1,6 +1,6 @@
 import { apiGet, apiPost } from '@/lib/api/client';
 
-import type { InventoryImportJob, InventoryImportPreviewResponse } from './types';
+import type { InventoryImportAvailability, InventoryImportJob, InventoryImportPreviewResponse } from './types';
 
 export function uploadInventoryImport(file: File) {
     const formData = new FormData();
@@ -18,4 +18,8 @@ export function applyInventoryImport(importId: string) {
 
 export function getInventoryImport(importId: string) {
     return apiGet<InventoryImportJob>(`/api/v1/inventory/imports/${importId}/`);
+}
+
+export function getInventoryImportAvailability() {
+    return apiGet<InventoryImportAvailability>('/api/v1/inventory/imports/availability/');
 }

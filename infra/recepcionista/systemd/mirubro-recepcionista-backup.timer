@@ -1,0 +1,12 @@
+# PROD-13F — Backup local cada 6 h (RPO ≤ 6 h). Persistent: si el servidor
+# estuvo apagado a la hora prevista, corre al arrancar.
+[Unit]
+Description=Mi Rubro Recepcionista: backup cada 6 h (PROD-13F)
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:17:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
