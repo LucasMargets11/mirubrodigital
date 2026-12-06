@@ -22,6 +22,7 @@ export default async function OperacionCajaLayout({ children }: LayoutProps) {
     const featureEnabled = resolvedSession.features?.cash !== false;
     const canView = resolvedSession.permissions?.view_cash ?? false;
     const canManage = resolvedSession.permissions?.manage_cash ?? false;
+    const canAdminRegisters = resolvedSession.permissions?.manage_settings ?? false;
 
     if (!featureEnabled) {
         return (
@@ -51,6 +52,7 @@ export default async function OperacionCajaLayout({ children }: LayoutProps) {
                 { href: '/app/operacion/caja/cierre', label: 'Cierre' },
             ]
             : []),
+        ...(canAdminRegisters ? [{ href: '/app/operacion/caja/cajas', label: 'Cajas' }] : []),
     ];
 
     return (

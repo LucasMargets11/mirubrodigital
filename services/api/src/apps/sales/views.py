@@ -17,12 +17,31 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import HasBusinessMembership, HasPermission
 from apps.cash.models import Payment, CashSession, CashMovement
-from apps.inventory.services import INSUFFICIENT_STOCK_MESSAGE, reserve_stock, release_stock, register_stock_movement, ensure_stock_record, lock_stock_records
+from apps.inventory.services import (
+    INSUFFICIENT_STOCK_MESSAGE,
+    available_stock_quantity,
+    ensure_stock_record,
+    lock_stock_records,
+    register_stock_movement,
+    release_stock,
+    reserve_stock,
+    sellable_stock_quantity,
+    stock_shortage_message,
+    stock_shortage_payload,
+)
 from apps.inventory.models import StockMovement
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from apps.catalog.sellability import (
+    ORDER_PRICE_NEEDS_REVIEW,
+    PRODUCT_NOT_SELLABLE,
+    parse_accepted_item_ids,
+    product_not_sellable_reason,
+    zero_price_line_needs_review,
+)
+
 from .models import Sale, SaleItem, Order, OrderItem, OrderHistory, OrderPayment
 from .serializers import (
 	SaleCancelSerializer,
@@ -273,10 +292,55 @@ class _OrderTransitionRejected(Exception):
 class _OrderDeliveryStockShortage(Exception):
     """Un renglón de la entrega no pudo descontar stock; la entrega se revierte completa."""
 
-    def __init__(self, item):
+    def __init__(self, item, *, detail=None):
         super().__init__(item.name_snapshot)
         self.item_id = item.pk
         self.item_name = item.name_snapshot
+        # Datos del saldo bloqueado (stock_shortage_payload) cuando el rechazo
+        # sale de la verificación de disponibilidad.
+        self.detail = detail or {}
+
+
+class _OrderReservationShortage(Exception):
+    """Una reserva nueva supera lo disponible; la confirmación se revierte completa."""
+
+    def __init__(self, *, message, detail):
+        super().__init__(message)
+        self.message = message
+        self.detail = detail
+
+
+class _OrderPriceNeedsReview(Exception):
+    """Renglones en 0 heredados de un precio pendiente: el borrador necesita revisión."""
+
+    def __init__(self, item_ids):
+        super().__init__(','.join(item_ids))
+        self.item_ids = item_ids
+
+
+class _OrderProductNotSellable(Exception):
+    """IMP-1: un borrador se confirma solo con productos vendibles hoy."""
+
+    def __init__(self, *, product, reason):
+        super().__init__(reason)
+        self.product_id = str(product.pk)
+        self.reason = reason
+
+
+def _quantities_by_product(items, quantity_of):
+    """{product_id: (product, primer renglón, suma)} para renglones con producto.
+
+    Varias líneas del mismo producto comparten un único saldo: se evalúan
+    juntas contra el disponible bloqueado.
+    """
+    grouped = {}
+    for item in items:
+        if item.product is None:
+            continue
+        key = str(item.product_id)
+        product, first_item, total = grouped.get(key, (item.product, item, Decimal('0')))
+        grouped[key] = (product, first_item, total + Decimal(quantity_of(item)))
+    return grouped
 
 
 # Transiciones de sales.Order por acción (PR3.3). CANCELLED y DELIVERED son
@@ -337,10 +401,64 @@ class OrderViewSet(viewsets.ModelViewSet):
                     raise _OrderTransitionRejected('Solo pedidos en borrador o pendientes se pueden confirmar')
 
                 items = list(order.items.select_related('product'))
+                # IMP-1: confirmar es el momento en que el borrador se vuelve
+                # compromiso (reserva stock). Se revalida que cada producto
+                # siga siendo vendible: un borrador anterior con un producto
+                # que hoy está inactivo o con precio pendiente no se confirma.
+                # Lo ya confirmado (entregar, cobrar, cancelar) no se revalida.
+                for item in items:
+                    if item.product is not None:
+                        reason = product_not_sellable_reason(item.product)
+                        if reason:
+                            raise _OrderProductNotSellable(product=item.product, reason=reason)
+                # Un renglón en 0 que heredó el 0 de un precio pendiente no es
+                # un precio acordado: se informa para revisión, sin reemplazarlo.
+                # Solo pasa si el usuario lo acepta explícitamente.
+                accepted = parse_accepted_item_ids(getattr(request, 'data', {}).get('accept_zero_price_item_ids'))
+                needs_review = [
+                    str(item.pk) for item in items
+                    if zero_price_line_needs_review(item.product, item.unit_price, item.created_at)
+                ]
+                not_accepted = [item_id for item_id in needs_review if item_id not in accepted]
+                if not_accepted:
+                    raise _OrderPriceNeedsReview(not_accepted)
+                accepted_zero = [item_id for item_id in needs_review if item_id in accepted]
                 lock_stock_records(order.business, [(item.product, None) for item in items if item.product is not None])
 
+                # Toda reserva nueva exige disponible (físico − reservado) en
+                # el saldo bloqueado, aun con allow_sell_without_stock: una
+                # reserva sin respaldo no protege nada. Un renglón que ya
+                # tuviera reserva (datos previos) solo pide la diferencia.
+                needed = _quantities_by_product(
+                    items, lambda item: max(item.quantity - item.reserved_quantity, Decimal('0')),
+                )
+                for product, _first_item, requested in needed.values():
+                    if requested <= 0:
+                        continue
+                    stock = ensure_stock_record(order.business, product)
+                    if requested > available_stock_quantity(stock):
+                        message = stock_shortage_message(
+                            sellable=sellable_stock_quantity(stock),
+                            location_name=stock.location.name,
+                            product_name=product.name,
+                        )
+                        raise _OrderReservationShortage(
+                            message=f'No hay stock disponible para reservar. {message} No se aplicó ningún cambio.',
+                            detail=stock_shortage_payload(product=product, stock=stock, requested=requested),
+                        )
+
                 for item in items:
-                    reserve_stock(order.business, item.product, item.quantity)
+                    if item.product is not None:
+                        delta = item.quantity - item.reserved_quantity
+                        if delta > 0:
+                            reserve_stock(order.business, item.product, delta)
+                        elif delta < 0:
+                            release_stock(order.business, item.product, -delta)
+                    else:
+                        # Renglón cuyo producto se eliminó (SET_NULL): mismo
+                        # camino que antes del bloque A (falla y revierte la
+                        # confirmación). Fuera de alcance de este bloque.
+                        reserve_stock(order.business, item.product, item.quantity)
                     item.reserved_quantity = item.quantity
                     item.save(update_fields=['reserved_quantity'])
 
@@ -350,9 +468,29 @@ class OrderViewSet(viewsets.ModelViewSet):
                 OrderHistory.objects.create(
                     order=order, action='confirmed', user=request.user,
                     from_status=from_status, to_status=Order.Status.CONFIRMED,
+                    payload={'accepted_zero_price_item_ids': accepted_zero} if accepted_zero else {},
                 )
         except _OrderTransitionRejected as e:
             return Response({'error': str(e)}, status=400)
+        except _OrderReservationShortage as e:
+            return Response({'error': e.message, 'code': 'OUT_OF_STOCK', **e.detail}, status=400)
+        except _OrderPriceNeedsReview as e:
+            return Response(
+                {
+                    'error': (
+                        'Hay renglones en $0 cargados cuando el precio del producto estaba pendiente. '
+                        'Revisalos: el pedido no se confirmó y el precio no se reemplazó.'
+                    ),
+                    'code': ORDER_PRICE_NEEDS_REVIEW,
+                    'item_ids': e.item_ids,
+                },
+                status=400,
+            )
+        except _OrderProductNotSellable as e:
+            return Response(
+                {'error': f'{e.reason} No se confirmó el pedido.', 'code': PRODUCT_NOT_SELLABLE, 'product_id': e.product_id},
+                status=400,
+            )
         except DjangoValidationError as e:
             return Response({'error': ' '.join(e.messages)}, status=400)
         except (Http404, APIException):
@@ -466,6 +604,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                 'error': f'No hay stock suficiente para entregar "{e.item_name}". No se aplicó ningún cambio.',
                 'code': 'insufficient_stock',
                 'item_id': str(e.item_id),
+                **e.detail,
             }, status=400)
         except DjangoValidationError as e:
             return Response({'error': ' '.join(e.messages)}, status=400)
@@ -483,11 +622,28 @@ class OrderViewSet(viewsets.ModelViewSet):
         # bloquean todos en el orden global antes de tocar el primero.
         lock_stock_records(order.business, [(item.product, None) for item in items if item.product is not None])
 
+        # 1) El pedido libera SOLO su propia reserva (renglón por renglón).
         for item in items:
             if item.reserved_quantity > 0:
                 release_stock(order.business, item.product, item.reserved_quantity)
                 item.reserved_quantity = 0
 
+        # 2) Con su reserva liberada, lo que queda reservado en el saldo es de
+        #    otros pedidos: la entrega solo puede usar físico − esas reservas.
+        #    Así consume su propia reserva y, si tenía reserva parcial o nula
+        #    (datos previos), completa con unidades libres, nunca con las
+        #    reservadas por otro pedido. Renglones del mismo producto se
+        #    suman contra un único saldo.
+        for product, first_item, requested in _quantities_by_product(items, lambda item: item.quantity).values():
+            stock = ensure_stock_record(order.business, product)
+            if requested > available_stock_quantity(stock):
+                raise _OrderDeliveryStockShortage(
+                    first_item,
+                    detail=stock_shortage_payload(product=product, stock=stock, requested=requested),
+                )
+
+        # 3) Salidas. Cualquier fallo revierte liberaciones, salidas y estado.
+        for item in items:
             # Stock movement OUT
             try:
                 register_stock_movement(

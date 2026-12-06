@@ -11,6 +11,7 @@ import type { CustomerAppointmentRef, CustomerAppointmentsSummary } from '@/feat
 import { dateInTimeZone, dateTimeInTimeZone, resolveBusinessTimeZone } from '@/lib/business-time';
 
 import { CustomerContactPreferences } from './customer-contact-preferences';
+import { CustomerDataReview } from './customer-data-review';
 import { CustomerDeliveries } from './customer-deliveries';
 import { CustomerNotes } from './customer-notes';
 import { CustomerQuickActions } from './customer-quick-actions';
@@ -168,6 +169,9 @@ export function CustomerDetailClient({
                     </span>
                 </div>
             ) : null}
+
+            {/* IMP-2: datos del sistema anterior pendientes de revisión. */}
+            <CustomerDataReview customerId={customer.id} items={customer.data_review ?? []} canReview={canManage} />
 
             {/* Recordatorios (CUSTOMER 07A): sección propia, fuera de la timeline; el header abre el mismo formulario. */}
             <CustomerReminders

@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
 	CommercialSettingsView, 
+	SaleRulesView,
 	ServiceHubView, 
 	BranchViewSet,
 	BusinessBillingProfileView,
@@ -30,6 +31,7 @@ router.register('branches', BranchViewSet, basename='branches')
 urlpatterns = [
 	path('services/', ServiceHubView.as_view(), name='services'),
 	path('commercial/settings/', CommercialSettingsView.as_view(), name='commercial-settings'),
+	path('commercial/sale-rules/', SaleRulesView.as_view(), name='commercial-sale-rules'),
 	path('settings/billing/', BusinessBillingProfileView.as_view(), name='billing-profile'),
 	path('settings/branding/', BusinessBrandingView.as_view(), name='branding'),
 	path('settings/branding/upload-logo/', BusinessLogoUploadView.as_view(), name='branding-upload-logo'),

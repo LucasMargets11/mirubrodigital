@@ -12,12 +12,29 @@ from rest_framework import serializers
 
 from apps.business.models import CommercialSettings
 from apps.cash.models import CashSession, Payment
+from apps.cash.payment_rules import is_unavailable_for_new_payment, reject_unavailable_method
 from apps.catalog.models import Product
+from apps.catalog.sellability import (
+  ORDER_PRICE_NEEDS_REVIEW,
+  PRODUCT_NOT_SELLABLE,
+  parse_accepted_item_ids,
+  product_not_sellable_reason,
+  zero_price_line_needs_review,
+)
 from apps.customers.models import Customer
-from apps.inventory.models import StockMovement
-from apps.inventory.services import ensure_stock_record, lock_stock_records, register_stock_movement
+from apps.inventory.models import ProductStock, StockMovement
+from apps.inventory.services import (
+  available_stock_quantity,
+  ensure_stock_record,
+  lock_stock_records,
+  register_stock_movement,
+  sellable_stock_quantity,
+  stock_shortage_message,
+  stock_shortage_payload,
+)
 from apps.menu.models import MenuItem
 from apps.sales.models import Sale, SaleItem
+from apps.sales.numbering import next_sale_number
 from apps.resto.services import ensure_table_available
 from .models import Order, OrderDraft, OrderDraftItem, OrderItem
 from .rules import LOCKED_ORDER_MESSAGE, is_order_editable, is_order_paid
@@ -333,9 +350,13 @@ class OrderDraftItemBaseSerializer(serializers.Serializer):
     if not product_id:
       return None
     try:
-      return Product.objects.get(pk=product_id, business=business)
+      product = Product.objects.get(pk=product_id, business=business)
     except Product.DoesNotExist as exc:
       raise serializers.ValidationError({'product_id': 'Producto no encontrado en este negocio.'}) from exc
+    reason = product_not_sellable_reason(product)
+    if reason:
+      raise serializers.ValidationError({'product_id': reason, 'code': PRODUCT_NOT_SELLABLE})
+    return product
 
   def _resolve_stock_status(self, menu_item: MenuItem | None) -> str:
     if not menu_item:
@@ -441,6 +462,10 @@ class OrderDraftItemUpdateSerializer(OrderDraftItemBaseSerializer):
 
 
 class OrderDraftConfirmSerializer(serializers.Serializer):
+  # Renglones cuyo $0 el usuario acepta explícitamente (IMP-1, ver
+  # catalog/sellability.zero_price_line_needs_review).
+  accept_zero_price_item_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+
   def validate(self, attrs):
     draft: OrderDraft = self.context['draft']
     if draft.status != OrderDraft.Status.EDITING:
@@ -449,6 +474,17 @@ class OrderDraftConfirmSerializer(serializers.Serializer):
       raise serializers.ValidationError('Agregá al menos un ítem antes de confirmar la orden.')
     if draft.channel == Order.Channel.DINE_IN and not draft.table_id:
       raise serializers.ValidationError({'table_id': 'Seleccioná una mesa antes de confirmar.'})
+    accepted = parse_accepted_item_ids(attrs.get('accept_zero_price_item_ids'))
+    pending = [
+      str(item.pk) for item in draft.items.select_related('product')
+      if zero_price_line_needs_review(item.product, item.unit_price, item.created_at) and str(item.pk) not in accepted
+    ]
+    if pending:
+      raise serializers.ValidationError({
+        'code': ORDER_PRICE_NEEDS_REVIEW,
+        'detail': 'Hay renglones en $0 cargados cuando el precio del producto estaba pendiente. Revisalos o aceptalos explícitamente.',
+        'item_ids': pending,
+      })
     return attrs
 
   def save(self, **kwargs):
@@ -603,9 +639,13 @@ class OrderItemBaseSerializer(serializers.Serializer):
     if not product_id:
       return None
     try:
-      return Product.objects.get(pk=product_id, business=business)
+      product = Product.objects.get(pk=product_id, business=business)
     except Product.DoesNotExist as exc:
       raise serializers.ValidationError({'product_id': 'Producto no encontrado en este negocio.'}) from exc
+    reason = product_not_sellable_reason(product)
+    if reason:
+      raise serializers.ValidationError({'product_id': reason, 'code': PRODUCT_NOT_SELLABLE})
+    return product
 
   def _get_settings(self) -> CommercialSettings:
     if self._settings_cache is not None:
@@ -639,7 +679,8 @@ class OrderItemBaseSerializer(serializers.Serializer):
   def _should_flag_without_stock(self, *, order: Order, product: Product, future_total: Decimal) -> bool:
     settings = self._get_settings()
     stock_record = ensure_stock_record(order.business, product)
-    remaining = stock_record.quantity - future_total
+    # Misma regla que el cobro: la comanda no cuenta unidades reservadas.
+    remaining = available_stock_quantity(stock_record) - future_total
     if remaining < 0 and not settings.allow_sell_without_stock:
       raise serializers.ValidationError({'quantity': 'No hay stock suficiente para este producto.'})
     return remaining < 0
@@ -906,9 +947,13 @@ class OrderCreateSerializer(serializers.Serializer):
     if not product_id:
       return None
     try:
-      return Product.objects.get(pk=product_id, business=business)
+      product = Product.objects.get(pk=product_id, business=business)
     except Product.DoesNotExist as exc:
       raise serializers.ValidationError('Producto no encontrado en este negocio.') from exc
+    reason = product_not_sellable_reason(product)
+    if reason:
+      raise serializers.ValidationError({'product_id': reason, 'code': PRODUCT_NOT_SELLABLE})
+    return product
 
   def validate(self, attrs):
     attrs = super().validate(attrs)
@@ -1029,8 +1074,9 @@ class CounterOrderCreateSerializer(serializers.Serializer):
       product = Product.objects.get(pk=product_id, business=business)
     except Product.DoesNotExist as exc:
       raise serializers.ValidationError({'product_id': 'Producto no encontrado en este negocio.'}) from exc
-    if not product.is_active:
-      raise serializers.ValidationError({'product_id': 'El producto está inactivo.'})
+    reason = product_not_sellable_reason(product)
+    if reason:
+      raise serializers.ValidationError({'product_id': reason, 'code': PRODUCT_NOT_SELLABLE})
     return product
 
   @transaction.atomic
@@ -1119,33 +1165,39 @@ class OrderSaleMixin(serializers.Serializer):
     payload.update({key: value for key, value in extra.items()})
     return serializers.ValidationError({'error': payload})
 
-  def _out_of_stock_error(self, *, product: Product, available: Decimal, requested: Decimal):
+  def _out_of_stock_error(self, *, product: Product, stock: ProductStock, requested: Decimal):
     return self._build_error(
       'OUT_OF_STOCK',
-      'No hay stock suficiente para vender este producto.',
-      product_id=str(product.id),
-      available_stock=f"{available}",
-      requested_qty=f"{requested}",
+      stock_shortage_message(
+        sellable=sellable_stock_quantity(stock),
+        location_name=stock.location.name,
+        product_name=product.name,
+      ),
+      **stock_shortage_payload(product=product, stock=stock, requested=requested),
     )
 
   def _register_stock(self, *, order: Order, item: OrderItem, user, allow_without_stock: bool):
     product = item.product
     if product is None:
       return
+    # Saldo bloqueado por lock_stock_records en el cobro; la venta usa solo
+    # lo disponible (físico − reservado), igual que SaleCreateSerializer.
     stock_record = ensure_stock_record(order.business, product)
-    available_quantity = stock_record.quantity
+    available_quantity = available_stock_quantity(stock_record)
     quantity = item.quantity
-    will_be_negative = (available_quantity - quantity) < 0
+    exceeds_available = quantity > available_quantity
     movement_kwargs: dict = {}
-    if will_be_negative and not allow_without_stock:
-      raise self._out_of_stock_error(product=product, available=available_quantity, requested=quantity)
-    if will_be_negative and allow_without_stock:
+    if exceeds_available and not allow_without_stock:
+      raise self._out_of_stock_error(product=product, stock=stock_record, requested=quantity)
+    if exceeds_available and allow_without_stock:
       movement_kwargs = {
         'reason': 'SALE_ALLOW_NO_STOCK',
         'metadata': {
           'allowed_without_stock': True,
           'product_id': str(product.id),
           'available_stock': f"{available_quantity}",
+          'physical_stock': f"{stock_record.quantity}",
+          'reserved_stock': f"{stock_record.reserved_quantity}",
           'requested_qty': f"{quantity}",
         },
         'allow_negative_stock': True,
@@ -1216,19 +1268,11 @@ class OrderSaleMixin(serializers.Serializer):
     normalized_notes = (notes or order.note or '').strip()
 
     with transaction.atomic():
-      last_number = (
-        Sale.objects.select_for_update()
-        .filter(business=business)
-        .order_by('-number')
-        .values_list('number', flat=True)
-        .first()
-        or 0
-      )
-
+      # Misma numeración serializada que SaleCreateSerializer (sales/numbering.py).
       sale = Sale.objects.create(
         business=business,
         customer=customer,
-        number=last_number + 1,
+        number=next_sale_number(business),
         status=Sale.Status.COMPLETED,
         payment_method=payment_method or Sale.PaymentMethod.CASH,
         notes=normalized_notes,
@@ -1448,4 +1492,9 @@ class OrderPaySerializer(serializers.Serializer):
     payments = attrs.get('payments') or []
     if not payments:
       raise serializers.ValidationError({'payments': 'Agregá al menos un pago para confirmar.'})
+    # CAJA-1: se valida antes de crear la venta de la orden, así el rechazo no
+    # deja escrituras.
+    for line in payments:
+      if is_unavailable_for_new_payment(line.get('method')):
+        reject_unavailable_method(line['method'])
     return attrs

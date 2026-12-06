@@ -66,6 +66,14 @@ class Transaction(models.Model):
     
     transfer_group_id = models.UUIDField(null=True, blank=True)
     attachment = models.FileField(upload_to='treasury/attachments/%Y/%m/', null=True, blank=True)
+    # T2: línea de pago de la venta (cash.Payment) que originó este ingreso.
+    # Una venta con pagos divididos tiene una transacción por línea, con
+    # reference_type='sale' y reference_id=<venta>, como antes. OneToOne: una
+    # línea nunca genera dos movimientos. NULL en las transacciones de venta
+    # anteriores (una por el total) y en las que no vienen de una línea.
+    sale_payment = models.OneToOneField(
+        'cash.Payment', on_delete=models.PROTECT, null=True, blank=True, related_name='treasury_transaction',
+    )
     
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -561,3 +569,30 @@ class ExpenseDocument(models.Model):
         if self.fixed_expense_period_id:
             return self.fixed_expense_period.fixed_expense.business_id
         return None
+
+
+class SaleTreasuryIssue(models.Model):
+    """T2.1: venta cuyo cobro no se pudo registrar en Tesorería al crearla.
+
+    Se crea **en el momento** en que `post_sale_payments` encuentra un medio
+    sin cuenta válida (negocio que usa Tesorería). Nunca se crea por una
+    lectura ni para ventas anteriores: una venta histórica sin transacciones no
+    aparece acá ni se reinterpreta. La recuperación (`recover_sale_posting`)
+    registra las mismas líneas de pago originales, todo o nada, y deja cada
+    intento en `attempts` (quién, cuándo, resultado).
+    """
+
+    business = models.ForeignKey(Business, on_delete=models.CASCADE, related_name='sale_treasury_issues')
+    sale = models.OneToOneField('sales.Sale', on_delete=models.PROTECT, related_name='treasury_issue')
+    detail = models.TextField(blank=True, default='')
+    detected_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    attempts = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ['-detected_at']
+        indexes = [models.Index(fields=['business', 'resolved_at'])]
+
+    def __str__(self):
+        return f'Tesorería pendiente · venta {self.sale_id}'

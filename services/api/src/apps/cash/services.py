@@ -37,6 +37,20 @@ def get_session_sales_queryset(session: CashSession, end_at=None):
   )
 
 
+def lock_open_session_for_close(session: CashSession) -> CashSession:
+  """Relee la sesión FOR UPDATE dentro de la transacción del cierre.
+
+  Si ya no está abierta (reintento, doble clic o cierre concurrente desde el
+  otro canal) rechaza sin tocar autor, importes ni nota.
+  """
+  from rest_framework import serializers
+
+  locked = CashSession.objects.select_for_update().get(pk=session.pk)
+  if locked.status != CashSession.Status.OPEN:
+    raise serializers.ValidationError('Esta sesión ya está cerrada.')
+  return locked
+
+
 def get_active_session(business, register_id: Optional[str] = None) -> Optional[CashSession]:
   queryset = CashSession.objects.filter(business=business, status=CashSession.Status.OPEN)
   if register_id:
@@ -54,15 +68,31 @@ def compute_session_totals(session: CashSession) -> Dict[str, Any]:
   payments_total = sum(payments_by_method.values(), zero)
   cash_payments_total = payments_by_method.get(Payment.Method.CASH, zero)
 
-  movement_rows = session.movements.values('movement_type').order_by().annotate(total=Sum('amount'))
+  # Movimientos manuales (y cobros de pedidos, que se registran como
+  # CashMovement IN con su medio). Los totales generales conservan el registro
+  # de todos los medios; el cajón solo cambia con los de medio `cash`. Un
+  # medio vacío o desconocido no se interpreta como efectivo.
+  movement_rows = (
+    session.movements.values('movement_type', 'method').order_by().annotate(total=Sum('amount'))
+  )
+  movements_in = zero
+  movements_out = zero
   cash_in = zero
   cash_out = zero
   for row in movement_rows:
+    amount = row['total'] or zero
+    is_cash = row['method'] == Payment.Method.CASH
     if row['movement_type'] == CashMovement.MovementType.IN:
-      cash_in += row['total'] or zero
+      movements_in += amount
+      if is_cash:
+        cash_in += amount
     elif row['movement_type'] == CashMovement.MovementType.OUT:
-      cash_out += row['total'] or zero
+      movements_out += amount
+      if is_cash:
+        cash_out += amount
 
+  # Única fórmula del efectivo esperado (POS, Gestión, cierre y reportes):
+  # saldo inicial + pagos `cash` de la sesión + ingresos `cash` − egresos `cash`.
   expected_cash = (session.opening_cash_amount or zero) + cash_payments_total + cash_in - cash_out
 
   sales_count = (
@@ -89,8 +119,10 @@ def compute_session_totals(session: CashSession) -> Dict[str, Any]:
     'payments_total': payments_total,
     'payments_by_method': payments_by_method,
     'cash_payments_total': cash_payments_total,
-    'movements_in_total': cash_in,
-    'movements_out_total': cash_out,
+    'movements_in_total': movements_in,
+    'movements_out_total': movements_out,
+    'movements_cash_in_total': cash_in,
+    'movements_cash_out_total': cash_out,
     'cash_expected_total': expected_cash,
     'sales_count': sales_count,
     'pending_sales_count': pending_sales_count,
@@ -98,15 +130,36 @@ def compute_session_totals(session: CashSession) -> Dict[str, Any]:
   }
 
 
-def collect_pending_session_sales(session: CashSession, *, user=None):
+class PendingSalesChanged(Exception):
+  """CAJA-1: las ventas pendientes ya no son las que el usuario confirmó cobrar."""
+
+  def __init__(self, *, count: int, total: Decimal):
+    super().__init__('pending sales changed')
+    self.count = count
+    self.total = total
+
+
+def collect_pending_session_sales(session: CashSession, *, user=None, expected: tuple[int, Decimal] | None = None):
+  """Registra en efectivo el saldo de cada venta pendiente de la sesión.
+
+  `expected` (cantidad, importe) es lo que el usuario confirmó en pantalla. Si
+  se pasa y no coincide con lo pendiente bajo el lock, no se escribe nada y se
+  lanza `PendingSalesChanged`: el cierre con cobro registra exactamente lo
+  confirmado. El cobro masivo explícito no lo pasa y conserva su
+  comportamiento.
+  """
+  from apps.treasury.sale_postings import post_sale_payments
+
   zero = Decimal('0')
   reference = 'Cobro masivo en cierre de caja'
   with transaction.atomic():
-    queryset = get_session_sales_queryset(session).select_for_update()
-    collected_count = 0
+    # Orden explícito y estable (la más antigua primero): las ventas se
+    # bloquean y se cobran siempre en el mismo orden, y el resumen
+    # (`sale_ids`) sigue el orden de las ventas. Sin esto regía el orden por
+    # defecto del modelo (la más nueva primero).
+    queryset = get_session_sales_queryset(session).order_by('created_at', 'number').select_for_update()
     skipped = 0
-    total_collected = zero
-    sale_ids: list[str] = []
+    pending: list[tuple[Sale, Decimal]] = []
     for sale in queryset:
       sale_total = sale.total or zero
       paid_total = sale.paid_total or zero
@@ -114,7 +167,17 @@ def collect_pending_session_sales(session: CashSession, *, user=None):
       if pending_amount <= 0:
         skipped += 1
         continue
-      Payment.objects.create(
+      pending.append((sale, pending_amount))
+    if expected is not None:
+      pending_total = sum((amount for _, amount in pending), zero)
+      expected_count, expected_total = expected
+      if len(pending) != expected_count or pending_total != expected_total:
+        raise PendingSalesChanged(count=len(pending), total=pending_total)
+    collected_count = 0
+    total_collected = zero
+    sale_ids: list[str] = []
+    for sale, pending_amount in pending:
+      payment = Payment.objects.create(
         business=sale.business,
         sale=sale,
         session=session,
@@ -123,6 +186,9 @@ def collect_pending_session_sales(session: CashSession, *, user=None):
         reference=reference,
         created_by=user if getattr(user, 'is_authenticated', False) else None,
       )
+      # T2b: el cobro masivo registra su ingreso como cualquier otro cobro
+      # (solo ventas del circuito nuevo), en esta misma transacción.
+      post_sale_payments(sale, lines=[payment], created_by=payment.created_by)
       collected_count += 1
       sale_ids.append(str(sale.id))
       total_collected += pending_amount

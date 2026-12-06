@@ -9,7 +9,7 @@ import { ToastBubble } from '@/components/app/toast';
 import { SaleCustomerPicker, isConsumerFinal } from './sale-customer-picker';
 
 import { useCashSummary } from '@/features/cash/hooks';
-import { useCommercialSettingsQuery, useCreateSale } from '@/features/gestion/hooks';
+import { useCommercialSettingsQuery, useCreateSale, useSaleRulesQuery } from '@/features/gestion/hooks';
 import type { PaymentMethod, Product, SalePayload } from '@/features/gestion/types';
 import { ApiError } from '@/lib/api/client';
 import type { SaleCustomerSelection } from './sale-customer-picker';
@@ -44,7 +44,12 @@ const paymentOptions: { value: PaymentMethod; label: string }[] = [
     { value: 'other', label: 'Otro' },
 ];
 
-export function NewSaleClient() {
+type NewSaleClientProps = {
+    /** Solo quien administra la configuración lee sus preferencias de pantalla. */
+    canManageCommercialSettings?: boolean;
+};
+
+export function NewSaleClient({ canManageCommercialSettings = false }: NewSaleClientProps = {}) {
     const router = useRouter();
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const [cart, setCart] = useState<CartItem[]>([]);
@@ -58,17 +63,27 @@ export function NewSaleClient() {
     const [toast, setToast] = useState<ToastState | null>(null);
     const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-    const settingsQuery = useCommercialSettingsQuery();
-    const settings = settingsQuery.data;
-    const requiresCustomer = settings?.require_customer_for_sales ?? true;
-    const allowSellWithoutStock = settings?.allow_sell_without_stock ?? false;
-    const allowNegativePricing = settings?.allow_negative_price_or_discount ?? false;
+    // Reglas de la venta: las lee cualquiera que pueda vender (Caja incluida)
+    // en /commercial/sale-rules/. Mientras no llegan, cliente obligatorio
+    // (falla cerrada); el servidor vuelve a validar la venta.
+    const saleRulesQuery = useSaleRulesQuery();
+    const rules = saleRulesQuery.data;
+    // Preferencias de pantalla (notas, aviso de stock bajo): solo con
+    // manage_commercial_settings; sin ese permiso, valores por defecto.
+    const settingsQuery = useCommercialSettingsQuery({
+        enabled: canManageCommercialSettings,
+        skipIfForbidden: true,
+    });
+    const settings = canManageCommercialSettings ? settingsQuery.data : undefined;
+    const requiresCustomer = rules?.require_customer_for_sales ?? true;
+    const allowSellWithoutStock = rules?.allow_sell_without_stock ?? false;
+    const allowNegativePricing = rules?.allow_negative_price_or_discount ?? false;
     const warnLowStock = settings?.warn_on_low_stock_threshold_enabled ?? true;
     const lowStockThreshold = warnLowStock
         ? settings?.low_stock_threshold_default ?? DEFAULT_LOW_STOCK_THRESHOLD
         : DEFAULT_LOW_STOCK_THRESHOLD;
     const notesEnabled = settings?.enable_sales_notes ?? true;
-    const enforceCashSession = settings?.block_sales_if_no_open_cash_session ?? false;
+    const enforceCashSession = rules?.block_sales_if_no_open_cash_session ?? false;
 
     useEffect(() => {
         return () => {
@@ -306,6 +321,11 @@ export function NewSaleClient() {
                         <h2 className="text-xl font-semibold text-slate-900">Detalle</h2>
                         {cart.length ? <p className="text-sm text-slate-500">{cart.length} productos</p> : null}
                     </div>
+                    {saleRulesQuery.isError ? (
+                        <p role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
+                            No pudimos cargar las reglas de venta. Mientras tanto se exige cliente; recargá la página para reintentar.
+                        </p>
+                    ) : null}
                     {requiresCustomer && !selectedCustomer ? (
                         <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-700">
                             Seleccioná un cliente para registrar la venta.
@@ -518,7 +538,9 @@ function toNumber(value: string | number | null | undefined) {
 }
 
 function getAvailableQuantity(product: Product) {
-    return Math.max(0, toNumber(product.stock_quantity));
+    // Bloque A: lo vendible (físico − reservado, piso 0); si la API no lo
+    // envía, el físico como antes. El servidor valida igual bajo lock.
+    return Math.max(0, toNumber(product.sellable_quantity ?? product.stock_quantity));
 }
 
 function getStockMeta(

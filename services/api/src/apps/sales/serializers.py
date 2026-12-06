@@ -12,13 +12,32 @@ from rest_framework import serializers
 
 from apps.business.models import CommercialSettings
 from apps.cash.models import CashSession, Payment
+from apps.cash.payment_rules import UNAVAILABLE_CODE, UNAVAILABLE_MESSAGE, is_unavailable_for_new_payment
 from apps.catalog.models import Product
+from apps.catalog.sellability import PRODUCT_NOT_SELLABLE, product_not_sellable_reason
 from apps.customers.models import Customer
 from apps.customers.serializers import CustomerSummarySerializer
-from apps.inventory.models import StockMovement
-from apps.inventory.services import ensure_stock_record, lock_stock_records, register_stock_movement
+from apps.inventory.models import ProductStock, StockMovement
+from apps.inventory.services import (
+  available_stock_quantity,
+  ensure_stock_record,
+  lock_stock_records,
+  register_stock_movement,
+  sellable_stock_quantity,
+  stock_shortage_message,
+  stock_shortage_payload,
+)
 from apps.invoices.models import Invoice
 from .models import Sale, SaleItem, Order, OrderItem, OrderPayment, OrderHistory
+from .numbering import next_sale_number
+
+# Misma representación que los DecimalField de dinero de estos serializers
+# (`total`, `subtotal`, `discount`): texto con dos decimales.
+_MONEY_REPRESENTATION = serializers.DecimalField(max_digits=12, decimal_places=2)
+
+
+def _money_text(value: Decimal) -> str:
+  return _MONEY_REPRESENTATION.to_representation(value)
 
 
 class SaleItemSerializer(serializers.ModelSerializer):
@@ -113,25 +132,47 @@ class SaleListSerializer(serializers.ModelSerializer):
       'status': invoice.status,
     }
 
-  def get_paid_total(self, obj: Sale) -> Decimal:
+  def _paid_total_amount(self, obj: Sale) -> Decimal:
     total = getattr(obj, 'payments_total', None)
     if total is not None:
       return Decimal(total)
     aggregate = obj.payments.aggregate(total=Sum('amount'))
     return aggregate.get('total') or Decimal('0')
 
-  def get_balance(self, obj: Sale) -> Decimal:
+  # Mismo contrato que `total`: texto con dos decimales, también "0.00". Un
+  # Decimal devuelto por un SerializerMethodField sale como número JSON (1200.0).
+  def get_paid_total(self, obj: Sale) -> str:
+    return _money_text(self._paid_total_amount(obj))
+
+  def get_balance(self, obj: Sale) -> str:
     total = obj.total or Decimal('0')
-    balance = total - self.get_paid_total(obj)
-    return balance if balance > 0 else Decimal('0')
+    balance = total - self._paid_total_amount(obj)
+    return _money_text(balance if balance > 0 else Decimal('0'))
 
 
 class SaleDetailSerializer(SaleListSerializer):
   items = SaleItemSerializer(many=True, read_only=True)
   payments = SalePaymentSerializer(many=True, read_only=True)
+  # T2: si el cobro quedó registrado en Tesorería por línea, o por qué no.
+  treasury_status = serializers.SerializerMethodField()
+  treasury_detail = serializers.SerializerMethodField()
 
   class Meta(SaleListSerializer.Meta):
-    fields = SaleListSerializer.Meta.fields + ['items', 'payments']
+    fields = SaleListSerializer.Meta.fields + ['items', 'payments', 'treasury_status', 'treasury_detail']
+
+  def _treasury(self, obj: Sale) -> dict:
+    cache = getattr(self, '_treasury_cache', None)
+    if cache is None or cache[0] != obj.pk:
+      from apps.treasury.sale_postings import sale_treasury_status
+      cache = (obj.pk, sale_treasury_status(obj))
+      self._treasury_cache = cache
+    return cache[1]
+
+  def get_treasury_status(self, obj: Sale) -> str:
+    return self._treasury(obj)['status']
+
+  def get_treasury_detail(self, obj: Sale) -> str:
+    return self._treasury(obj)['detail']
 
 
 class SalePaymentLineInputSerializer(serializers.Serializer):
@@ -196,13 +237,15 @@ class SaleCreateSerializer(serializers.Serializer):
     payload.update({key: value for key, value in extra.items()})
     return serializers.ValidationError({'error': payload})
 
-  def _out_of_stock_error(self, *, product: Product, available: Decimal, requested: Decimal):
+  def _out_of_stock_error(self, *, product: Product, stock: ProductStock, requested: Decimal):
     return self._build_error(
       'OUT_OF_STOCK',
-      'No hay stock suficiente para vender este producto.',
-      product_id=str(product.id),
-      available_stock=f"{available}",
-      requested_qty=f"{requested}",
+      stock_shortage_message(
+        sellable=sellable_stock_quantity(stock),
+        location_name=stock.location.name,
+        product_name=product.name,
+      ),
+      **stock_shortage_payload(product=product, stock=stock, requested=requested),
     )
 
   def validate_customer_id(self, value: Optional[UUID]):
@@ -249,6 +292,13 @@ class SaleCreateSerializer(serializers.Serializer):
 
   def validate(self, attrs):
     attrs = super().validate(attrs)
+    # CAJA-1: una venta nueva no se salda con «Cuenta corriente» mientras no
+    # exista su circuito (deuda del cliente). Cubre POS, Gestión y la
+    # sincronización offline; los reintentos del POS se reconocen antes
+    # (`pos_views`, `client_order_id`) y siguen devolviendo la venta existente.
+    for line in attrs.get('payments') or []:
+      if is_unavailable_for_new_payment(line.get('method')):
+        raise self._build_error(UNAVAILABLE_CODE, UNAVAILABLE_MESSAGE, field='payments', method=line['method'])
     settings = self._get_settings()
     if settings.require_customer_for_sales and self.context.get('customer') is None:
       raise self._build_error('CUSTOMER_REQUIRED', 'Debes seleccionar un cliente para registrar la venta.')
@@ -258,9 +308,15 @@ class SaleCreateSerializer(serializers.Serializer):
 
   def _resolve_product(self, business, product_id: UUID) -> Product:
     try:
-      return Product.objects.get(pk=product_id, business=business)
+      product = Product.objects.get(pk=product_id, business=business)
     except Product.DoesNotExist as exc:
       raise serializers.ValidationError(f'Producto {product_id} no encontrado en este negocio.') from exc
+    # IMP-1: solo productos activos con precio aprobado. Un reintento POS de
+    # una venta ya registrada se reconoce antes de llegar acá.
+    reason = product_not_sellable_reason(product)
+    if reason:
+      raise self._build_error(PRODUCT_NOT_SELLABLE, reason, product_id=str(product.id))
+    return product
 
   @transaction.atomic
   def create(self, validated_data):
@@ -272,24 +328,21 @@ class SaleCreateSerializer(serializers.Serializer):
     settings = self._get_settings()
     allow_without_stock = settings.allow_sell_without_stock
 
-    last_number = (
-      Sale.objects.select_for_update()
-      .filter(business=business)
-      .order_by('-number')
-      .values_list('number', flat=True)
-      .first()
-    ) or 0
-
+    # Numeración serializada por negocio (primer lock de la venta; los saldos
+    # se bloquean después en el orden global). Ver sales/numbering.py.
     sale = Sale.objects.create(
       business=business,
       customer=customer,
-      number=last_number + 1,
+      number=next_sale_number(business),
       status=Sale.Status.COMPLETED,
       payment_method=validated_data.get('payment_method', Sale.PaymentMethod.CASH),
       notes=validated_data.get('notes', ''),
       created_by=user if getattr(user, 'is_authenticated', False) else None,
       cash_session=cash_session,
       client_order_id=validated_data.get('client_order_id'),
+      # T2b: ingreso al cobrar, por línea de pago (en la venta o después en
+      # Caja). Una venta sin cobrar no registra ingreso.
+      treasury_circuit=Sale.TreasuryCircuit.PER_PAYMENT,
     )
 
     subtotal = Decimal('0')
@@ -307,6 +360,20 @@ class SaleCreateSerializer(serializers.Serializer):
         products_by_id[key] = self._resolve_product(business, payload['product_id'])
     lock_stock_records(business, [(product, None) for product in products_by_id.values()])
 
+    # Renglones repetidos del mismo producto se evalúan juntos contra el
+    # disponible bloqueado: el rechazo informa el disponible real y el total
+    # pedido, no el remanente después del primer renglón.
+    if not allow_without_stock:
+      requested_by_product: dict[str, Decimal] = {}
+      for payload in items_payload:
+        key = str(payload['product_id'])
+        requested_by_product[key] = requested_by_product.get(key, Decimal('0')) + Decimal(payload['quantity'])
+      for key, requested in requested_by_product.items():
+        product = products_by_id[key]
+        stock_record = ensure_stock_record(business, product)
+        if requested > available_stock_quantity(stock_record):
+          raise self._out_of_stock_error(product=product, stock=stock_record, requested=requested)
+
     for payload in items_payload:
       product = products_by_id[str(payload['product_id'])]
       quantity = Decimal(payload['quantity'])
@@ -315,13 +382,17 @@ class SaleCreateSerializer(serializers.Serializer):
       line_total = (unit_price * quantity).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
       subtotal += line_total
 
+      # Saldo ya bloqueado arriba; ensure_stock_record lo relee bajo el lock,
+      # así un segundo renglón del mismo producto ve lo que descontó el
+      # primero. La venta solo usa lo disponible (físico − reservado): no
+      # toma unidades reservadas por pedidos, salvo allow_sell_without_stock.
       stock_record = ensure_stock_record(business, product)
-      available_quantity = stock_record.quantity
-      will_be_negative = (available_quantity - quantity) < 0
-      if will_be_negative and not allow_without_stock:
+      available_quantity = available_stock_quantity(stock_record)
+      exceeds_available = quantity > available_quantity
+      if exceeds_available and not allow_without_stock:
         raise self._out_of_stock_error(
           product=product,
-          available=available_quantity,
+          stock=stock_record,
           requested=quantity,
         )
 
@@ -337,13 +408,15 @@ class SaleCreateSerializer(serializers.Serializer):
       )
 
       movement_kwargs: dict[str, Any] = {}
-      if will_be_negative and allow_without_stock:
+      if exceeds_available and allow_without_stock:
         movement_kwargs = {
           'reason': 'SALE_ALLOW_NO_STOCK',
           'metadata': {
             'allowed_without_stock': True,
             'product_id': str(product.id),
             'available_stock': f"{available_quantity}",
+            'physical_stock': f"{stock_record.quantity}",
+            'reserved_stock': f"{stock_record.reserved_quantity}",
             'requested_qty': f"{quantity}",
           },
           'allow_negative_stock': True,
@@ -393,6 +466,7 @@ class SaleCreateSerializer(serializers.Serializer):
         'transfer': Sale.PaymentMethod.TRANSFER,
         'wallet': Sale.PaymentMethod.TRANSFER,
         'account': Sale.PaymentMethod.OTHER,
+        'other': Sale.PaymentMethod.OTHER,
       }
       sale.payment_method = METHOD_MAP.get(primary_method, Sale.PaymentMethod.OTHER)
       sale.save(update_fields=['payment_method', 'updated_at'])
@@ -409,6 +483,10 @@ class SaleCreateSerializer(serializers.Serializer):
           created_by=user if getattr(user, 'is_authenticated', False) else None,
         ))
       Payment.objects.bulk_create(bulk_payments)
+      # Misma transacción que la venta: si falla, no queda ni la venta ni una
+      # distribución parcial.
+      from apps.treasury.sale_postings import post_sale_payments
+      post_sale_payments(sale)
 
     return sale
 
@@ -523,6 +601,9 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         model = Order
         fields = ['customer', 'items', 'notes', 'estimated_delivery_date', 'quote']
 
+    # Atómico: un renglón rechazado (producto inexistente o no vendible) no
+    # deja un pedido huérfano ni consume numeración (IMP-1).
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop('items')
         business = self.context['request'].business
@@ -561,6 +642,11 @@ class OrderCreateSerializer(serializers.ModelSerializer):
                 product = Product.objects.get(pk=product_id, business=business)
             except Product.DoesNotExist:
                  raise serializers.ValidationError(f"Producto {product_id} no encontrado")
+            reason = product_not_sellable_reason(product)
+            if reason:
+                raise serializers.ValidationError(
+                    {'error': {'code': PRODUCT_NOT_SELLABLE, 'message': reason, 'product_id': str(product.id)}}
+                )
             
             quantity = Decimal(str(item_data['quantity']))
             price = Decimal(str(item_data.get('unit_price', product.price)))

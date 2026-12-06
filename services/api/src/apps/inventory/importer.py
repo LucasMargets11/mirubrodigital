@@ -5,10 +5,12 @@ from typing import Any, Iterable, List
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 from openpyxl import load_workbook
 
 from apps.business.models import Business
 from apps.catalog.models import Product
+from .import_guard import BLOCKED_MESSAGE, legacy_xlsx_import_block_reasons
 from .models import InventoryImportJob
 from .services import ensure_stock_record, lock_stock_records, register_stock_movement
 
@@ -40,6 +42,14 @@ DEFAULT_NOTE = 'Importación de stock (.xlsx)'
 
 class InventoryImportError(Exception):
 	"""Error amigable para el importador de inventario."""
+
+
+class LegacyImportBlocked(InventoryImportError):
+	"""P13: el negocio no puede usar este importador (ver import_guard)."""
+
+	def __init__(self, reasons: list[str]):
+		super().__init__(BLOCKED_MESSAGE)
+		self.reasons = reasons
 
 
 def parse_inventory_import(file_obj, *, business: Business) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -120,6 +130,11 @@ def parse_inventory_import(file_obj, *, business: Business) -> tuple[list[dict[s
 def apply_inventory_import(job: InventoryImportJob, *, business: Business, user) -> InventoryImportJob:
 	if job.business_id != business.id:
 		raise InventoryImportError('No encontramos esta importación en tu negocio actual.')
+	# P13: también para un job preparado antes de que el negocio quedara
+	# restringido. Se rechaza antes de tocar nada: el job queda como estaba.
+	reasons = legacy_xlsx_import_block_reasons(business)
+	if reasons:
+		raise LegacyImportBlocked(reasons)
 	if job.summary and job.summary.get('error_count'):
 		raise InventoryImportError('Corregí los errores del archivo antes de aplicar la importación.')
 
@@ -364,6 +379,14 @@ def _update_product(product: Product, payload: dict[str, Any]) -> None:
 		if decimal_value is not None and decimal_value != getattr(product, field):
 			setattr(product, field, decimal_value)
 			updates.append(field)
+		# IMP-1: un precio/costo mayor que 0 que viene en la planilla queda cargado.
+		pending_flag = {'price': 'price_pending', 'cost': 'cost_pending'}.get(field)
+		if decimal_value is not None and decimal_value > 0 and pending_flag and getattr(product, pending_flag):
+			setattr(product, pending_flag, False)
+			updates.append(pending_flag)
+			if pending_flag == 'price_pending':
+				product.price_confirmed_at = timezone.now()
+				updates.append('price_confirmed_at')
 
 	if updates:
 		product.save(update_fields=updates + ['updated_at'])

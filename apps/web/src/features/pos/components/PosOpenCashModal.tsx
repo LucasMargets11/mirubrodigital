@@ -9,10 +9,10 @@
  * - Does NOT call admin cash API.
  */
 
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { Modal } from '@/components/ui/modal';
 import { ApiError } from '@/lib/api/client';
-import { usePosOpenCashSession, usePosErrorHandler } from '@/features/pos/cash-hooks';
+import { usePosCashRegisters, usePosOpenCashSession, usePosErrorHandler } from '@/features/pos/cash-hooks';
 
 interface Props {
   open: boolean;
@@ -23,9 +23,20 @@ interface Props {
 export function PosOpenCashModal({ open, onClose, onAlreadyOpen }: Props) {
   const mutation = usePosOpenCashSession();
   const handleError = usePosErrorHandler();
+  const registersQuery = usePosCashRegisters(open);
+  const registers = useMemo(() => registersQuery.data?.registers ?? [], [registersQuery.data]);
 
   const [amount, setAmount] = useState('0');
   const [error, setError] = useState('');
+  const [registerId, setRegisterId] = useState('');
+
+  // Una sola caja: el servidor la asigna igual; se muestra fija. Varias: hay que elegir.
+  const singleRegister = registers.length === 1 ? registers[0] : null;
+  const mustChoose = registers.length > 1;
+
+  useEffect(() => {
+    if (!open) setRegisterId('');
+  }, [open]);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -37,9 +48,15 @@ export function PosOpenCashModal({ open, onClose, onAlreadyOpen }: Props) {
       return;
     }
 
+    if (mustChoose && !registerId) {
+      setError('Elegí la caja en la que vas a trabajar.');
+      return;
+    }
+
     try {
       await mutation.mutateAsync({
         opening_cash_amount: numeric.toFixed(2),
+        ...(mustChoose ? { register_id: registerId } : {}),
       });
       setAmount('0');
       onClose();
@@ -77,6 +94,37 @@ export function PosOpenCashModal({ open, onClose, onAlreadyOpen }: Props) {
           />
         </label>
 
+        {registersQuery.isLoading ? (
+          <p className="text-sm text-slate-500">Cargando cajas…</p>
+        ) : registersQuery.isError ? (
+          <p className="text-sm text-rose-700">No pudimos cargar las cajas. Cerrá y volvé a intentar.</p>
+        ) : mustChoose ? (
+          <label className="block text-sm text-slate-600">
+            Caja
+            <select
+              value={registerId}
+              onChange={(e) => setRegisterId(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-700"
+            >
+              <option value="">Elegí una caja…</option>
+              {registers.map((register) => (
+                <option key={register.id} value={register.id} disabled={register.in_use}>
+                  {register.in_use ? `${register.name} (en uso)` : register.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : singleRegister ? (
+          <p className="text-sm text-slate-600">
+            Caja: <span className="font-medium">{singleRegister.name}</span>
+            {singleRegister.in_use ? ' (en uso por otra sesión)' : ''}
+          </p>
+        ) : (
+          <p className="text-sm text-slate-500">
+            El negocio no tiene cajas configuradas: la sesión queda sin caja física.
+          </p>
+        )}
+
         {error && (
           <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
             {error}
@@ -93,7 +141,7 @@ export function PosOpenCashModal({ open, onClose, onAlreadyOpen }: Props) {
           </button>
           <button
             type="submit"
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || registersQuery.isLoading || registersQuery.isError}
             className="rounded-xl bg-slate-900 px-5 py-2 text-sm font-semibold text-white disabled:opacity-60"
           >
             {mutation.isPending ? 'Abriendo…' : 'Abrir caja'}

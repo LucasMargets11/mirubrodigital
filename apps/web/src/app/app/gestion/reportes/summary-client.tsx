@@ -114,9 +114,6 @@ export function ReportsSummaryClient({
             group_by: filters.groupBy,
             status: filters.status,
             payment_method: filters.paymentMethod,
-            method: filters.method,
-            user_id: filters.userId,
-            register_id: filters.registerId,
         }),
         [filters],
     );

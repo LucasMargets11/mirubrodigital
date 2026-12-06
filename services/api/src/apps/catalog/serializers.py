@@ -1,9 +1,10 @@
+from django.utils import timezone
 from decimal import Decimal
 
 from rest_framework import serializers
 
 from apps.accounts.permissions import request_has_permission
-from apps.inventory.services import ensure_stock_record
+from apps.inventory.services import available_stock_quantity, ensure_stock_record, sellable_stock_quantity
 from .models import Product, ProductCategory
 
 
@@ -49,8 +50,20 @@ class ProductCategorySummarySerializer(serializers.ModelSerializer):
     read_only_fields = fields
 
 
+def _confirms(value) -> bool:
+  """Un precio/costo pendiente solo se resuelve con un valor mayor que 0."""
+  return value is not None and value > 0
+
+
 class ProductSerializer(serializers.ModelSerializer):
+  # Físico en la ubicación principal (sin cambios).
   stock_quantity = serializers.SerializerMethodField()
+  # Aditivos (bloque A): reservado, disponible (físico − reservado, puede ser
+  # negativo) y vendible (disponible con piso 0). None si no hay saldo, igual
+  # que stock_quantity.
+  reserved_quantity = serializers.SerializerMethodField()
+  available_quantity = serializers.SerializerMethodField()
+  sellable_quantity = serializers.SerializerMethodField()
   category = ProductCategorySummarySerializer(read_only=True)
   category_id = serializers.PrimaryKeyRelatedField(
     queryset=ProductCategory.objects.all(),
@@ -74,11 +87,21 @@ class ProductSerializer(serializers.ModelSerializer):
       'price',
       'stock_min',
       'is_active',
+      'price_pending',
+      'cost_pending',
+      'price_confirmed_at',
       'stock_quantity',
+      'reserved_quantity',
+      'available_quantity',
+      'sellable_quantity',
       'created_at',
       'updated_at',
     ]
-    read_only_fields = ['id', 'business', 'created_at', 'updated_at', 'stock_quantity', 'category']
+    read_only_fields = [
+      'id', 'business', 'created_at', 'updated_at', 'stock_quantity', 'category',
+      'reserved_quantity', 'available_quantity', 'sellable_quantity',
+      'price_pending', 'cost_pending', 'price_confirmed_at',
+    ]
 
   def validate_category_id(self, value):
     """Validate that category belongs to the same business as the product"""
@@ -122,6 +145,16 @@ class ProductSerializer(serializers.ModelSerializer):
         conflict = conflict.exclude(pk=self.instance.pk)
       if conflict.exists():
         raise serializers.ValidationError({'sku': 'Ya existe un producto con este SKU.'})
+    # IMP-1: un precio pendiente (importación) se resuelve solo cargando el
+    # precio en esta misma operación o en una anterior; hasta entonces el
+    # producto no se puede activar.
+    if self.instance is not None:
+      price_pending = self.instance.price_pending and not _confirms(attrs.get('price'))
+      is_active = attrs.get('is_active', self.instance.is_active)
+      if is_active and price_pending:
+        raise serializers.ValidationError({
+          'is_active': 'Cargá el precio de venta antes de activar el producto: está pendiente desde la importación.',
+        })
     return attrs
 
   def create(self, validated_data):
@@ -132,6 +165,15 @@ class ProductSerializer(serializers.ModelSerializer):
 
   def update(self, instance, validated_data):
     validated_data.pop('business', None)
+    # Cargar un valor mayor que 0 lo deja aprobado (IMP-1). El formulario
+    # reenvía precio y costo en cada edición: volver a mandar el 0 guardado
+    # (que es solo el default del campo) no confirma nada.
+    if _confirms(validated_data.get('price')):
+      if instance.price_pending:
+        validated_data['price_confirmed_at'] = timezone.now()
+      validated_data['price_pending'] = False
+    if _confirms(validated_data.get('cost')):
+      validated_data['cost_pending'] = False
     return super().update(instance, validated_data)
 
   def to_representation(self, instance):
@@ -139,11 +181,29 @@ class ProductSerializer(serializers.ModelSerializer):
     request = self.context.get('request') if isinstance(self.context, dict) else None
     if request is not None and not request_has_permission(request, 'manage_products'):
       data.pop('cost', None)
+      data.pop('cost_pending', None)
     return data
   
   def get_stock_quantity(self, obj):
     primary_stock = getattr(obj, '_primary_stock_records', [])
     return primary_stock[0].quantity if primary_stock else None
+
+  @staticmethod
+  def _primary_stock(obj):
+    primary_stock = getattr(obj, '_primary_stock_records', [])
+    return primary_stock[0] if primary_stock else None
+
+  def get_reserved_quantity(self, obj):
+    stock = self._primary_stock(obj)
+    return stock.reserved_quantity if stock else None
+
+  def get_available_quantity(self, obj):
+    stock = self._primary_stock(obj)
+    return available_stock_quantity(stock) if stock else None
+
+  def get_sellable_quantity(self, obj):
+    stock = self._primary_stock(obj)
+    return sellable_stock_quantity(stock) if stock else None
 
 
 class ProductSummarySerializer(serializers.ModelSerializer):

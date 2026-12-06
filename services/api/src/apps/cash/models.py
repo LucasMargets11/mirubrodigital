@@ -127,7 +127,13 @@ class Payment(models.Model):
     CREDIT = 'credit', 'Crédito'
     TRANSFER = 'transfer', 'Transferencia'
     WALLET = 'wallet', 'Billetera'
+    # `account` conserva su significado histórico. No hay ledger de deuda:
+    # el POS lo usaba por error para «Otro» hasta el bloque OT.
     ACCOUNT = 'account', 'Cuenta corriente'
+    # «Otro» del POS (bloque OT). Mismo valor canónico que
+    # Sale.PaymentMethod.OTHER y TreasurySettings.default_other_account. No es
+    # efectivo: compute_session_totals solo cuenta `cash` en el cajón.
+    OTHER = 'other', 'Otro'
 
   id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
   business = models.ForeignKey('business.Business', related_name='payments', on_delete=models.CASCADE)
@@ -136,6 +142,9 @@ class Payment(models.Model):
   method = models.CharField(max_length=16, choices=Method.choices)
   amount = models.DecimalField(max_digits=12, decimal_places=2)
   reference = models.CharField(max_length=128, blank=True)
+  # T2b: clave de idempotencia opcional del cobro posterior (Caja de Gestión).
+  # Mismo negocio + misma clave = el mismo cobro: un reintento no crea otro.
+  client_payment_id = models.UUIDField(null=True, blank=True)
   created_by = models.ForeignKey(
     settings.AUTH_USER_MODEL,
     related_name='payments_created',
@@ -152,6 +161,13 @@ class Payment(models.Model):
       models.Index(fields=['business', 'created_at']),
       models.Index(fields=['business', 'session']),
       models.Index(fields=['business', 'sale']),
+    ]
+    constraints = [
+      models.UniqueConstraint(
+        fields=['business', 'client_payment_id'],
+        condition=models.Q(client_payment_id__isnull=False),
+        name='cash_payment_business_client_payment_id_unique',
+      ),
     ]
 
   def __str__(self) -> str:  # pragma: no cover

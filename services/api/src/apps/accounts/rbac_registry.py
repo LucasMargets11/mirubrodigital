@@ -142,7 +142,28 @@ def _register_gestion_capabilities():
     register_capability(
         'manage_stock',
         'Gestionar Stock',
-        'Ajustar inventario, registrar entradas y salidas',
+        'Ajustar inventario, registrar salidas y mermas, importar inventario',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'receive_stock',
+        'Recibir mercadería',
+        'Registrar entradas físicas de stock (sin compras ni tesorería)',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'transfer_stock',
+        'Trasladar stock',
+        'Confirmar traslados entre ubicaciones',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'manage_stock_locations',
+        'Administrar ubicaciones',
+        'Crear, renombrar y desactivar ubicaciones de stock',
         'Stock',
         'gestion'
     )

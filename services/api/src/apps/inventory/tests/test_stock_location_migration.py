@@ -13,15 +13,15 @@ class ProductStockLocationMigrationTests(TransactionTestCase):
     migrate_to = ("inventory", "0011_productstock_per_location")
 
     def setUp(self):
+        # Volver solo inventory a 0009. Django desaplica además lo que depende
+        # de inventory 0010+ en otras apps (p. ej. imports 0003 depende de
+        # inventory 0012), así el plan nunca mezcla avances y retrocesos.
+        # Los estados de prueba son exactamente las migraciones aplicadas en
+        # cada punto, no las hojas de las otras apps.
         executor = MigrationExecutor(connection)
-        other_app_targets = [
-            target
-            for target in executor.loader.graph.leaf_nodes()
-            if target[0] != "inventory"
-        ]
-        self.targets_0009 = other_app_targets + [self.migrate_from]
-        self.targets_0010 = other_app_targets + [self.migrate_to]
-        executor.migrate(self.targets_0009)
+        executor.migrate([self.migrate_from])
+        self.targets_0009 = self._applied_nodes()
+        executor = MigrationExecutor(connection)
 
         old_apps = executor.loader.project_state(self.targets_0009).apps
         Business = old_apps.get_model("business", "Business")
@@ -86,14 +86,27 @@ class ProductStockLocationMigrationTests(TransactionTestCase):
         )
 
     def tearDown(self):
-        MigrationExecutor(connection).migrate(
-            MigrationExecutor(connection).loader.graph.leaf_nodes()
-        )
+        # Restaurar el grafo completo y comprobar que no quedó nada sin aplicar.
+        leaves = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        MigrationExecutor(connection).migrate(leaves)
+        self.assertEqual(MigrationExecutor(connection).migration_plan(leaves), [])
         business_ids = [self.business_with_stock.pk, self.business_without_stock.pk]
         ProductStock.objects.filter(business_id__in=business_ids).delete()
         StockLocation.objects.filter(business_id__in=business_ids).delete()
         Business.objects.filter(pk__in=business_ids).delete()
         super().tearDown()
+
+    @staticmethod
+    def _applied_nodes():
+        executor = MigrationExecutor(connection)
+        graph = executor.loader.graph
+        applied = {key for key in executor.loader.applied_migrations if key in graph.nodes}
+        # Hojas del conjunto aplicado: su estado incluye a todos sus ancestros.
+        return sorted(
+            key
+            for key in applied
+            if not any(child.key in applied for child in graph.node_map[key].children)
+        )
 
     def _fixture_teardown(self):
         # Django's TRUNCATE flush omits unmanaged treasury tables that reference businesses.
@@ -109,7 +122,7 @@ class ProductStockLocationMigrationTests(TransactionTestCase):
         )
         try:
             with self.assertRaisesRegex(RuntimeError, "Corregí manualmente"):
-                executor.migrate(self.targets_0010)
+                executor.migrate([self.migrate_to])
         finally:
             physical_after_failure = OldProductStock.objects.get(pk=self.physical_stock.pk)
             zero_after_failure = OldProductStock.objects.get(pk=self.zero_stock.pk)
@@ -130,9 +143,12 @@ class ProductStockLocationMigrationTests(TransactionTestCase):
             OldProductStock.objects.filter(pk=self.inconsistent_stock.pk).delete()
 
         executor = MigrationExecutor(connection)
-        executor.migrate(self.targets_0010)
+        executor.migrate([self.migrate_to])
+        targets_0011 = self._applied_nodes()
+        self.assertIn(self.migrate_to, targets_0011)
+        self.assertNotIn(("inventory", "0012_stock_transfers"), targets_0011)
 
-        new_apps = executor.loader.project_state(self.targets_0010).apps
+        new_apps = MigrationExecutor(connection).loader.project_state(targets_0011).apps
         ProductStock = new_apps.get_model("inventory", "ProductStock")
         StockLocation = new_apps.get_model("inventory", "StockLocation")
 

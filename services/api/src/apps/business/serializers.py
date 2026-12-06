@@ -43,6 +43,26 @@ class CommercialSettingsSerializer(serializers.ModelSerializer):
     return value
 
 
+# Reglas que el servidor aplica al crear una venta (SaleCreateSerializer):
+# cliente obligatorio, caja abierta, venta sin stock y precio o descuento
+# negativo. Mismos nombres y tipos que CommercialSettingsSerializer y que el
+# bloque `commercial_settings` del snapshot POS offline.
+SALE_RULE_FIELDS = (
+  'require_customer_for_sales',
+  'block_sales_if_no_open_cash_session',
+  'allow_sell_without_stock',
+  'allow_negative_price_or_discount',
+)
+
+
+class SaleRulesSerializer(CommercialSettingsSerializer):
+  """Lectura de las reglas de venta para quien vende. Nunca escribe."""
+
+  class Meta(CommercialSettingsSerializer.Meta):
+    fields = list(SALE_RULE_FIELDS)
+    read_only_fields = list(SALE_RULE_FIELDS)
+
+
 class BusinessBillingProfileSerializer(serializers.ModelSerializer):
   tax_id_type_display = serializers.CharField(source='get_tax_id_type_display', read_only=True)
   vat_condition_display = serializers.CharField(source='get_vat_condition_display', read_only=True)

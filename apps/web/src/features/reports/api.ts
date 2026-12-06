@@ -5,6 +5,7 @@ import type {
   CashClosureListResponse,
   ReportPayment,
   ReportProductsResponse,
+  ReportFilterOptions,
   ReportPaymentsResponse,
   ReportSale,
   ReportSaleListResponse,
@@ -35,6 +36,10 @@ function sanitizeFilters(filters: ReportsFilters = {}) {
     query[key] = value;
   });
   return query;
+}
+
+export function getReportFilterOptions() {
+  return apiGet<ReportFilterOptions>('/api/v1/reports/filter-options/');
 }
 
 export function getReportsSummary(filters: ReportsFilters = {}) {

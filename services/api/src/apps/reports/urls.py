@@ -4,6 +4,7 @@ from .views import (
 	CashClosureDetailView,
 	CashClosureListView,
 	PaymentsReportView,
+	ReportFilterOptionsView,
 	ReportProductsView,
 	ReportSalesDetailView,
 	ReportSalesListView,
@@ -16,6 +17,7 @@ app_name = 'reports'
 
 urlpatterns = [
 	path('summary/', ReportSummaryView.as_view(), name='summary'),
+	path('filter-options/', ReportFilterOptionsView.as_view(), name='filter-options'),
 	path('sales/', ReportSalesListView.as_view(), name='sales-list'),
 	path('sales/<uuid:pk>/', ReportSalesDetailView.as_view(), name='sales-detail'),
 	path('payments/', PaymentsReportView.as_view(), name='payments'),

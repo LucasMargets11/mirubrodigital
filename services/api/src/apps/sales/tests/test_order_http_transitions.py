@@ -34,7 +34,9 @@ from rest_framework.test import APIClient
 from apps.accounts.models import AccountProfile, Membership, RolePermissionOverride
 from apps.accounts.rbac_registry import get_registry
 from apps.inventory.models import StockMovement
-from apps.inventory.services import register_stock_movement
+from django.core.exceptions import ValidationError as DjangoValidationError
+
+from apps.inventory.services import INSUFFICIENT_STOCK_MESSAGE, register_stock_movement
 # Importado como módulo: enlazar la clase de PR3.2 por nombre haría que el
 # runner la vuelva a descubrir y ejecutar dentro de esta suite.
 from apps.inventory.tests import test_stock_document_transitions as pr32
@@ -327,11 +329,64 @@ class OrderDeliverInsufficientStockHttpTests(TestCase):
 
         def spy(**kwargs):
             calls.append(kwargs['product'].pk)
-            result = register_stock_movement(**kwargs)
-            # El primer renglón llegó a escribir su salida antes del fallo.
-            if len(calls) == 1:
+            return register_stock_movement(**kwargs)
+
+        with patch.object(sales_views, 'register_stock_movement', side_effect=spy):
+            response = _post(self.client, order, 'deliver')
+
+        # Bloque A: la disponibilidad (con la reserva propia liberada) se
+        # verifica para todos los renglones antes de la primera salida.
+        self.assertEqual(calls, [])
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data['error'], f'No hay stock suficiente para entregar "{later.name_snapshot}". No se aplicó ningún cambio.')
+        self.assertEqual(response.data['code'], 'insufficient_stock')
+        self.assertEqual(response.data['item_id'], str(later.pk))
+        self.assertEqual(response.data['product_id'], str(later.product_id))
+        # 3 físicas − 1 reservada por el otro pedido = 2 libres para 4 pedidas.
+        self.assertEqual(response.data['available_stock'], '2.00')
+        self.assertEqual(response.data['requested_qty'], '4.00')
+        self.assertEqual(_snapshot(self.s, order), before)
+        self.assertEqual(_snapshot(self.s, self.other), other_before)
+        self.assertEqual(before['status'], Order.Status.READY_FOR_DELIVERY)
+        self.assertEqual(before['stock'][first.product_id], (Decimal('10'), Decimal('5')))
+        self.assertFalse(StockMovement.objects.filter(business=self.s.business, reason='order_delivery').exists())
+
+        # Con 4 físicas todavía no alcanza: una es la reserva del otro pedido
+        # y la entrega no la toma (bloque A). Antes, 4 alcanzaba.
+        stock.quantity = Decimal('4')
+        stock.save(update_fields=['quantity', 'updated_at'])
+        response = _post(self.client, order, 'deliver')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data['available_stock'], '3.00')
+
+        # Repuesto el saldo (4 propias + 1 ajena), la misma entrega se completa
+        # y la reserva del otro pedido queda intacta.
+        stock.quantity = Decimal('5')
+        stock.save(update_fields=['quantity', 'updated_at'])
+        response = _post(self.client, order, 'deliver')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['status'], Order.Status.DELIVERED)
+        other_after = _snapshot(self.s, self.other)
+        self.assertEqual(other_after['status'], other_before['status'])
+        self.assertEqual(other_after['items'], other_before['items'])
+        self.assertEqual(_stock(self.s, later.product).reserved_quantity, Decimal('1'))
+
+    def test_failure_after_first_output_rolls_back_everything(self):
+        # Fallo de salida después de la verificación (inyectado): la primera
+        # salida y todas las liberaciones de reserva se revierten.
+        order = _sales_order(self.s, status=Order.Status.READY_FOR_DELIVERY, reserve=True, quantity=Decimal('4'))
+        lines = list(order.items.select_related('product'))
+        first, later = lines[0], lines[1]
+        before = _snapshot(self.s, order)
+        other_before = _snapshot(self.s, self.other)
+        calls = []
+
+        def spy(**kwargs):
+            calls.append(kwargs['product'].pk)
+            if len(calls) == 2:
                 self.assertEqual(_stock(self.s, first.product).quantity, Decimal('6'))
-            return result
+                raise DjangoValidationError(INSUFFICIENT_STOCK_MESSAGE)
+            return register_stock_movement(**kwargs)
 
         with patch.object(sales_views, 'register_stock_movement', side_effect=spy):
             response = _post(self.client, order, 'deliver')
@@ -345,16 +400,7 @@ class OrderDeliverInsufficientStockHttpTests(TestCase):
         })
         self.assertEqual(_snapshot(self.s, order), before)
         self.assertEqual(_snapshot(self.s, self.other), other_before)
-        self.assertEqual(before['status'], Order.Status.READY_FOR_DELIVERY)
-        self.assertEqual(before['stock'][first.product_id], (Decimal('10'), Decimal('5')))
         self.assertFalse(StockMovement.objects.filter(business=self.s.business, reason='order_delivery').exists())
-
-        # Repuesto el saldo, la misma entrega se completa.
-        stock.quantity = Decimal('4')
-        stock.save(update_fields=['quantity', 'updated_at'])
-        response = _post(self.client, order, 'deliver')
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['status'], Order.Status.DELIVERED)
 
     def test_unexpected_database_error_hides_internal_text(self):
         from django.db import OperationalError

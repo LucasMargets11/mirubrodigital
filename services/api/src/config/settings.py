@@ -68,6 +68,7 @@ INSTALLED_APPS = [
   'apps.printables',
   'apps.notifications',
   'apps.leads',
+  'apps.imports',
 ]
 
 MIDDLEWARE = [
