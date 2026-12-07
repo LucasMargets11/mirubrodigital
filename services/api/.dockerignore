@@ -33,3 +33,7 @@ staticfiles/
 *.swp
 *.swo
 *~
+
+# Residuos de subidas antiguas y estado local de Celery beat (no son código)
+/business/
+/celerybeat-schedule

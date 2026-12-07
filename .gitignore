@@ -60,3 +60,10 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+
+# Archivos subidos en desarrollo y tests (MEDIA_ROOT = services/api/media)
+# y residuos de subidas y de Celery beat. Rutas ancladas: no afectan
+# services/api/src/apps/business (código).
+/services/api/media/
+/services/api/business/
+/services/api/celerybeat-schedule
