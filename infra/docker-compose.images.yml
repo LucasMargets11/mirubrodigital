@@ -1,0 +1,52 @@
+# Despliegue por imágenes construidas fuera del host (infra/build-images.sh).
+#
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml ...
+#
+# Variables (en el entorno o en infra/.env):
+#   MIRUBRO_API_IMAGE  imagen de API para api, celery-worker, celery-beat y migrate
+#                      (p. ej. mirubro-api:<sha12>), cargada antes con `docker load`
+#   MIRUBRO_WEB_IMAGE  imagen web construida con los NEXT_PUBLIC_* del entorno
+#
+# Diferencias con el compose base:
+#   - Sin `build:`: nada se compila en el host y nunca se descarga (pull_policy: never).
+#   - Una sola imagen de API para api, worker y beat.
+#   - Sin bind mount de generated/: pricing.json va dentro de la imagen.
+#   - La API arranca solo gunicorn: un arranque o reinicio NO migra.
+#     Las migraciones se ejecutan una sola vez, a mano, con el servicio `migrate`
+#     (perfil «migrate») y beat/worker detenidos:
+#       docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml \
+#         --profile migrate run --rm --no-deps migrate
+services:
+  api:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    command: ["gunicorn", "--bind=0.0.0.0:8000", "--workers=4", "--timeout=120", "--access-logfile=-", "--error-logfile=-", "config.wsgi:application"]
+
+  celery-worker:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+
+  celery-beat:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+
+  web:
+    build: !reset null
+    image: ${MIRUBRO_WEB_IMAGE:?MIRUBRO_WEB_IMAGE (p. ej. mirubro-web:<sha12>)}
+    pull_policy: never
+
+  migrate:
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    profiles: ["migrate"]
+    restart: "no"
+    # Modo «migrate» de docker-entrypoint.sh: migrate (metering apagado) + checks de base; sale.
+    command: ["migrate"]
+    env_file:
+      - ../services/api/.env
+    depends_on:
+      postgres:
+        condition: service_healthy

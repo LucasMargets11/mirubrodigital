@@ -69,6 +69,15 @@ COPY --from=builder /install /usr/local
 
 COPY . .
 
+# Canonical pricing catalog (repo-root generated/pricing.json, read by
+# apps/billing/canonical_pricing.py at import time). It lives outside this
+# build context, so it is supplied as the named build context "generated":
+#   compose: build.additional_contexts.generated: ../generated
+#   CLI:     docker buildx build --build-context generated=<repo>/generated ...
+# Only this file enters the image; api, worker and beat need no bind mount.
+COPY --from=generated pricing.json /app/generated/pricing.json
+RUN python -c "import json; json.load(open('/app/generated/pricing.json', encoding='utf-8'))"
+
 # Make entrypoint executable
 RUN chmod +x docker-entrypoint.sh
 
