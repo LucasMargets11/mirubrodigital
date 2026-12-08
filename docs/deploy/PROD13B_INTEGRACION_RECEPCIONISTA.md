@@ -16,7 +16,7 @@ validación).
 | Compose de Mi Rubro | `infra/docker-compose.yml`: postgres:16-alpine, redis:7-alpine, api (gunicorn), web, celery-worker, celery-beat. Imágenes construidas en el servidor (`build:`). Red única `infra_default` | **Reutilizado**: red `infra_default` (solo el TLS interno se une) y la API como destino del bot. **Sin modificaciones** al archivo |
 | PostgreSQL de Mi Rubro | Contenedor `mirubro-postgres`, volumen `postgres_data`, sin puertos. La app se conecta con `POSTGRES_USER`, el mismo que la imagen oficial crea como **superusuario** (o RDS si `POSTGRES_HOST` apunta afuera: no verificable desde aquí) | **No reutilizado** (§3) |
 | Redis / Celery | Broker y caché de Mi Rubro | El bot no usa Redis ni colas: nada que reutilizar |
-| Despliegue | Manual por SSH: `git checkout <tag>`, `compose build`, `run --rm api migrate`, `up`. Sin CI/CD | **Mismo mecanismo**: compose + script, imágenes construidas en el host con `ops/prod-image/build.sh` |
+| Despliegue | Manual por SSH: `git checkout <tag>`, `compose build`, `run --rm api migrate`, `up`. Sin CI/CD | compose + script. **Las imágenes del bot se construyen fuera del EC2** (§6): el host (t3.small, 2 GB) se quedó sin memoria en builds anteriores |
 | Recursos | Tipo de instancia y RAM libre del host **desconocidos** (sin acceso) | Verificar antes del corte (§6) |
 
 ## 2. Arquitectura elegida
@@ -132,13 +132,35 @@ Logs: json-file 10 MB × 5 por contenedor. `BOT_ENABLED` lo fija el compose
 
 ## 6. Comandos de despliegue (servidor, desde la raíz del checkout de Mi Rubro)
 
+**Imágenes: se construyen FUERA del EC2, nunca en el servidor.** El EC2 (t3.small,
+2 GB) quedó sin memoria en cada build hecho en el host; el build del bot suma
+~700 MB a lo que ya ocupa Mi Rubro (medido 2026-12-07). Ver también
+`docs/deploy/BUILD_IMAGENES_FUERA_DEL_HOST.md`.
+
+1. En la máquina de build (cualquier arquitectura), checkout del bot con el
+   commit elegido: `bash ops/prod-image/build.sh <sha>`. El script fija
+   `linux/amd64` (la del EC2), toma el contexto de `git archive` del commit,
+   etiqueta `agenterecep[-migrate]:<sha12>` con el label de revisión, se niega a
+   sobrescribir una etiqueta existente y comprueba la plataforma resultante.
+   Registrar los dos IDs (`docker image inspect -f '{{.Id}}'`).
+2. Exportar las dos imágenes juntas (`docker save`), copiar el archivo al host y
+   verificar su hash; en el host, `docker load` y comprobar que los IDs y el label
+   `org.opencontainers.image.revision` coinciden con lo registrado. Nada se
+   descarga ni compila en el host (`pull_policy: never`).
+3. Las imágenes anteriores no se borran: son la vuelta atrás (`.deployed`).
+
+Commit candidato a la fecha: `562c038` (2026-12-08, ensayo local en
+`docs/deploy/ENSAYO_RECEPCIONISTA_562c038.md`). `1490329` y sus imágenes quedan
+como referencia. Ningún tag de este documento está aprobado para producción.
+
 **Antes del primer despliegue** (una vez):
 
 ```bash
 free -m; df -h /var/lib/docker              # ≥ 1 GB RAM libre y ≥ 5 GB disco
 docker network ls | grep infra_default      # red de Mi Rubro (ajustar MIRUBRO_NETWORK si difiere)
-# Imágenes del bot desde el commit validado (checkout del bot en el host)
-(cd <checkout-bot> && git fetch && bash ops/prod-image/build.sh 1490329)   # → agenterecep[-migrate]:149032925025 (git archive del commit)
+# Imágenes del bot: cargadas con docker load (pasos 1–3 de arriba), nunca construidas aquí
+docker image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \
+  agenterecep:<sha12> agenterecep-migrate:<sha12>
 cd infra/recepcionista
 bash gen-internal-tls.sh                    # tls/; luego mover tls/ca.key fuera del servidor
 cp compose.env.example compose.env                      # TLS_UID/GID los imprime el paso anterior
@@ -154,7 +176,7 @@ docker compose -f ../docker-compose.yml exec -T api python manage.py provision_a
 Meta reintenta los webhooks):
 
 ```bash
-bash infra/recepcionista/deploy.sh deploy 149032925025
+bash infra/recepcionista/deploy.sh deploy <sha12>        # verifica commit y linux/amd64 de ambas imágenes
 bash infra/recepcionista/deploy.sh status
 ```
 

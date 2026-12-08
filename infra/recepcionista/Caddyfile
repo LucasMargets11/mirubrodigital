@@ -70,15 +70,18 @@ http://:8480 {
 	}
 }
 
-# Bot → Mi Rubro: solo la API de integración del agente, y solo desde la red
-# privada del bot (recepcionista-link). La firma HMAC la valida Mi Rubro.
+# Bot → Mi Rubro: solo la API de integración del agente y la autorización de
+# uso de IA (el bot la pide antes de cada llamada al modelo cuando
+# AI_USAGE_METERING_ENABLED=true; sin esta ruta recibe 404 y nunca llama al
+# modelo), y solo desde la red privada del bot (recepcionista-link). La firma
+# HMAC la valida Mi Rubro.
 https://mirubro-api.mirubro.internal:8443 {
 	tls /etc/caddy/tls/mirubro-api.crt /etc/caddy/tls/mirubro-api.key {
 		protocols tls1.2 tls1.3
 	}
 	@allowed {
 		remote_ip 172.31.213.0/28
-		path /api/v1/integrations/agent/*
+		path /api/v1/integrations/agent/* /api/internal/appointments/ai-usage/authorize/
 	}
 	handle @allowed {
 		request_body {
