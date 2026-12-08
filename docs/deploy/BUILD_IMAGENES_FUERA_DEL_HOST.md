@@ -205,3 +205,40 @@ timers, escritores y consumidores, colas y persistencia de Redis, reintentos de 
 origen de los volúmenes anónimos. El detalle está en el material privado. Lo único que queda
 para el día del corte es volver a contar los archivos de `/app/media` con los escritores
 detenidos.
+
+### Lecciones del 2026-12-08 (ensayos locales, sin tocar producción)
+
+- **Excepción de nginx para el webhook**: va en un `location =` exacto con `proxy_pass`, y
+  la redirección del resto va **dentro de `location /`**. Un `return 301` a nivel de `server`
+  se ejecuta antes de elegir `location` y anula la excepción. Ensayado con nginx 1.28.3:
+  - el POST conserva cuerpo, query y cabeceras;
+  - las dos URLs llegan a la misma ruta;
+  - en mantenimiento, las dos devuelven 503.
+- **`BASE_PUBLIC_URL`** solo arma la `notification_url` de Mercado Pago (suscripciones,
+  turnos y propinas), un diagnóstico de billing y un host de `ALLOWED_HOSTS`. Los `back_urls` y
+  los enlaces usan `FRONTEND_URL`. Tiene que apuntar al host que sirve la API sin redirigir.
+- **Recuperación ensayada de punta a punta** con datos ficticios y red interna. El orden fue:
+  1. conciliación si ya corrieron consumidores;
+  2. renombrar la base migrada y restaurar el respaldo final;
+  3. imágenes anteriores fijadas **por ID** (`docker tag <ID>`), no por etiqueta;
+  4. Redis anterior con el volumen elegido explícitamente (override `external`);
+  5. api y web verificadas;
+  6. estado de beat copiado a su destino, con dueño y hash comprobados, **antes** de arrancarlo;
+  7. worker con una tarea controlada verificada en el backend de resultados;
+  8. recién entonces beat.
+  
+  La conciliación compara agregados además de filas por timestamp, porque los borrados no dejan
+  timestamp.
+- **No reconstruir la versión anterior para un rollback**: con rangos de versión
+  (`celery>=5.3,<6.0`), una reconstrucción de hoy resuelve otra versión (celery 5.7.0) y el
+  worker no arranca. Solo sirven las imágenes que ya corren, identificadas por ID.
+- **Web de producción**: se construye solo con los `NEXT_PUBLIC_*` (públicos por definición),
+  verificados en el servidor sin imprimirlos. Durante el build, los hosts de producción se
+  resuelven a 127.0.0.1 (`--add-host`), para que `generateStaticParams` no consulte la API real;
+  el blog captura el error y no genera páginas estáticas.
+  - `--network none` no sirve: `pnpm install` y `next/font/google` necesitan red.
+  - La descarga de fuentes de Google falló una vez de forma transitoria; reintentar.
+  - Pico medido: unos 2,2 GB por encima de la base de la máquina. Nunca construir en el host.
+- **Memoria**: no mezclar consumo observado, límites (techos) y margen del host. La suma de
+  techos puede superar la RAM disponible; eso no es consumo, sino riesgo de swap u OOM si todos
+  crecen a la vez.
