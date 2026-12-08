@@ -17,7 +17,10 @@ afuera y despliega imágenes identificadas por commit e ID.
   montando `../generated` porque monta `services/api` entero sobre `/app`.
 - `infra/docker-compose.images.yml`: overlay para desplegar por imágenes (sin `build:`,
   `pull_policy: never`, una sola imagen de API, API sin migrar al arrancar, servicio
-  `migrate` de un solo uso con perfil `migrate`).
+  `migrate` de un solo uso con perfil `migrate`). «Sin montajes» vale solo para código y
+  `generated/`: el almacenamiento de datos va en volúmenes con nombre (ver «Almacenamiento»).
+- La imagen de API crea `/app/media` y `/app/var/beat` con dueño `appuser`, para que un
+  volumen con nombre vacío montado ahí quede escribible.
 - `infra/build-images.sh`: build desde `git archive` del commit, de a una imagen.
 
 `pricing.json` se genera a mano con `npx tsx apps/web/src/lib/pricing/export-json.ts` y se
@@ -49,6 +52,62 @@ docker run --rm --network none --entrypoint sha256sum mirubro-api:<sha12> /app/g
 
 Ambos valores, y el label `mirubro.pricing_json_sha256`, deben coincidir.
 
+## Almacenamiento
+
+### Qué guarda cada pieza (código de esta rama)
+
+| Dato | Dónde | Quién lo usa |
+|---|---|---|
+| Imágenes públicas (`menu/items`, `menu/categories`, `menu/branding/logos`, `business/logos`, fondos de carteles) | S3 si `AWS_STORAGE_BUCKET_NAME` está definido; si no, `/app/media` | API |
+| Facturas (`invoices/`), tesorería (`treasury/…`), `tax_backup/` y QR de propinas (`menu/tips/qr/`) | **siempre** `/app/media` (`FileSystemStorage`) | API escribe; el worker lee los documentos de tesorería |
+| Estado de Celery beat | archivo `celerybeat-schedule` | beat |
+| Broker y resultados de Celery, caché | Redis `/data` (RDB) | API, worker, beat |
+| Base de datos | volumen de PostgreSQL | todos |
+
+### Producción relevada el 2026-12-07 (solo lectura, versión `master` 4c7ebfe)
+
+| Pieza | Estado |
+|---|---|
+| Bucket S3 | configurado: las imágenes públicas están en S3 (15 referencias en la base, todas a S3) |
+| `/app/media` en api, worker y beat | **no existe**; la capa escribible de la API pesa 0 B; ninguna fila referencia archivos en disco |
+| Montajes de api, worker y beat | solo `generated/` en solo lectura; **ningún volumen para `/app/media`** |
+| Celery beat | `/app/celerybeat-schedule` en la **capa escribible** del contenedor (32 KB) |
+| Redis | volumen **anónimo** en `/data` (116 KB), RDB activo (`save 3600 1 300 100 60 10000`), AOF apagado; cola `celery` vacía al relevar |
+| PostgreSQL | volumen con nombre `infra_postgres_data` (76 MB) |
+| Otros volúmenes | dos volúmenes anónimos **sin contenedor** (uno de 680 MB, otro de 8 KB): origen sin identificar; no tocar hasta saber qué son |
+
+**Bloqueo de despliegue (vigente en el compose base actual):** cualquier documento que se
+suba en producción (facturas, tesorería, `tax_backup`, QR de propinas) queda en la capa
+escribible del contenedor de la API, se pierde al recrearlo y el worker no lo ve. Hoy no hay
+ninguno, pero puede haberlos el día del corte: hay que volver a contarlos con los escritores
+detenidos, inmediatamente antes de reemplazar contenedores.
+
+### Paso a volúmenes con nombre (overlay de imágenes)
+
+El overlay monta `mirubro_media` (api, worker, migrate), `mirubro_beat_state` (beat,
+`--schedule /app/var/beat/celerybeat-schedule`) y `mirubro_redis_data` (Redis). Un volumen
+nuevo empieza **vacío**: antes de recrear los contenedores hay que copiar lo existente.
+Técnica ensayada localmente con datos ficticios (2026-12-07), con escritores detenidos:
+
+1. **Media**: contar y listar con `sha256sum` los archivos de `/app/media` en los
+   contenedores actuales de api y worker. Si hay alguno: `docker cp <contenedor>:/app/media/.`
+   hacia un contenedor auxiliar sin red que extrae en el volumen nuevo y deja dueño
+   `1000:1000`; comparar la lista de hashes de origen y destino (deben ser idénticas).
+2. **Redis**: con API, worker y beat detenidos, `SAVE`, detener Redis y copiar `/data` del
+   volumen anónimo al volumen nuevo con `cp -a` en un contenedor auxiliar (origen en solo
+   lectura); comparar el hash de `dump.rdb` y comprobar una clave tras arrancar.
+3. **Beat**: copiar `celerybeat-schedule` al volumen nuevo, o aceptar que beat lo regenere
+   (pierde solo la marca de última ejecución de cada tarea; revisar qué tareas correrían
+   enseguida).
+4. No borrar el contenedor viejo ni el volumen anónimo hasta terminar el corte y la
+   ventana de vuelta atrás.
+
+Prueba local (proyecto descartable, red sin salida, datos ficticios): archivo subido por la
+API leído por el worker con el mismo hash; tras `up --force-recreate` de redis, api, worker y
+beat (contenedores nuevos), el archivo, la clave de Redis y el estado de beat siguen; el
+volumen nuevo queda escribible por `appuser`. La copia desde capa escribible y desde volumen
+anónimo conservó los hashes.
+
 ## Despliegue por imágenes: RUNBOOK PENDIENTE
 
 **No hay todavía un procedimiento de corte aprobado. Este documento no contiene comandos
@@ -76,20 +135,43 @@ El runbook del corte tiene que cubrir, en este orden, y cada punto con su verifi
      `mirubro-recepcionista-*` (backup, monitor, pull);
    - cualquier `cron`, timer o script del host que hoy no está documentado: **relevarlo en el
      servidor antes de escribir el runbook**.
-4. **Respaldo final**: con todos los escritores detenidos, `pg_dump` completo, copiado fuera
-   del host y verificado (restauración de prueba o `pg_restore --list` y tamaño), más snapshot
-   EBS. Sin respaldo verificado no se migra.
+4. **Respaldo final y almacenamiento**: con todos los escritores detenidos:
+   - `pg_dump` completo, copiado fuera del host, más snapshot EBS.
+   - **Ensayo de restauración obligatorio**: restaurar ese mismo archivo en una base
+     descartable aislada (no en producción) y comprobar que termina sin errores, que las
+     tablas principales tienen los conteos esperados y que `showmigrations` coincide con
+     producción. `pg_restore --list` solo prueba que el índice del archivo se puede leer:
+     **no** demuestra que restaure. Sin restauración ensayada no se migra.
+   - Copia de media, Redis y beat a los volúmenes con nombre (sección «Almacenamiento»),
+     con listas de hashes de origen y destino iguales.
 5. **Migración, una sola vez**: servicio `migrate` del overlay, con la API y los workers
    detenidos; registrar salida y duración. Si falla: no reintentar a ciegas; decidir entre
    restaurar el respaldo y volver a las imágenes anteriores.
-6. **Arranque y comprobación sin tráfico público**: `api` (sin migrar), `celery-worker`,
-   `celery-beat`, `web`; `/api/v1/health/`, `showmigrations` sin pendientes, `ping` de Celery,
-   páginas principales vía loopback.
-7. **Reapertura**: retirar el mantenimiento en nginx, verificar webhooks y tareas programadas,
-   y vigilar memoria y errores.
-8. **Vuelta atrás**: imágenes anteriores retagueadas + restauración del respaldo del paso 4
-   (con 86 migraciones no hay reversa confiable solo con código).
+6. **Comprobación de arranque, sin tráfico público y sin procesar tareas reales**:
+   - arrancar `api` (no migra) y `web`; comprobar `/api/v1/health/`, `showmigrations` sin
+     pendientes y las páginas principales por loopback;
+   - **beat sigue detenido**;
+   - el worker, si se quiere comprobar, arranca solo contra una cola de verificación que no
+     usa la aplicación (no la cola `celery`): `ping` y una tarea inocua; después se detiene.
+     Las tareas que hayan quedado en la cola real (paso 3) no se procesan todavía.
+7. **Habilitación de tareas** (solo con el paso 6 completo): decidir qué hacer con las
+   tareas pendientes en Redis; arrancar `celery-worker` con su cola real y verificar que
+   procesa sin errores; recién después arrancar `celery-beat` y revisar qué tareas dispara
+   al iniciar.
+8. **Reapertura**: retirar el mantenimiento en nginx, verificar webhooks entrantes y vigilar
+   memoria y errores.
+9. **Vuelta atrás**:
+   - **Antes de reabrir escrituras (pasos 5 a 7)**: imágenes anteriores retagueadas +
+     restauración del respaldo del paso 4 + volúmenes anteriores. No se pierde nada porque
+     nadie escribió después del respaldo. Con 86 migraciones no hay reversa confiable solo
+     con código.
+   - **Después de reabrir (paso 8)**: restaurar el respaldo del paso 4 **borraría todas las
+     operaciones nuevas** (ventas, cobros, pagos recibidos por webhook, documentos subidos).
+     No es una vuelta atrás automática: requiere una decisión explícita y un plan de
+     conciliación específico (qué se exporta antes, cómo se reingresa, qué se avisa a
+     clientes y proveedores de pago). Preferir corregir hacia adelante salvo daño de datos.
 
 Pendiente de relevar en el servidor (solo lectura) para completar el runbook: configuración
 de nginx y cómo poner mantenimiento, crontab y timers del host, colas de Redis, ventana de
-reintentos de los webhooks.
+reintentos de los webhooks, origen de los dos volúmenes anónimos sin contenedor, y cantidad
+de archivos en `/app/media` de cada contenedor el día del corte.
