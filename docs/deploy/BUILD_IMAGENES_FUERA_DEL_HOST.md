@@ -160,16 +160,26 @@ El runbook del corte tiene que cubrir, en este orden, y cada punto con su verifi
    al iniciar.
 8. **Reapertura**: retirar el mantenimiento en nginx, verificar webhooks entrantes y vigilar
    memoria y errores.
-9. **Vuelta atrás**:
-   - **Antes de reabrir escrituras (pasos 5 a 7)**: imágenes anteriores retagueadas +
-     restauración del respaldo del paso 4 + volúmenes anteriores. No se pierde nada porque
-     nadie escribió después del respaldo. Con 86 migraciones no hay reversa confiable solo
-     con código.
+9. **Vuelta atrás**: lo que decide si se pierde algo no es nginx, sino si ya corrió algún
+   escritor o consumidor real después del respaldo del paso 4.
+   - **Mientras todos los escritores y consumidores reales sigan detenidos (pasos 5 y 6)**:
+     imágenes anteriores retagueadas + restauración del respaldo del paso 4 + volúmenes
+     anteriores. Solo en esta ventana no se pierden operaciones, porque nadie escribió
+     después del respaldo (la migración y las comprobaciones del paso 6 no cuentan como
+     operaciones de negocio; el worker de verificación no toca la cola real). Con 86
+     migraciones no hay reversa confiable solo con código.
+   - **Desde que se habilitan worker o beat (paso 7), aunque nginx siga en mantenimiento**:
+     las tareas pueden haber escrito en la base y producido efectos externos (mensajes,
+     correos, llamadas a Mercado Pago u otros proveedores, documentos generados). Restaurar
+     el respaldo del paso 4 deshace las escrituras pero **no** los efectos externos. Antes de
+     restaurar hay que relevar qué tareas corrieron (logs de worker y beat, resultados en
+     Redis) y evaluar sus escrituras y efectos; requiere una decisión explícita.
    - **Después de reabrir (paso 8)**: restaurar el respaldo del paso 4 **borraría todas las
-     operaciones nuevas** (ventas, cobros, pagos recibidos por webhook, documentos subidos).
-     No es una vuelta atrás automática: requiere una decisión explícita y un plan de
-     conciliación específico (qué se exporta antes, cómo se reingresa, qué se avisa a
-     clientes y proveedores de pago). Preferir corregir hacia adelante salvo daño de datos.
+     operaciones nuevas** (ventas, cobros, pagos recibidos por webhook, documentos subidos),
+     además de lo anterior. No es una vuelta atrás automática: requiere una decisión
+     explícita y un plan de conciliación específico (qué se exporta antes, cómo se
+     reingresa, qué se avisa a clientes y proveedores de pago). Preferir corregir hacia
+     adelante salvo daño de datos.
 
 Pendiente de relevar en el servidor (solo lectura) para completar el runbook: configuración
 de nginx y cómo poner mantenimiento, crontab y timers del host, colas de Redis, ventana de
