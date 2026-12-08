@@ -275,6 +275,12 @@ preflight() {
     || die "no existe la imagen local agenterecep-migrate:$tag"
   [ "$rev_app" = "$rev_mig" ] && [ "${rev_app:0:12}" = "$tag" ] \
     || die "las imágenes no son del commit $tag (runtime=$rev_app migrate=$rev_mig)"
+  # Construidas fuera del host para el EC2 (ops/prod-image/build.sh fija linux/amd64)
+  local img plat
+  for img in "agenterecep:$tag" "agenterecep-migrate:$tag"; do
+    plat="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$img")"
+    [ "$plat" = linux/amd64 ] || die "$img es $plat, se espera linux/amd64"
+  done
   # shellcheck disable=SC1090
   local net; net="$(. "$COMPOSE_ENV"; echo "${MIRUBRO_NETWORK:-infra_default}")"
   docker network inspect "$net" >/dev/null 2>&1 \

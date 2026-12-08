@@ -144,7 +144,14 @@ services:
       - ./tls/recepcionista.key:/etc/caddy/tls/recepcionista.key:ro
       - ./tls/mirubro-api.crt:/etc/caddy/tls/mirubro-api.crt:ro
       - ./tls/mirubro-api.key:/etc/caddy/tls/mirubro-api.key:ro
-    tmpfs: [/data, /config]
+    # /data: Caddy guarda ahí instance.uuid, last_clean.json y locks/ (limpieza
+    # de su almacenamiento TLS; sin ACME no hay certificados). Debe ser del
+    # mismo uid/gid con que corre (si no: «mkdir /data/caddy: permission
+    # denied»), solo para él (0700) y chico. /config no se escribe
+    # (persist_config off)
+    tmpfs:
+      - /data:uid=${RECEPCIONISTA_TLS_UID:-1000},gid=${RECEPCIONISTA_TLS_GID:-1000},mode=0700,size=1m
+      - /config
     # PROD-13C: solo el webhook de Meta, solo en loopback (host_ip fijo, no
     # configurable): lo alcanza el nginx del host, nunca Internet ni la LAN.
     # Docker publica a través de la red "mirubro" (las internas no permiten)
