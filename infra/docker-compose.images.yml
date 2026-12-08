@@ -12,10 +12,10 @@
 #   - Una sola imagen de API para api, worker y beat.
 #   - Sin bind mount de generated/: pricing.json va dentro de la imagen.
 #   - La API arranca solo gunicorn: un arranque o reinicio NO migra.
-#     Las migraciones se ejecutan una sola vez, a mano, con el servicio `migrate`
-#     (perfil «migrate») y beat/worker detenidos:
-#       docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml \
-#         --profile migrate run --rm --no-deps migrate
+#   - Las migraciones van en el servicio `migrate` (perfil «migrate», un solo uso).
+#     Cuándo y cómo se ejecuta lo define el runbook del corte, que está PENDIENTE
+#     (docs/deploy/BUILD_IMAGENES_FUERA_DEL_HOST.md): exige mantenimiento, todos los
+#     escritores detenidos (API incluida) y respaldo verificado antes de migrar.
 services:
   api:
     build: !reset null

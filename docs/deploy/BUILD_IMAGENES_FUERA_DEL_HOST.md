@@ -49,15 +49,47 @@ docker run --rm --network none --entrypoint sha256sum mirubro-api:<sha12> /app/g
 
 Ambos valores, y el label `mirubro.pricing_json_sha256`, deben coincidir.
 
-## Despliegue por imágenes (resumen; el procedimiento completo va en el runbook del corte)
+## Despliegue por imágenes: RUNBOOK PENDIENTE
 
-```bash
-COMPOSE="docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml"
-export MIRUBRO_API_IMAGE=mirubro-api:<sha12> MIRUBRO_WEB_IMAGE=mirubro-web:<sha12>
-$COMPOSE stop celery-beat celery-worker
-$COMPOSE --profile migrate run --rm --no-deps migrate        # una sola vez
-$COMPOSE up -d --no-build api web celery-worker celery-beat
-```
+**No hay todavía un procedimiento de corte aprobado. Este documento no contiene comandos
+para producción.** El overlay `docker-compose.images.yml` solo resuelve cómo se arrancan
+las imágenes (API sin migrar, `migrate` de un solo uso); no define el corte.
 
-Antes: retaguear las imágenes en servicio, respaldar la base y verificar los IDs cargados.
-`api` ya no migra al arrancar ni al reiniciarse.
+El runbook del corte tiene que cubrir, en este orden, y cada punto con su verificación:
+
+1. **Preparación sin corte**: imágenes cargadas con `docker load` y sus IDs verificados;
+   imágenes en servicio retagueadas (no se borra ninguna); ensayo previo de migración sobre
+   una copia restaurada de la base, con duración y memoria medidas.
+2. **Mantenimiento y cierre de escrituras**: la aplicación **no tiene modo mantenimiento**.
+   Hay que definir cómo se corta el tráfico en el nginx del host (fuera del repositorio):
+   página de mantenimiento para la web y respuesta 503 para `/api/`, incluidos los webhooks
+   entrantes. Mercado Pago reintenta las notificaciones rechazadas; confirmar su ventana de
+   reintentos antes de fijar la duración máxima del corte.
+3. **Drenaje y detención de todos los escritores**:
+   - `api` (gunicorn: esperar las solicitudes en curso, `--timeout 120`), incluido
+     `POST /api/v1/billing/mercadopago/webhook`, los callbacks OAuth de Mercado Pago del
+     negocio y los endpoints del agente (`/api/v1/integrations/agent/`, `/api/internal/…`);
+   - `celery-beat` primero (deja de encolar) y `celery-worker` después, sin tareas en curso;
+     decidir qué hacer con las tareas que queden en Redis;
+   - `web` (no escribe en la base, pero sus acciones pasan por la API);
+   - si el recepcionista está desplegado: el bot y su webhook de Meta, y los timers
+     `mirubro-recepcionista-*` (backup, monitor, pull);
+   - cualquier `cron`, timer o script del host que hoy no está documentado: **relevarlo en el
+     servidor antes de escribir el runbook**.
+4. **Respaldo final**: con todos los escritores detenidos, `pg_dump` completo, copiado fuera
+   del host y verificado (restauración de prueba o `pg_restore --list` y tamaño), más snapshot
+   EBS. Sin respaldo verificado no se migra.
+5. **Migración, una sola vez**: servicio `migrate` del overlay, con la API y los workers
+   detenidos; registrar salida y duración. Si falla: no reintentar a ciegas; decidir entre
+   restaurar el respaldo y volver a las imágenes anteriores.
+6. **Arranque y comprobación sin tráfico público**: `api` (sin migrar), `celery-worker`,
+   `celery-beat`, `web`; `/api/v1/health/`, `showmigrations` sin pendientes, `ping` de Celery,
+   páginas principales vía loopback.
+7. **Reapertura**: retirar el mantenimiento en nginx, verificar webhooks y tareas programadas,
+   y vigilar memoria y errores.
+8. **Vuelta atrás**: imágenes anteriores retagueadas + restauración del respaldo del paso 4
+   (con 86 migraciones no hay reversa confiable solo con código).
+
+Pendiente de relevar en el servidor (solo lectura) para completar el runbook: configuración
+de nginx y cómo poner mantenimiento, crontab y timers del host, colas de Redis, ventana de
+reintentos de los webhooks.
