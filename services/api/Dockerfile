@@ -85,8 +85,12 @@ RUN chmod +x docker-entrypoint.sh
 RUN DJANGO_SECRET_KEY=build-placeholder DJANGO_DEBUG=False \
     python manage.py collectstatic --noinput
 
-# Non-root user for security
+# Non-root user for security.
+# /app/media (MEDIA_ROOT) and /app/var/beat (Celery beat state) exist in the
+# image owned by appuser so that an empty named volume mounted there is
+# initialised writable for the app (see infra/docker-compose.images.yml).
 RUN useradd -r -s /usr/sbin/nologin -u 1000 appuser \
+    && mkdir -p /app/media /app/var/beat \
     && chown -R appuser:appuser /app
 USER appuser
 
