@@ -66,7 +66,7 @@ avisos ni errores de almacenamiento (queda solo `admin endpoint disabled`, esper
 | Prueba | Resultado |
 |---|---|
 | `smoke.sh 562c03808456` | **27/27** (incluye rechazo de placeholder, verify token corto, `WHATSAPP_ACCESS_TOKEN` global, `OPENAI_BASE_URL` ajena y ningún secreto ficticio en el log) |
-| Tests unitarios de las correcciones (`env.validation`, `http-body-parsing`, `mirubro-config.util`) y `tsc` | 67/67, OK (Node 22 local; la imagen usa Node 24) |
+| Tests unitarios de las correcciones (`env.validation`, `http-body-parsing`, `mirubro-config.util`) y `tsc` | 67/67, OK con Node 22 local; repetidos el 2026-12-08 con Node 24.23.0 (etapa `build` de la imagen, mismo commit, sin red): 67/67 |
 | Verificación del webhook (GET por Caddy :8480) | Token exacto: 200 con el challenge. Mismo largo distinto, un carácter de más, prefijo o sin token: 403. El token no aparece en logs de Caddy ni del bot |
 | Lote de Meta | 3 mensajes de 3 personas + 2 estados en un POST: `processedMessages 3, processedStatuses 2`, 3 primeros contactos, 3 respuestas |
 | Límite de tamaño (3 MiB = 3 145 728 bytes) | Por Caddy y directo al bot: 3 145 000 bytes → 200; 3 146 000 y 3 300 000 → 413. Referencia `1490329` directo: 200 KB → 413 |

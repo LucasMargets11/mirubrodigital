@@ -108,11 +108,30 @@ beat (contenedores nuevos), el archivo, la clave de Redis y el estado de beat si
 volumen nuevo queda escribible por `appuser`. La copia desde capa escribible y desde volumen
 anónimo conservó los hashes.
 
-## Despliegue por imágenes: RUNBOOK PENDIENTE
+## Despliegue por imágenes: runbook preparado, NO aprobado ni ejecutado
 
-**No hay todavía un procedimiento de corte aprobado. Este documento no contiene comandos
-para producción.** El overlay `docker-compose.images.yml` solo resuelve cómo se arrancan
-las imágenes (API sin migrar, `migrate` de un solo uso); no define el corte.
+Desde el 2026-12-08 hay un runbook con comandos exactos, comprobaciones y condiciones de
+interrupción, más un manifiesto de entrega. Están **fuera de este repositorio** porque
+contienen detalles del servidor de producción. Este documento sigue sin comandos para
+producción. El overlay `docker-compose.images.yml` solo resuelve cómo arrancan las
+imágenes (API sin migrar, `migrate` de un solo uso).
+
+Lo que el runbook fija y vale en general:
+- **Webhooks**: Mercado Pago espera 200/201 en 22 s y, si no lo recibe, reintenta cada 15 min
+  (después con intervalos más largos), así que un 503 de mantenimiento es seguro. Mi Rubro
+  responde 200 una vez guardada la entrega y reintenta él mismo (`billing.retry_failed_webhooks`).
+  Una **redirección no es una respuesta válida**: la URL de notificación tiene que apuntar al
+  host que sirve la API sin redirigir. Meta/WhatsApp (bot) reintenta hasta 7 días y puede
+  duplicar.
+- **Todo `up`/`run` del compose nuevo con `--no-deps` y servicios explícitos**: PostgreSQL
+  no se recrea y nada arranca sin pedirlo.
+- **Recuperación** = respaldo final + imágenes anteriores + `generated/pricing.json` de la
+  versión anterior (las imágenes viejas no lo traen: lo montan del checkout; una imagen vieja
+  construida fuera del host necesita ese archivo montado). Nunca `migrate` hacia atrás.
+- **Ventana sin pérdida**: termina al habilitar el primer consumidor real (worker, beat o
+  bot), aunque nginx siga en mantenimiento (ver el paso 9).
+- Antes del corte, `precheck` de la release tiene que pasar: la candidata exige
+  `MP_TOKEN_ENCRYPTION_KEY` (`merchant_payments.E001`).
 
 El runbook del corte tiene que cubrir, en este orden, y cada punto con su verificación:
 
@@ -181,7 +200,8 @@ El runbook del corte tiene que cubrir, en este orden, y cada punto con su verifi
      reingresa, qué se avisa a clientes y proveedores de pago). Preferir corregir hacia
      adelante salvo daño de datos.
 
-Pendiente de relevar en el servidor (solo lectura) para completar el runbook: configuración
-de nginx y cómo poner mantenimiento, crontab y timers del host, colas de Redis, ventana de
-reintentos de los webhooks, origen de los dos volúmenes anónimos sin contenedor, y cantidad
-de archivos en `/app/media` de cada contenedor el día del corte.
+Relevado en el servidor (solo lectura, 2026-12-08): nginx y su mantenimiento, cron y
+timers, escritores y consumidores, colas y persistencia de Redis, reintentos de webhooks y
+origen de los volúmenes anónimos. El detalle está en el material privado. Lo único que queda
+para el día del corte es volver a contar los archivos de `/app/media` con los escritores
+detenidos.
