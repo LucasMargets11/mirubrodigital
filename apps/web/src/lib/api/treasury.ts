@@ -420,3 +420,59 @@ export interface DashboardFinanceSummary {
 export function getDashboardFinanceSummary() {
   return apiGet<DashboardFinanceSummary>('/api/v1/treasury/dashboard/finance-summary/');
 }
+
+// T2.1: ventas cuyo cobro no se pudo registrar en Tesorería al crearlas.
+export type SaleTreasuryStatus =
+  | 'posted'
+  | 'posted_cancelled_sale'
+  | 'legacy_total'
+  | 'incomplete'
+  | 'not_used'
+  | 'nothing_to_post'
+  | 'awaiting_collection'
+  | 'legacy_no_income';
+
+export interface SaleTreasuryIssueAttempt {
+  at: string;
+  by: string;
+  by_id: number | null;
+  result: SaleTreasuryStatus;
+  written: number;
+  detail: string;
+}
+
+export interface SaleTreasuryIssue {
+  sale_id: string;
+  sale_number: number;
+  sale_status: string;
+  sale_created_at: string;
+  total: string;
+  payments: { method: string; method_label: string; amount: string }[];
+  treasury_status: SaleTreasuryStatus;
+  /** T2b: importe de pagos todavía no registrados en Tesorería. */
+  pending_to_register?: string;
+  /** Saldo de la venta aún no cobrado. */
+  pending_collection?: string;
+  detail: string;
+  detected_detail: string;
+  detected_at: string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  attempts: SaleTreasuryIssueAttempt[];
+  postings: { account: string; amount: string; method: string | null }[];
+  written?: number;
+  error?: string;
+}
+
+export interface SaleTreasuryIssueList {
+  open_count: number;
+  results: SaleTreasuryIssue[];
+}
+
+export function listSaleTreasuryIssues(status: 'open' | 'resolved' | 'all' = 'open') {
+  return apiGet<SaleTreasuryIssueList>(`/api/v1/treasury/sale-issues/?status=${status}`);
+}
+
+export function recoverSaleTreasuryIssue(saleId: string) {
+  return apiPost<SaleTreasuryIssue>(`/api/v1/treasury/sale-issues/${saleId}/recover/`);
+}

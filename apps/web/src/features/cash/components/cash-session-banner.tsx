@@ -46,7 +46,7 @@ export function CashSessionBanner({ session, loading, canManage, onOpenRequest }
             <div>
                 <p className="text-xs font-semibold uppercase tracking-wide text-emerald-600">Caja abierta</p>
                 <h2 className="text-2xl font-semibold text-slate-900">
-                    {session.register?.name ?? 'Caja principal'} · {formatCurrency(session.opening_cash_amount)}
+                    {session.register?.name ?? 'Sin caja asignada'} · {formatCurrency(session.opening_cash_amount)}
                 </h2>
                 <p className="text-sm text-slate-600">
                     Apertura {formatDateTime(session.opened_at)}

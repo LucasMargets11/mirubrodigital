@@ -96,7 +96,10 @@ class ReportsAPITests(APITestCase):
     return sale
 
   def _create_session(self, business: Business) -> CashSession:
-    register = CashRegister.objects.create(business=business, name='Caja Test')
+    # cash_register_unique_name_per_business: cada sesión de prueba usa su
+    # propia caja con nombre distinto dentro del negocio.
+    index = CashRegister.objects.filter(business=business).count() + 1
+    register = CashRegister.objects.create(business=business, name=f'Caja Test {index}')
     session = CashSession.objects.create(
       business=business,
       register=register,

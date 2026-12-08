@@ -18,6 +18,7 @@
  *   POST /api/v1/pos/cash/current/movements/
  */
 import { ApiError } from '@/lib/api/client';
+import { posApiErrorText } from './pos-error';
 import type {
   CounterOrderPayload,
   CounterOrderResponse,
@@ -40,6 +41,7 @@ import type {
   PosCashMovement,
   PosCashMovementRequest,
   PosCashOpenRequest,
+  PosCashRegistersResponse,
   PosCashSessionResponse,
   PosCategoriesResponse,
   PosCustomerCreatePayload,
@@ -76,7 +78,7 @@ async function posFetch<T>(
   if (!response.ok) {
     const payload: PosApiErrorPayload = await response.json().catch(() => ({}));
     const message =
-      payload.error ?? payload.detail ?? 'Error inesperado en la API operativa';
+      posApiErrorText(payload) ?? 'Error inesperado en la API operativa';
     throw new ApiError(message, response.status, payload);
   }
 
@@ -183,6 +185,16 @@ export function isPinChangeRequired(err: unknown): boolean {
  */
 export function posGetCurrentCashSession(token: string): Promise<PosCashSessionResponse> {
   return posFetch<PosCashSessionResponse>('/api/v1/pos/cash/current/', token, {
+    method: 'GET',
+  });
+}
+
+/**
+ * GET /api/v1/pos/cash/registers/
+ * Physical registers the employee may open a session on (with `in_use`).
+ */
+export function posGetCashRegisters(token: string): Promise<PosCashRegistersResponse> {
+  return posFetch<PosCashRegistersResponse>('/api/v1/pos/cash/registers/', token, {
     method: 'GET',
   });
 }

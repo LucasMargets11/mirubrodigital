@@ -175,6 +175,10 @@ class CustomerDetailView(generics.RetrieveUpdateDestroyAPIView):
   def retrieve(self, request, *args, **kwargs):
     instance = self.get_object()
     data = self.get_serializer(instance).data
+    # IMP-2: avisos «Datos por revisar» de un cliente importado (motivo
+    # legible, sin valores originales; ver CustomerDataReviewView).
+    from apps.imports.customer_review import pending_review
+    data['data_review'] = pending_review(instance)
     if _includes_appointments_summary(request):
       from apps.appointments.services.customer_summary import build_customer_appointments_summary
       data['appointments_summary'] = build_customer_appointments_summary(
@@ -186,6 +190,27 @@ class CustomerDetailView(generics.RetrieveUpdateDestroyAPIView):
     if instance.is_active:
       instance.is_active = False
       instance.save(update_fields=['is_active', 'updated_at'])
+
+
+class CustomerDataReviewView(generics.GenericAPIView):
+  """IMP-2: valores originales retenidos y estado técnico del origen.
+
+  Solo con `manage_customers` (quien puede corregir el dato). Los valores
+  retenidos, como un teléfono con varios números, no se habilitan para
+  WhatsApp, envíos ni emparejamiento: solo se muestran para revisarlos.
+  """
+
+  permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
+  required_entitlement = CUSTOMER_CORE_ENTITLEMENTS
+  permission_map = {'GET': 'manage_customers'}
+
+  def get_queryset(self):
+    business = getattr(self.request, 'business')
+    return _own_customer_queryset(Customer.objects.filter(business=business), self.request)
+
+  def get(self, request, *args, **kwargs):
+    from apps.imports.customer_review import review_detail
+    return Response(review_detail(self.get_object()))
 
 
 class CustomerSalesView(generics.ListAPIView):

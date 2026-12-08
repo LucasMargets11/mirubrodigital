@@ -1,270 +1,149 @@
 "use client";
 
-import { useCallback, useDeferredValue, useEffect, useId, useMemo, useState } from 'react';
-import { z } from 'zod';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { ShoppingCart } from 'lucide-react';
 
 import { StockStatusSelect } from '@/components/app/stock-status-select';
-import { Modal } from '@/components/ui/modal';
 import { SortableHeader } from '@/components/ui/sortable-header';
-import {
-    useCreateMovement,
-    useProducts,
-    useProductCategories,
-    useStockLevels,
-    useStockMovements,
-} from '@/features/gestion/hooks';
-import type { ProductStock, StockMovement } from '@/features/gestion/types';
-import { ApiError } from '@/lib/api/client';
-import { useTableSort, sortArray, type ColumnConfig } from '@/lib/table/useTableSort';
+import { useProductCategories } from '@/features/gestion/hooks';
+import { activeLocations, formatStockQty } from '@/features/gestion/stock-locations/format';
+import { useStockByLocation, useStockLocations } from '@/features/gestion/stock-locations/hooks';
+import type {
+    PrimaryStockStatus,
+    StockByLocationEntry,
+    StockByLocationRow,
+} from '@/features/gestion/stock-locations/types';
+import { ReportsPagination } from '@/modules/reports/components/pagination';
 
-const movementSchema = z.object({
-    product_id: z.string().uuid('Seleccioná un producto'),
-    movement_type: z.enum(['IN', 'OUT', 'ADJUST', 'WASTE']),
-    quantity: z.string().min(1, 'Ingresa una cantidad'),
-    note: z.string().optional(),
-});
+import { MovementModal } from './components/movement-modal';
 
-type MovementForm = z.infer<typeof movementSchema>;
-
-const movementLabels: Record<MovementForm['movement_type'], string> = {
-    IN: 'Entrada',
-    OUT: 'Salida',
-    ADJUST: 'Ajuste',
-    WASTE: 'Merma',
-};
+const PAGE_SIZE = 25;
 
 type StockClientProps = {
+    /** `manage_stock`: salidas, ajustes y mermas. */
     canManage: boolean;
+    /** `receive_stock`: entradas. */
+    canReceive?: boolean;
     canManagePurchases?: boolean;
     initialStatus?: string;
     initialAction?: 'movement';
     initialProductId?: string;
 };
 
-export function StockClient({ canManage, canManagePurchases = false, initialStatus = '', initialAction, initialProductId }: StockClientProps) {
+const statusBadges: Record<PrimaryStockStatus, { className: string; label: string }> = {
+    ok: { className: 'bg-emerald-100 text-emerald-700', label: 'En orden' },
+    low: { className: 'bg-amber-100 text-amber-700', label: 'Stock bajo' },
+    out: { className: 'bg-rose-100 text-rose-700', label: 'Sin stock' },
+};
+
+/**
+ * Disponible = físico − reservado (bloque A). Stock conserva la diferencia
+ * real: si el físico quedó por debajo de lo reservado se muestra en negativo
+ * y se explica el faltante (Caja, en cambio, muestra 0 vendibles).
+ */
+function AvailableText({ entry }: { entry: StockByLocationEntry }) {
+    const available = Number(entry.available_quantity);
+    if (available < 0) {
+        return (
+            <span
+                className="font-semibold text-rose-600"
+                title={`Faltan ${formatStockQty(Math.abs(available))} para cubrir las reservas de pedidos`}
+            >
+                {formatStockQty(available)}
+                <span className="block text-xs font-normal">Faltante de reserva</span>
+            </span>
+        );
+    }
+    return <span className="font-semibold text-slate-900">{formatStockQty(available)}</span>;
+}
+
+/** Celda de una ubicación en la vista «Todas»: físico y, debajo, reservado y disponible. */
+function LocationBreakdownCell({ entry }: { entry: StockByLocationEntry }) {
+    const reserved = Number(entry.reserved_quantity);
+    const available = Number(entry.available_quantity);
+    return (
+        <td className="px-3 py-3 text-center" data-testid={`cell-${entry.location_name}`}>
+            <span className="block text-base font-semibold text-slate-900">{formatStockQty(entry.physical_quantity)}</span>
+            <span className="block text-xs text-slate-500">físico</span>
+            {(reserved !== 0 || available < 0) && (
+                <span className={`block text-xs ${available < 0 ? 'text-rose-600' : 'text-slate-500'}`}>
+                    {formatStockQty(reserved)} reservado · {formatStockQty(available)} disponible
+                    {available < 0 ? ' (faltante de reserva)' : ''}
+                </span>
+            )}
+        </td>
+    );
+}
+
+export function StockClient({
+    canManage,
+    canReceive = canManage,
+    canManagePurchases = false,
+    initialStatus = '',
+    initialAction,
+    initialProductId,
+}: StockClientProps) {
     const [search, setSearch] = useState('');
-    const deferredSearch = useDeferredValue(search);
+    const deferredSearch = useDeferredValue(search.trim());
     const [statusFilter, setStatusFilter] = useState(initialStatus ?? '');
     const [categoryFilter, setCategoryFilter] = useState<string | null | undefined>(undefined);
-    const [selectedProductForMovements, setSelectedProductForMovements] = useState<string | undefined>();
-    const [pendingAction, setPendingAction] = useState<'movement' | undefined>(initialAction);
-    const [productSearch, setProductSearch] = useState('');
-    const deferredModalSearch = useDeferredValue(productSearch.trim());
-    const modalSearchEnabled = deferredModalSearch.length >= 2;
-
-    const [form, setForm] = useState<MovementForm>({ product_id: '', movement_type: 'IN', quantity: '', note: '' });
-    const [errors, setErrors] = useState<Record<string, string>>({});
-    const [modalOpen, setModalOpen] = useState(false);
+    const [locationFilter, setLocationFilter] = useState('');
+    const [ordering, setOrdering] = useState<'name' | '-name'>('name');
+    const [offset, setOffset] = useState(0);
+    const [modal, setModal] = useState<{ productId?: string; locationId?: string } | null>(null);
     const [feedback, setFeedback] = useState('');
-    const [permissionNotice, setPermissionNotice] = useState('');
 
-    const stockQuery = useStockLevels(deferredSearch, statusFilter, categoryFilter);
-    const categoriesQuery = useProductCategories('');
-    const productsQuery = useProducts('', true);
-    const modalProductsQuery = useProducts(deferredModalSearch, true, undefined, { enabled: modalSearchEnabled });
-    const movementsQuery = useStockMovements(selectedProductForMovements);
-    const createMovement = useCreateMovement();
-
-    const products = useMemo(() => productsQuery.data ?? [], [productsQuery.data]);
-    const categories = useMemo(() => categoriesQuery.data ?? [], [categoriesQuery.data]);
-    const stockRows = useMemo(() => stockQuery.data ?? [], [stockQuery.data]);
-    const movements = useMemo(() => movementsQuery.data ?? [], [movementsQuery.data]);
-    const productSelectId = useId();
-    const productSearchId = `${productSelectId}-search`;
-    const modalSearchResults = modalProductsQuery.data ?? [];
-    const modalSearchLoading = modalSearchEnabled && modalProductsQuery.isFetching;
-    const modalSearchErrored = modalSearchEnabled && modalProductsQuery.isError;
-    const localProductMatches = useMemo(() => {
-        const term = productSearch.trim().toLowerCase();
-        if (!term) {
-            return products;
-        }
-        return products.filter((product) => {
-            const name = product.name?.toLowerCase() ?? '';
-            const sku = product.sku?.toLowerCase() ?? '';
-            return name.includes(term) || sku.includes(term);
-        });
-    }, [productSearch, products]);
-    const modalProductMatches = modalSearchEnabled
-        ? modalSearchResults.length > 0
-            ? modalSearchResults
-            : localProductMatches
-        : localProductMatches;
-    const knownProducts = useMemo(() => {
-        const map = new Map<string, (typeof products)[number]>();
-        products.forEach((product) => map.set(product.id, product));
-        modalSearchResults.forEach((product) => {
-            if (!map.has(product.id)) {
-                map.set(product.id, product);
-            }
-        });
-        return map;
-    }, [modalSearchResults, products]);
-    const selectedProductOption = useMemo(() => {
-        if (!form.product_id) {
-            return null;
-        }
-        return knownProducts.get(form.product_id) ?? null;
-    }, [form.product_id, knownProducts]);
-    const modalProductOptions = useMemo(() => {
-        if (!selectedProductOption) {
-            return modalProductMatches;
-        }
-        const exists = modalProductMatches.some((product) => product.id === selectedProductOption.id);
-        return exists ? modalProductMatches : [selectedProductOption, ...modalProductMatches];
-    }, [modalProductMatches, selectedProductOption]);
-
-    const isSaving = createMovement.isPending;
-
-    // Configuración de columnas para niveles de stock
-    const stockColumnConfigs: Record<string, ColumnConfig<ProductStock>> = useMemo(() => ({
-        product: {
-            accessor: (row) => row.product.name,
-            sortType: 'string',
-        },
-        quantity: {
-            accessor: 'quantity',
-            sortType: 'number',
-        },
-        stock_min: {
-            accessor: (row) => row.product.stock_min,
-            sortType: 'number',
-        },
-        status: {
-            accessor: 'status',
-            customComparator: (a, b) => {
-                const statusOrder = { out: 0, low: 1, ok: 2 };
-                return statusOrder[a.status] - statusOrder[b.status];
-            },
-        },
-    }), []);
-
-    // Configuración de columnas para movimientos
-    const movementsColumnConfigs: Record<string, ColumnConfig<StockMovement>> = useMemo(() => ({
-        created_at: {
-            accessor: 'created_at',
-            sortType: 'date',
-        },
-        product: {
-            accessor: (mov) => mov.product.name,
-            sortType: 'string',
-        },
-        movement_type: {
-            accessor: 'movement_type',
-            sortType: 'string',
-        },
-        quantity: {
-            accessor: 'quantity',
-            sortType: 'number',
-        },
-    }), []);
-
-    // Hook de ordenamiento para stock
-    const stockSort = useTableSort({
-        defaultSortKey: 'product',
-        defaultSortDir: 'asc',
-        persistInUrl: false, // No persistir stock en URL para evitar conflicto con movimientos
-    });
-
-    // Hook de ordenamiento para movimientos
-    const movementsSort = useTableSort({
-        defaultSortKey: 'created_at',
-        defaultSortDir: 'desc',
-        persistInUrl: true,
-    });
-
-    // Aplicar ordenamiento a stock
-    const sortedStockRows = useMemo(() => {
-        return sortArray(stockRows, stockSort.sortKey, stockSort.sortDir, stockColumnConfigs);
-    }, [stockRows, stockSort.sortKey, stockSort.sortDir, stockColumnConfigs]);
-
-    // Aplicar ordenamiento a movimientos
-    const sortedMovements = useMemo(() => {
-        return sortArray(movements, movementsSort.sortKey, movementsSort.sortDir, movementsColumnConfigs);
-    }, [movements, movementsSort.sortKey, movementsSort.sortDir, movementsColumnConfigs]);
-
-    const handleOpenModal = useCallback(
-        (product?: ProductStock) => {
-            if (!canManage) {
-                setPermissionNotice('Tu rol no tiene permiso para registrar movimientos.');
-                return;
-            }
-            setPermissionNotice('');
-            setProductSearch('');
-            setForm((prev) => ({
-                product_id: product?.product.id ?? prev.product_id ?? '',
-                movement_type: 'IN',
-                quantity: '',
-                note: '',
-            }));
-            setErrors({});
-            setFeedback('');
-            setModalOpen(true);
-        },
-        [canManage]
-    );
+    const locationsQuery = useStockLocations();
+    const locations = useMemo(() => activeLocations(locationsQuery.data), [locationsQuery.data]);
+    const multiLocation = locations.length > 1;
+    // Un filtro de una ubicación que dejó de estar activa vuelve a «Todas».
+    const effectiveLocation = multiLocation && locations.some((l) => l.id === locationFilter) ? locationFilter : '';
 
     useEffect(() => {
-        if (pendingAction !== 'movement' || !canManage) {
-            return;
-        }
-        const targetProduct = initialProductId ? stockRows.find((row) => row.product.id === initialProductId) : undefined;
-        handleOpenModal(targetProduct);
-        setPendingAction(undefined);
-    }, [pendingAction, canManage, handleOpenModal, initialProductId, stockRows]);
+        setOffset(0);
+    }, [deferredSearch, statusFilter, categoryFilter, effectiveLocation, ordering]);
 
-    async function handleSubmit() {
-        if (!canManage) {
-            setPermissionNotice('Tu rol no tiene permiso para registrar movimientos.');
-            return;
-        }
-        const parsed = movementSchema.safeParse(form);
-        if (!parsed.success) {
-            const fieldErrors: Record<string, string> = {};
-            parsed.error.errors.forEach((err) => {
-                if (err.path[0]) {
-                    fieldErrors[err.path[0] as string] = err.message;
-                }
-            });
-            setErrors(fieldErrors);
-            return;
-        }
+    const stockQuery = useStockByLocation({
+        search: deferredSearch || undefined,
+        category: categoryFilter,
+        status: statusFilter || undefined,
+        locationId: effectiveLocation || undefined,
+        limit: PAGE_SIZE,
+        offset,
+        ordering,
+    });
+    const categoriesQuery = useProductCategories('');
+    const categories = categoriesQuery.data ?? [];
+    const data = stockQuery.data;
+    const rows: StockByLocationRow[] = data?.results ?? [];
+    const columns = data?.locations ?? [];
+    const filteredName = effectiveLocation ? columns[0]?.name : undefined;
+    const primaryName = locations.find((l) => l.is_primary)?.name ?? columns.find((c) => c.is_primary)?.name ?? 'Local principal';
+    const canRegister = canReceive || canManage;
 
-        try {
-            await createMovement.mutateAsync({
-                product_id: parsed.data.product_id,
-                movement_type: parsed.data.movement_type,
-                quantity: Number(parsed.data.quantity),
-                note: parsed.data.note,
-            });
-            setPermissionNotice('');
-            setModalOpen(false);
-        } catch (error) {
-            if (error instanceof ApiError && error.status === 403) {
-                setPermissionNotice('Tu rol no tiene permiso para registrar movimientos.');
-            } else {
-                setFeedback('No pudimos registrar el movimiento.');
-            }
+    useEffect(() => {
+        if (initialAction === 'movement' && canRegister) {
+            setModal({ productId: initialProductId });
         }
-    }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
-    const statusBadges: Record<ProductStock['status'], string> = {
-        ok: 'bg-emerald-100 text-emerald-700',
-        low: 'bg-amber-100 text-amber-700',
-        out: 'bg-rose-100 text-rose-700',
-    };
+    const colSpan = multiLocation ? (effectiveLocation ? 7 : columns.length + 4) : 7;
 
     return (
         <section className="space-y-6">
             <header className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                 <div>
-                    <h2 className="text-2xl font-semibold text-slate-900">Stock</h2>
-                    <p className="text-sm text-slate-500">Disponibilidad por producto y alertas preventivas.</p>
+                    <h2 className="text-2xl font-semibold text-slate-900">Inventario</h2>
+                    <p className="text-sm text-slate-500">
+                        {multiLocation
+                            ? 'Cantidades por ubicación y total físico del negocio.'
+                            : 'Disponibilidad por producto y alertas preventivas.'}
+                    </p>
                 </div>
-                {canManage ? (
-                    <div className="flex items-center gap-2 flex-wrap">
+                {canRegister ? (
+                    <div className="flex flex-wrap items-center gap-2">
                         {canManagePurchases && (
                             <Link
                                 href="/app/gestion/stock/reponer"
@@ -276,337 +155,244 @@ export function StockClient({ canManage, canManagePurchases = false, initialStat
                         )}
                         <button
                             type="button"
-                            onClick={() => handleOpenModal()}
+                            onClick={() => setModal({ locationId: effectiveLocation || undefined })}
                             className="rounded-full bg-slate-900 px-5 py-2 text-sm font-semibold text-white hover:bg-slate-800"
                         >
-                            Registrar movimiento
+                            {canManage ? 'Registrar movimiento' : 'Registrar entrada'}
                         </button>
                     </div>
                 ) : null}
             </header>
-            {!canManage && (
+            {!canRegister && (
                 <p className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
                     Tu rol puede monitorear el inventario pero no registrar movimientos.
                 </p>
             )}
-            {permissionNotice && (
-                <p className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">{permissionNotice}</p>
+            {feedback && (
+                <p role="status" className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-700">
+                    {feedback}
+                </p>
             )}
             <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="flex flex-col gap-3 mb-4">
-                    <div className="flex flex-col gap-3 md:flex-row md:items-center">
-                        <input
-                            type="search"
-                            value={search}
-                            onChange={(event) => setSearch(event.target.value)}
-                            placeholder="Buscar producto"
-                            className="flex-1 rounded-xl border border-slate-200 px-4 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                        />
-                        <div className="flex gap-2">
+                <div className="mb-4 flex flex-col gap-3 md:flex-row md:items-center">
+                    <input
+                        type="search"
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        placeholder="Buscar producto"
+                        className="flex-1 rounded-xl border border-slate-200 px-4 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                        {multiLocation && (
                             <select
-                                value={categoryFilter ?? ''}
-                                onChange={(e) => {
-                                    const val = e.target.value;
-                                    setCategoryFilter(val === '' ? undefined : val === 'null' ? null : val);
-                                }}
+                                value={effectiveLocation}
+                                onChange={(event) => setLocationFilter(event.target.value)}
                                 className="rounded-xl border border-slate-200 px-4 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                                aria-label="Filtrar por categoría"
+                                aria-label="Filtrar por ubicación"
                             >
-                                <option value="">Todas las categorías</option>
-                                <option value="null">Sin categoría</option>
-                                {categories.map((cat) => (
-                                    <option key={cat.id} value={cat.id}>
-                                        {cat.name}
+                                <option value="">Todas las ubicaciones</option>
+                                {locations.map((location) => (
+                                    <option key={location.id} value={location.id}>
+                                        {location.name}
                                     </option>
                                 ))}
                             </select>
-                            <StockStatusSelect value={statusFilter} onValueChange={setStatusFilter} className="w-full md:w-60" />
-                        </div>
+                        )}
+                        <select
+                            value={categoryFilter === null ? 'null' : categoryFilter ?? ''}
+                            onChange={(e) => {
+                                const val = e.target.value;
+                                setCategoryFilter(val === '' ? undefined : val === 'null' ? null : val);
+                            }}
+                            className="rounded-xl border border-slate-200 px-4 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                            aria-label="Filtrar por categoría"
+                        >
+                            <option value="">Todas las categorías</option>
+                            <option value="null">Sin categoría</option>
+                            {categories.map((cat) => (
+                                <option key={cat.id} value={cat.id}>
+                                    {cat.name}
+                                </option>
+                            ))}
+                        </select>
+                        <StockStatusSelect value={statusFilter} onValueChange={setStatusFilter} className="w-full md:w-60" />
                     </div>
                 </div>
-                <div className="mt-4 overflow-x-auto">
-                    <table className="min-w-full divide-y divide-slate-100 text-sm">
+                {multiLocation && (
+                    <p className="mb-3 text-xs text-slate-500">
+                        {filteredName
+                            ? `Cantidades en ${filteredName}. «Total del negocio» suma todas las ubicaciones.`
+                            : '«Total físico del negocio» suma todas las ubicaciones; no es lo disponible para vender en Caja.'}{' '}
+                        El estado se calcula sobre {primaryName}, la ubicación de venta.
+                    </p>
+                )}
+                <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-100 text-sm" data-testid="inventory-table">
                         <thead>
                             <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
                                 <SortableHeader
                                     label="Producto"
                                     sortKey="product"
-                                    activeSortKey={stockSort.sortKey}
-                                    sortDir={stockSort.sortDir}
-                                    onToggleSort={stockSort.onToggleSort}
+                                    activeSortKey="product"
+                                    sortDir={ordering === 'name' ? 'asc' : 'desc'}
+                                    onToggleSort={() => setOrdering((prev) => (prev === 'name' ? '-name' : 'name'))}
                                 />
-                                <SortableHeader
-                                    label="Cantidad"
-                                    sortKey="quantity"
-                                    activeSortKey={stockSort.sortKey}
-                                    sortDir={stockSort.sortDir}
-                                    onToggleSort={stockSort.onToggleSort}
-                                    className="text-center"
-                                />
-                                <SortableHeader
-                                    label="Stock mínimo"
-                                    sortKey="stock_min"
-                                    activeSortKey={stockSort.sortKey}
-                                    sortDir={stockSort.sortDir}
-                                    onToggleSort={stockSort.onToggleSort}
-                                    className="text-center"
-                                />
-                                <SortableHeader
-                                    label="Estado"
-                                    sortKey="status"
-                                    activeSortKey={stockSort.sortKey}
-                                    sortDir={stockSort.sortDir}
-                                    onToggleSort={stockSort.onToggleSort}
-                                />
+                                {!multiLocation && (
+                                    <>
+                                        <th className="px-3 py-2 text-center">Físico</th>
+                                        <th className="px-3 py-2 text-center">Reservado</th>
+                                        <th className="px-3 py-2 text-center">Disponible</th>
+                                    </>
+                                )}
+                                {multiLocation && effectiveLocation && (
+                                    <>
+                                        <th className="px-3 py-2 text-center">Físico en {filteredName}</th>
+                                        <th className="px-3 py-2 text-center">Reservado en {filteredName}</th>
+                                        <th className="px-3 py-2 text-center">Disponible en {filteredName}</th>
+                                        <th className="px-3 py-2 text-center">Total del negocio</th>
+                                    </>
+                                )}
+                                {multiLocation && !effectiveLocation && (
+                                    <>
+                                        {columns.map((column) => (
+                                            <th key={column.id ?? column.name} className="px-3 py-2 text-center">
+                                                {column.name}
+                                            </th>
+                                        ))}
+                                        <th className="px-3 py-2 text-center">Total físico del negocio</th>
+                                    </>
+                                )}
+                                {!multiLocation && <th className="px-3 py-2 text-center">Stock mínimo</th>}
+                                <th className="px-3 py-2">{multiLocation ? `Estado (${primaryName})` : 'Estado'}</th>
                                 <th className="px-3 py-2" />
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                             {stockQuery.isLoading && (
                                 <tr>
-                                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
+                                    <td colSpan={colSpan} className="px-3 py-6 text-center text-slate-500">
                                         Cargando inventario...
                                     </td>
                                 </tr>
                             )}
-                            {!stockQuery.isLoading && sortedStockRows.length === 0 && (
+                            {stockQuery.isError && (
                                 <tr>
-                                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
-                                        {categoryFilter !== undefined 
-                                            ? 'No hay productos en esta categoría.' 
-                                            : 'No hay registros para mostrar.'}
+                                    <td colSpan={colSpan} className="px-3 py-6 text-center text-rose-600">
+                                        No pudimos cargar el inventario.
                                     </td>
                                 </tr>
                             )}
-                            {sortedStockRows.map((row) => (
-                                <tr key={row.id}>
-                                    <td className="px-3 py-3">
-                                        <p className="font-medium text-slate-900">{row.product.name}</p>
-                                        <p className="text-xs text-slate-400">SKU {row.product.sku || '—'}</p>
-                                    </td>
-                                    <td className="px-3 py-3 text-center font-semibold text-slate-900">{Number(row.quantity).toLocaleString('es-AR')}</td>
-                                    <td className="px-3 py-3 text-center text-slate-500">{Number(row.product.stock_min).toLocaleString('es-AR')}</td>
-                                    <td className="px-3 py-3">
-                                        <span className={`rounded-full px-3 py-1 text-xs font-semibold ${statusBadges[row.status]}`}>
-                                            {row.status === 'ok' && 'En orden'}
-                                            {row.status === 'low' && 'Stock bajo'}
-                                            {row.status === 'out' && 'Sin stock'}
-                                        </span>
-                                    </td>
-                                    <td className="px-3 py-3">
-                                        {canManage ? (
-                                            <button
-                                                type="button"
-                                                onClick={() => handleOpenModal(row)}
-                                                className="rounded-full border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-slate-900 hover:text-slate-900"
-                                            >
-                                                Ajustar
-                                            </button>
-                                        ) : null}
+                            {!stockQuery.isLoading && !stockQuery.isError && rows.length === 0 && (
+                                <tr>
+                                    <td colSpan={colSpan} className="px-3 py-6 text-center text-slate-500">
+                                        {categoryFilter !== undefined ? 'No hay productos en esta categoría.' : 'No hay registros para mostrar.'}
                                     </td>
                                 </tr>
-                            ))}
+                            )}
+                            {rows.map((row) => {
+                                const single = row.locations[0];
+                                const badge = statusBadges[row.primary_status];
+                                return (
+                                    <tr key={row.product.id} data-testid={`row-${row.product.name}`}>
+                                        <td className="px-3 py-3">
+                                            <p className="font-medium text-slate-900">{row.product.name}</p>
+                                            <p className="text-xs text-slate-400">SKU {row.product.sku || '—'}</p>
+                                        </td>
+                                        {!multiLocation && single && (
+                                            <>
+                                                <td className="px-3 py-3 text-center font-semibold text-slate-900">
+                                                    {formatStockQty(single.physical_quantity)}
+                                                </td>
+                                                <td className="px-3 py-3 text-center text-slate-500">{formatStockQty(single.reserved_quantity)}</td>
+                                                <td className="px-3 py-3 text-center">
+                                                    <AvailableText entry={single} />
+                                                </td>
+                                            </>
+                                        )}
+                                        {multiLocation && effectiveLocation && single && (
+                                            <>
+                                                <td className="px-3 py-3 text-center" data-testid="filtered-physical">
+                                                    <span className="block text-base font-semibold text-slate-900">
+                                                        {formatStockQty(single.physical_quantity)}
+                                                    </span>
+                                                    <span className="block text-xs text-slate-500">en {single.location_name}</span>
+                                                </td>
+                                                <td className="px-3 py-3 text-center text-slate-500">{formatStockQty(single.reserved_quantity)}</td>
+                                                <td className="px-3 py-3 text-center">
+                                                    <AvailableText entry={single} />
+                                                </td>
+                                                <td className="px-3 py-3 text-center" data-testid="business-total">
+                                                    <span className="block font-semibold text-slate-700">
+                                                        {formatStockQty(row.business_physical_quantity)}
+                                                    </span>
+                                                    <span className="block text-xs text-slate-500">en total</span>
+                                                </td>
+                                            </>
+                                        )}
+                                        {multiLocation && !effectiveLocation && (
+                                            <>
+                                                {row.locations.map((entry) => (
+                                                    <LocationBreakdownCell key={entry.location_id ?? entry.location_name} entry={entry} />
+                                                ))}
+                                                <td className="px-3 py-3 text-center" data-testid="business-total">
+                                                    <span className="block text-base font-semibold text-slate-700">
+                                                        {formatStockQty(row.business_physical_quantity)}
+                                                    </span>
+                                                    <span className="block text-xs text-slate-500">en total</span>
+                                                </td>
+                                            </>
+                                        )}
+                                        {!multiLocation && (
+                                            <td className="px-3 py-3 text-center text-slate-500">{formatStockQty(row.product.stock_min)}</td>
+                                        )}
+                                        <td className="px-3 py-3">
+                                            <span className={`rounded-full px-3 py-1 text-xs font-semibold ${badge.className}`}>{badge.label}</span>
+                                        </td>
+                                        <td className="px-3 py-3">
+                                            {canRegister ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setModal({ productId: row.product.id, locationId: effectiveLocation || undefined })}
+                                                    className="rounded-full border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-slate-900 hover:text-slate-900"
+                                                >
+                                                    {canManage ? 'Ajustar' : 'Entrada'}
+                                                </button>
+                                            ) : null}
+                                        </td>
+                                    </tr>
+                                );
+                            })}
                         </tbody>
                     </table>
                 </div>
+                {data && data.count > PAGE_SIZE && (
+                    <div className="mt-4">
+                        <ReportsPagination
+                            count={data.count}
+                            limit={PAGE_SIZE}
+                            offset={offset}
+                            onChange={setOffset}
+                            disabled={stockQuery.isFetching}
+                        />
+                    </div>
+                )}
+                <p className="mt-4 text-sm text-slate-500">
+                    ¿Buscás quién movió qué?{' '}
+                    <Link href="/app/gestion/stock/movimientos" className="font-semibold text-slate-900 underline">
+                        Ver movimientos
+                    </Link>
+                </p>
             </div>
-            <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                    <div>
-                        <h3 className="text-lg font-semibold text-slate-900">Movimientos recientes</h3>
-                        <p className="text-sm text-slate-500">Ultimas operaciones registradas.</p>
-                    </div>
-                    <select
-                        value={selectedProductForMovements ?? ''}
-                        onChange={(event) => setSelectedProductForMovements(event.target.value || undefined)}
-                        className="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-600 focus:border-slate-900 focus:outline-none"
-                    >
-                        <option value="">Todos los productos</option>
-                        {products.map((product) => (
-                            <option key={product.id} value={product.id}>
-                                {product.name}
-                            </option>
-                        ))}
-                    </select>
-                </div>
-                <div className="mt-4 overflow-x-auto">
-                    <table className="min-w-full divide-y divide-slate-100 text-sm">
-                        <thead>
-                            <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
-                                <SortableHeader
-                                    label="Fecha"
-                                    sortKey="created_at"
-                                    activeSortKey={movementsSort.sortKey}
-                                    sortDir={movementsSort.sortDir}
-                                    onToggleSort={movementsSort.onToggleSort}
-                                />
-                                <SortableHeader
-                                    label="Producto"
-                                    sortKey="product"
-                                    activeSortKey={movementsSort.sortKey}
-                                    sortDir={movementsSort.sortDir}
-                                    onToggleSort={movementsSort.onToggleSort}
-                                />
-                                <SortableHeader
-                                    label="Tipo"
-                                    sortKey="movement_type"
-                                    activeSortKey={movementsSort.sortKey}
-                                    sortDir={movementsSort.sortDir}
-                                    onToggleSort={movementsSort.onToggleSort}
-                                />
-                                <SortableHeader
-                                    label="Cantidad"
-                                    sortKey="quantity"
-                                    activeSortKey={movementsSort.sortKey}
-                                    sortDir={movementsSort.sortDir}
-                                    onToggleSort={movementsSort.onToggleSort}
-                                />
-                                <th className="px-3 py-2">Nota</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                            {movementsQuery.isLoading && (
-                                <tr>
-                                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
-                                        Cargando movimientos...
-                                    </td>
-                                </tr>
-                            )}
-                            {!movementsQuery.isLoading && sortedMovements.length === 0 && (
-                                <tr>
-                                    <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
-                                        Aún no registraste movimientos.
-                                    </td>
-                                </tr>
-                            )}
-                            {sortedMovements.map((movement) => (
-                                <tr key={movement.id}>
-                                    <td className="px-3 py-3 text-slate-500">
-                                        {new Date(movement.created_at).toLocaleString('es-AR', {
-                                            dateStyle: 'medium',
-                                            timeStyle: 'short',
-                                        })}
-                                    </td>
-                                    <td className="px-3 py-3 font-medium text-slate-900">{movement.product.name}</td>
-                                    <td className="px-3 py-3 text-slate-600">{movementLabels[movement.movement_type]}</td>
-                                    <td className="px-3 py-3 font-semibold text-slate-900">{Number(movement.quantity).toLocaleString('es-AR')}</td>
-                                    <td className="px-3 py-3 text-slate-500">{movement.note || '—'}</td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </div>
-            </section>
-            <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Movimiento de inventario">
-                <div className="text-sm font-medium text-slate-700">
-                    <label htmlFor={productSelectId} className="text-sm font-medium text-slate-700">
-                        Producto <span className="text-rose-600" aria-hidden="true">*</span>
-                        <span className="sr-only">Campo obligatorio</span>
-                    </label>
-                    <div className="mt-1 space-y-2">
-                        <label htmlFor={productSearchId} className="sr-only">
-                            Buscar producto
-                        </label>
-                        <input
-                            id={productSearchId}
-                            type="search"
-                            value={productSearch}
-                            onChange={(event) => setProductSearch(event.target.value)}
-                            placeholder="Buscar por nombre o SKU"
-                            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                        />
-                        <div className="min-h-[1.5rem] space-y-1 text-xs font-normal">
-                            {productSearch.trim().length > 0 && productSearch.trim().length < 2 ? (
-                                <p className="text-slate-500">Escribí al menos 2 letras para buscar en todo el catálogo.</p>
-                            ) : null}
-                            {modalSearchLoading ? <p className="text-slate-500">Buscando productos...</p> : null}
-                            {modalSearchErrored ? <p className="text-rose-600">No pudimos buscar productos. Intentá nuevamente.</p> : null}
-                        </div>
-                        <select
-                            id={productSelectId}
-                            value={form.product_id}
-                            onChange={(event) => setForm((prev) => ({ ...prev, product_id: event.target.value }))}
-                            className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-600 focus:border-slate-900 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-50"
-                            required
-                            aria-required="true"
-                            disabled={modalProductOptions.length === 0}
-                        >
-                            <option value="">{modalProductOptions.length === 0 ? 'Sin coincidencias' : 'Seleccioná un producto'}</option>
-                            {modalProductOptions.map((product) => (
-                                <option key={product.id} value={product.id}>
-                                    {product.name}
-                                    {product.sku ? ` · SKU ${product.sku}` : ''}
-                                </option>
-                            ))}
-                        </select>
-                        {modalProductOptions.length === 0 && !modalSearchLoading ? (
-                            <p className="text-xs font-normal text-slate-500">No encontramos productos para esa búsqueda.</p>
-                        ) : null}
-                        {errors.product_id && <span className="text-xs text-rose-600">{errors.product_id}</span>}
-                    </div>
-                </div>
-                <div className="grid gap-4 md:grid-cols-2">
-                    <label className="text-sm font-medium text-slate-700">
-                        Tipo <span className="text-rose-600" aria-hidden="true">*</span>
-                        <span className="sr-only">Campo obligatorio</span>
-                        <select
-                            value={form.movement_type}
-                            onChange={(event) => setForm((prev) => ({ ...prev, movement_type: event.target.value as MovementForm['movement_type'] }))}
-                            className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-600 focus:border-slate-900 focus:outline-none"
-                            required
-                            aria-required="true"
-                        >
-                            {Object.entries(movementLabels).map(([value, label]) => (
-                                <option key={value} value={value}>
-                                    {label}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
-                    <label className="text-sm font-medium text-slate-700">
-                        Cantidad <span className="text-rose-600" aria-hidden="true">*</span>
-                        <span className="sr-only">Campo obligatorio</span>
-                        <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            value={form.quantity}
-                            onChange={(event) => setForm((prev) => ({ ...prev, quantity: event.target.value }))}
-                            className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                            required
-                            aria-required="true"
-                        />
-                        {errors.quantity && <span className="text-xs text-rose-600">{errors.quantity}</span>}
-                    </label>
-                </div>
-                <label className="text-sm font-medium text-slate-700">
-                    Nota
-                    <textarea
-                        value={form.note}
-                        onChange={(event) => setForm((prev) => ({ ...prev, note: event.target.value }))}
-                        className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                        rows={3}
-                    />
-                </label>
-                {feedback && <p className="text-sm text-rose-600">{feedback}</p>}
-                <div className="flex justify-end gap-3">
-                    <button
-                        type="button"
-                        onClick={() => setModalOpen(false)}
-                        className="rounded-full border border-slate-300 px-5 py-2 text-sm font-semibold text-slate-600 hover:border-slate-900 hover:text-slate-900"
-                    >
-                        Cancelar
-                    </button>
-                    <button
-                        type="button"
-                        onClick={handleSubmit}
-                        disabled={isSaving}
-                        className="rounded-full bg-slate-900 px-5 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                        {isSaving ? 'Guardando...' : 'Registrar'}
-                    </button>
-                </div>
-            </Modal>
+            <MovementModal
+                open={modal !== null}
+                onClose={() => setModal(null)}
+                canReceive={canReceive}
+                canManage={canManage}
+                locations={locations}
+                initialProductId={modal?.productId}
+                initialLocationId={modal?.locationId}
+                onSaved={setFeedback}
+            />
         </section>
     );
 }

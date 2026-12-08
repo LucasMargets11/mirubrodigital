@@ -12,7 +12,8 @@ export type CustomerSummary = {
 };
 
 export type Customer = CustomerSummary & {
-    type: 'individual' | 'company';
+    /** `''` = «Sin informar» (IMP-2: el origen no lo informa). El alta manual sigue en `individual`. */
+    type: 'individual' | 'company' | '';
     tax_condition: string | null;
     address_line: string | null;
     city: string | null;
@@ -293,8 +294,34 @@ export type CustomerContactPreferencesPayload = Partial<
     consent_source?: 'manual' | 'customer_request';
 };
 
+/** Aviso «Datos por revisar» de un cliente importado (IMP-2): solo el motivo legible. */
+export type CustomerDataReviewItem = {
+    field: 'document' | 'phone' | 'email';
+    label: string;
+    reason: string;
+};
+
+/** Detalle para revisar (`manage_customers`): valor original retenido y estado técnico del origen. */
+export type CustomerDataReviewDetail = {
+    source: {
+        system: string;
+        source_db: string;
+        source_id: string;
+        source_code: string;
+        batch_id: string;
+        imported_at: string;
+    } | null;
+    items: (CustomerDataReviewItem & {
+        code: string;
+        source_status: string;
+        original: string | Record<string, string | null> | null;
+    })[];
+};
+
 export type CustomerDetail = Customer & {
     appointments_summary?: CustomerAppointmentsSummary;
+    /** IMP-2: avisos pendientes; un aviso se resuelve al cargar ese dato. */
+    data_review?: CustomerDataReviewItem[];
 };
 
 export type CustomerPayload = {

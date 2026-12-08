@@ -25,6 +25,8 @@ const CATEGORY_OPTIONS: { value: PosCashMovementCategory; label: string }[] = [
   { value: 'other', label: 'Otro' },
 ];
 
+// Valores de cash.Payment.Method. `other` es el «Otro» canónico (bloque OT):
+// queda registrado con su medio y no suma al efectivo esperado (solo `cash`).
 const METHOD_OPTIONS: { value: PosCashMovementMethod; label: string }[] = [
   { value: 'cash', label: 'Efectivo' },
   { value: 'transfer', label: 'Transferencia' },
@@ -32,6 +34,7 @@ const METHOD_OPTIONS: { value: PosCashMovementMethod; label: string }[] = [
   { value: 'credit', label: 'Crédito' },
   { value: 'wallet', label: 'Billetera' },
   { value: 'account', label: 'Cuenta corriente' },
+  { value: 'other', label: 'Otro' },
 ];
 
 interface Props {

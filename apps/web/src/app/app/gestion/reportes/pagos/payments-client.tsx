@@ -6,9 +6,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { downloadCsv } from '@/lib/csv';
 import { formatCurrency, formatNumber } from '@/lib/format';
 import { useReportsPayments } from '@/features/reports/hooks';
+import { paymentOperatorLabel, paymentRegisterLabel } from '@/features/reports/payment-attribution';
 import { todayDateString, dateOffsetFromToday } from '@/lib/dates';
 
-import { ReportsFilters, type ReportsFiltersValue } from '@/modules/reports/components/filters';
+import { ReportsFilters, operatorQueryParams, type ReportsFiltersValue } from '@/modules/reports/components/filters';
 import { ReportsPagination } from '@/modules/reports/components/pagination';
 
 const defaultRange = getDefaultRange();
@@ -30,10 +31,9 @@ export function ReportsPaymentsClient() {
         () => ({
             from: filters.from,
             to: filters.to,
-            payment_method: filters.paymentMethod,
             method: filters.method,
             register_id: filters.registerId,
-            user_id: filters.userId,
+            ...operatorQueryParams(filters.operator),
             limit,
             offset,
         }),
@@ -59,15 +59,21 @@ export function ReportsPaymentsClient() {
             },
             {
                 title: 'Pagos',
-                headers: ['Fecha', 'Venta', 'Monto', 'Método', 'Caja', 'Cajero'],
-                rows: (data.results ?? []).map((payment) => [
-                    formatDate(payment.created_at),
-                    `#${payment.sale_number}`,
-                    payment.amount,
-                    payment.method_label,
-                    payment.register?.name ?? '—',
-                    payment.cashier?.name ?? '—',
-                ]),
+                headers: ['Fecha', 'Venta', 'Monto', 'Método', 'Caja', 'Sesión', 'Registró', 'Tipo'],
+                rows: (data.results ?? []).map((payment) => {
+                    const register = paymentRegisterLabel(payment);
+                    const operator = paymentOperatorLabel(payment);
+                    return [
+                        formatDate(payment.created_at),
+                        `#${payment.sale_number}`,
+                        payment.amount,
+                        payment.method_label,
+                        register.primary,
+                        register.secondary ?? '',
+                        operator.primary,
+                        operator.secondary ?? '',
+                    ];
+                }),
             },
         ]);
     };
@@ -77,10 +83,10 @@ export function ReportsPaymentsClient() {
             <ReportsFilters
                 value={filters}
                 onChange={setFilters}
-                showPaymentMethod
                 showMethod
                 showRegister
                 showUser
+                operatorLabel="Registró el cobro"
             />
 
             <section className="rounded-3xl border border-slate-200 bg-white/80 p-4 shadow-sm">
@@ -129,7 +135,7 @@ export function ReportsPaymentsClient() {
                                 <th className="px-2 py-2 font-medium">Venta</th>
                                 <th className="px-2 py-2 font-medium">Método</th>
                                 <th className="px-2 py-2 font-medium">Caja</th>
-                                <th className="px-2 py-2 font-medium">Cajero</th>
+                                <th className="px-2 py-2 font-medium">Registró</th>
                                 <th className="px-2 py-2 font-medium text-right">Monto</th>
                             </tr>
                         </thead>
@@ -148,7 +154,10 @@ export function ReportsPaymentsClient() {
                                     </td>
                                 </tr>
                             )}
-                            {(data?.results ?? []).map((payment) => (
+                            {(data?.results ?? []).map((payment) => {
+                                const register = paymentRegisterLabel(payment);
+                                const operator = paymentOperatorLabel(payment);
+                                return (
                                 <tr key={payment.id} className="border-t border-slate-100 text-slate-700">
                                     <td className="px-2 py-3">{formatDate(payment.created_at)}</td>
                                     <td className="px-2 py-3">
@@ -164,14 +173,18 @@ export function ReportsPaymentsClient() {
                                         <p className="font-medium">{payment.method_label}</p>
                                         {payment.reference && <p className="text-xs text-slate-500">Ref: {payment.reference}</p>}
                                     </td>
-                                    <td className="px-2 py-3">{payment.register?.name ?? '—'}</td>
                                     <td className="px-2 py-3">
-                                        <p className="font-medium">{payment.cashier?.name ?? '—'}</p>
-                                        <p className="text-xs text-slate-500">{payment.cashier?.email ?? ''}</p>
+                                        <p className="font-medium">{register.primary}</p>
+                                        {register.secondary && <p className="text-xs text-slate-500">{register.secondary}</p>}
+                                    </td>
+                                    <td className="px-2 py-3">
+                                        <p className={payment.operator ? 'font-medium' : 'italic text-slate-500'}>{operator.primary}</p>
+                                        {operator.secondary && <p className="text-xs text-slate-500">{operator.secondary}</p>}
                                     </td>
                                     <td className="px-2 py-3 text-right font-semibold">{formatCurrency(payment.amount)}</td>
                                 </tr>
-                            ))}
+                                );
+                            })}
                         </tbody>
                     </table>
                 </div>

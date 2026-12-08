@@ -62,6 +62,7 @@ from apps.billing.models import BillingInvoiceEvent, SubscriptionV2
 from apps.billing.mp_service import MercadoPagoCancelError
 from apps.billing.runtime import resolve_subscription
 from apps.business.models import Business, Subscription as LegacySubscription
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -311,7 +312,7 @@ class AdminCancelPermissionTest(TestCase):
     def test_11_cannot_access_other_business_subscription(self):
         """A superadmin can only cancel subscriptions that exist; 404 for missing IDs."""
         staff = _make_platform_staff('staff2@test.com', 'superadmin')
-        self.client.force_authenticate(user=staff)
+        force_admin_authenticate(self.client, staff)
         fake_id = str(uuid.uuid4())
         url = f'/api/v1/platform-admin/subscriptions/{fake_id}/cancel/'
         resp = self.client.post(url, {'reason': 'Test'}, format='json')

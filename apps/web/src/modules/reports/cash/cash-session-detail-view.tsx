@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import type { ReactNode } from 'react';
 
+import { closerText } from '@/features/reports/payment-attribution';
 import type { CashClosureDetail } from '@/features/reports/types';
 import { formatCurrency } from '@/lib/format';
 
@@ -58,7 +59,7 @@ export function CashSessionDetailView({
                                 {formatCurrency(difference)}
                             </p>
                             <p className="text-xs text-slate-500">
-                                Contado: {formatCurrency(closure.counted_cash)} • Esperado: {formatCurrency(closure.expected_breakdown.expected_cash)}
+                                Contado: {formatCurrency(closure.counted_cash)} • Esperado: {formatCurrency(closure.expected_cash ?? closure.expected_breakdown.expected_cash)}
                             </p>
                         </div>
                     </div>
@@ -70,7 +71,9 @@ export function CashSessionDetailView({
                     </div>
                     <div>
                         <dt className="text-xs uppercase tracking-wide text-slate-400">Cerró</dt>
-                        <dd className="text-base font-semibold text-slate-900">{closure.closed_by?.name ?? '—'}</dd>
+                        <dd className="text-base font-semibold text-slate-900">
+                            {closure.status === 'closed' ? closerText(closure) : '—'}
+                        </dd>
                     </div>
                     <div>
                         <dt className="text-xs uppercase tracking-wide text-slate-400">Estado</dt>
@@ -230,6 +233,7 @@ export function CashSessionDetailView({
                                 <th className="px-3 py-2">Fecha</th>
                                 <th className="px-3 py-2">Tipo</th>
                                 <th className="px-3 py-2">Categoría</th>
+                                <th className="px-3 py-2">Medio</th>
                                 <th className="px-3 py-2">Nota</th>
                                 <th className="px-3 py-2 text-right">Monto</th>
                             </tr>
@@ -240,6 +244,7 @@ export function CashSessionDetailView({
                                     <td className="px-3 py-3 text-slate-600">{formatDate(movement.created_at)}</td>
                                     <td className="px-3 py-3 font-semibold text-slate-900">{movementTypeLabel(movement.movement_type)}</td>
                                     <td className="px-3 py-3 text-slate-600">{movement.category}</td>
+                                    <td className="px-3 py-3 text-slate-600">{methodLabel(movement.method)}</td>
                                     <td className="px-3 py-3 text-slate-600">{movement.note || '—'}</td>
                                     <td className={`px-3 py-3 text-right font-semibold ${movement.movement_type === 'in' ? 'text-emerald-600' : 'text-rose-600'}`}>
                                         {movement.movement_type === 'in' ? '+' : '-'}
@@ -265,8 +270,8 @@ export function CashSessionDetailView({
 const breakdownLabel: Record<string, string> = {
     saldo_inicial: 'Saldo inicial',
     cash_sales_total: 'Ventas en efectivo',
-    movements_in_total: 'Ingresos manuales',
-    movements_out_total: 'Egresos manuales',
+    cash_movements_in_total: 'Ingresos manuales en efectivo',
+    cash_movements_out_total: 'Egresos manuales en efectivo',
     expected_cash: 'Efectivo esperado',
 };
 
@@ -295,9 +300,12 @@ function methodLabel(method: string) {
         card: 'Tarjeta',
         card_debit: 'Tarjeta débito',
         card_credit: 'Tarjeta crédito',
+        debit: 'Débito',
+        credit: 'Crédito',
         transfer: 'Transferencia',
         wallet: 'Billetera',
         account: 'Cuenta corriente',
+        other: 'Otro',
     };
     return labels[method] ?? method;
 }

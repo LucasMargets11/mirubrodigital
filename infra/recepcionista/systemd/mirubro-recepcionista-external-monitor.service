@@ -1,0 +1,13 @@
+# PROD-13F — EQUIPO EXTERNO: vigía independiente del servidor (monitor.sh external).
+# Detecta la caída completa del servidor y la antigüedad de la copia externa.
+[Unit]
+Description=Mi Rubro Recepcionista: vigía externo (PROD-13F)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mirubro-backup
+Environment=RECEPCIONISTA_MONITOR_ENV=/opt/mirubro-backup/monitor.env
+ExecStart=/usr/bin/bash /opt/mirubro-backup/monitor.sh external
+TimeoutStartSec=2min

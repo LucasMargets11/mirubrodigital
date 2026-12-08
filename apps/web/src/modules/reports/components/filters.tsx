@@ -3,7 +3,7 @@
 import { useCallback, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 
-import { getRegisters } from '@/features/cash/api';
+import { getReportFilterOptions } from '@/features/reports/api';
 import {
     todayDateString,
     dateOffsetFromToday,
@@ -20,10 +20,29 @@ export type ReportsFiltersValue = {
     status?: string;
     paymentMethod?: string;
     method?: string;
-    userId?: string;
+    /** `user:<id>` (usuario de Gestión) o `employee:<uuid>` (empleado POS). */
+    operator?: string;
+    /** UUID de la caja física, o `none` = sin caja registrada. */
     registerId?: string;
     query?: string;
 };
+
+/** Valor del selector «Caja» para sesiones sin caja física. */
+export const NO_REGISTER_VALUE = 'none';
+
+/**
+ * Traduce el selector «Operador» a los parámetros del servidor. Los ids de
+ * usuario de Gestión y de empleado POS son de modelos distintos: nunca se
+ * mandan en el mismo parámetro.
+ */
+export function operatorQueryParams(operator?: string): { user_id?: string; employee_id?: string } {
+    if (!operator) return {};
+    const [kind, id] = operator.split(':', 2);
+    if (!id) return {};
+    if (kind === 'user') return { user_id: id };
+    if (kind === 'employee') return { employee_id: id };
+    return {};
+}
 
 export type StatusOption = {
     value: string;
@@ -39,6 +58,8 @@ type ReportsFiltersProps = {
     showPaymentMethod?: boolean;
     showMethod?: boolean;
     showUser?: boolean;
+    /** Qué significa el operador en este reporte (p. ej. «Registró el cobro»). */
+    operatorLabel?: string;
     showRegister?: boolean;
     showSearch?: boolean;
     searchPlaceholder?: string;
@@ -91,6 +112,31 @@ const presetDefinitions: Array<{
         },
     ];
 
+/**
+ * `payment_method` de los reportes por venta (Resumen, Ventas, Productos):
+ * exactamente `Sale.PaymentMethod`. El servidor rechaza cualquier otro valor.
+ */
+export const SALE_PAYMENT_METHOD_OPTIONS = [
+    { value: 'cash', label: 'Efectivo' },
+    { value: 'card', label: 'Tarjeta (débito o crédito)' },
+    { value: 'transfer', label: 'Transferencia' },
+    { value: 'other', label: 'Otro' },
+] as const;
+
+/**
+ * `method` del reporte de Pagos: exactamente `cash.Payment.Method`, una línea
+ * de pago por fila. Billetera, cuenta corriente y otro quedan separados.
+ */
+export const PAYMENT_LINE_METHOD_OPTIONS = [
+    { value: 'cash', label: 'Efectivo' },
+    { value: 'debit', label: 'Débito' },
+    { value: 'credit', label: 'Crédito' },
+    { value: 'transfer', label: 'Transferencia' },
+    { value: 'wallet', label: 'Billetera' },
+    { value: 'account', label: 'Cuenta corriente' },
+    { value: 'other', label: 'Otro' },
+] as const;
+
 const defaultStatusOptions: StatusOption[] = [
     { value: '', label: 'Todos' },
     { value: 'completed', label: 'Completadas' },
@@ -113,16 +159,18 @@ export function ReportsFilters({
     showPaymentMethod,
     showMethod,
     showUser,
+    operatorLabel = 'Operador',
     showRegister,
     showSearch,
     searchPlaceholder,
 }: ReportsFiltersProps) {
-    const shouldLoadRegisters = Boolean(showRegister);
-    const { data: registers } = useQuery({
-        queryKey: ['cash', 'registers'],
-        queryFn: getRegisters,
-        enabled: shouldLoadRegisters,
+    const shouldLoadOptions = Boolean(showRegister || showUser);
+    const { data: filterOptions, isError: optionsError } = useQuery({
+        queryKey: ['reports', 'filter-options'],
+        queryFn: () => getReportFilterOptions(),
+        enabled: shouldLoadOptions,
     });
+    const registers = filterOptions?.registers;
 
     const selectedPreset = value.preset ?? 'last7';
 
@@ -224,37 +272,39 @@ export function ReportsFilters({
                 )}
                 {showPaymentMethod && (
                     <label className="text-sm text-slate-600">
-                        Método de pago
+                        Medio de la venta
                         <select
                             value={value.paymentMethod ?? ''}
                             onChange={(event) => onChange({ ...value, paymentMethod: event.target.value })}
                             className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 shadow-inner focus:border-slate-400"
                         >
                             <option value="">Todos</option>
-                            <option value="cash">Efectivo</option>
-                            <option value="card">Tarjeta</option>
-                            <option value="transfer">Transferencia</option>
-                            <option value="wallet">Billetera</option>
-                            <option value="account">Cuenta corriente</option>
-                            <option value="other">Otros</option>
+                            {SALE_PAYMENT_METHOD_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                    {option.label}
+                                </option>
+                            ))}
                         </select>
+                        <span className="mt-1 block text-xs text-slate-400">
+                            Medio de mayor importe. Billetera cuenta como transferencia y cuenta corriente como otro;
+                            cada pago por separado se filtra en Pagos.
+                        </span>
                     </label>
                 )}
                 {showMethod && (
                     <label className="text-sm text-slate-600">
-                        Operación
+                        Medio de pago
                         <select
                             value={value.method ?? ''}
                             onChange={(event) => onChange({ ...value, method: event.target.value })}
                             className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 shadow-inner focus:border-slate-400"
                         >
                             <option value="">Todos</option>
-                            <option value="cash">Efectivo</option>
-                            <option value="debit">Débito</option>
-                            <option value="credit">Crédito</option>
-                            <option value="transfer">Transferencia</option>
-                            <option value="wallet">Billetera</option>
-                            <option value="account">Cuenta corriente</option>
+                            {PAYMENT_LINE_METHOD_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                    {option.label}
+                                </option>
+                            ))}
                         </select>
                     </label>
                 )}
@@ -269,23 +319,46 @@ export function ReportsFilters({
                             <option value="">Todas</option>
                             {registerOptions.map((register) => (
                                 <option key={register.id} value={register.id}>
-                                    {register.name}
+                                    {register.is_active ? register.name : `${register.name} (inactiva)`}
                                 </option>
                             ))}
+                            <option value={NO_REGISTER_VALUE}>Sin caja registrada</option>
                         </select>
                     </label>
                 )}
                 {showUser && (
                     <label className="text-sm text-slate-600">
-                        Usuario
-                        <input
-                            type="text"
-                            value={value.userId ?? ''}
-                            onChange={(event) => onChange({ ...value, userId: event.target.value })}
-                            placeholder="ID, email o nombre"
-                            className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 shadow-inner focus:border-slate-400 focus:outline-none"
-                        />
+                        {operatorLabel}
+                        <select
+                            value={value.operator ?? ''}
+                            onChange={(event) => onChange({ ...value, operator: event.target.value })}
+                            className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-slate-900 shadow-inner focus:border-slate-400"
+                        >
+                            <option value="">Todos</option>
+                            {(filterOptions?.users.length ?? 0) > 0 && (
+                                <optgroup label="Usuarios de Gestión">
+                                    {filterOptions?.users.map((user) => (
+                                        <option key={`user:${user.id}`} value={`user:${user.id}`}>
+                                            {user.name}
+                                        </option>
+                                    ))}
+                                </optgroup>
+                            )}
+                            {(filterOptions?.employees.length ?? 0) > 0 && (
+                                <optgroup label="Empleados del POS">
+                                    {filterOptions?.employees.map((employee) => (
+                                        <option key={`employee:${employee.id}`} value={`employee:${employee.id}`}>
+                                            {employee.name} · {employee.code}
+                                            {employee.is_active ? '' : ' (inactivo)'}
+                                        </option>
+                                    ))}
+                                </optgroup>
+                            )}
+                        </select>
                     </label>
+                )}
+                {shouldLoadOptions && optionsError && (
+                    <p className="self-end text-xs text-rose-600">No se pudieron cargar las cajas y operadores.</p>
                 )}
                 {showSearch && (
                     <label className="text-sm text-slate-600">

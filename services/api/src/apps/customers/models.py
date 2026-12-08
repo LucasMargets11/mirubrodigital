@@ -9,6 +9,9 @@ class Customer(models.Model):
   class CustomerType(models.TextChoices):
     INDIVIDUAL = 'individual', 'Persona'
     COMPANY = 'company', 'Empresa'
+    # IMP-2: el origen no informa si es persona o empresa (no se infiere del
+    # CUIT). Solo lo usa la importación; el alta manual sigue en INDIVIDUAL.
+    UNSPECIFIED = '', 'Sin informar'
 
   class DocumentType(models.TextChoices):
     DNI = 'dni', 'DNI'
@@ -26,7 +29,7 @@ class Customer(models.Model):
   id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
   business = models.ForeignKey('business.Business', related_name='customers', on_delete=models.CASCADE)
   name = models.CharField(max_length=255)
-  type = models.CharField(max_length=16, choices=CustomerType.choices, default=CustomerType.INDIVIDUAL)
+  type = models.CharField(max_length=16, choices=CustomerType.choices, blank=True, default=CustomerType.INDIVIDUAL)
   doc_type = models.CharField(max_length=32, choices=DocumentType.choices, blank=True, default='')
   doc_number = models.CharField(max_length=64, blank=True, default='')
   tax_condition = models.CharField(max_length=32, choices=TaxCondition.choices, blank=True, default='')

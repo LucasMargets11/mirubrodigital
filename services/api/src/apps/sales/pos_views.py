@@ -22,6 +22,7 @@ Business rules
 from __future__ import annotations
 
 import logging
+import uuid
 
 from django.db import IntegrityError
 from rest_framework import status
@@ -35,6 +36,7 @@ from apps.accounts.permissions import EmployeeIsAuthenticated, PinChangeNotRequi
 from apps.cash.models import CashSession
 
 from .models import Sale
+from .pos_idempotency import compare_retry, conflict_payload
 from .pos_serializers import PosSaleCreateSerializer
 from .serializers import SaleDetailSerializer
 
@@ -90,6 +92,36 @@ def _audit_sale_created(employee, business, sale) -> None:
             sale.pk,
             employee.pk,
         )
+
+
+def _parse_client_order_id(data):
+    """UUID de `client_order_id` del cuerpo crudo, o None si falta o es inválido.
+
+    Un valor inválido no se rechaza acá: lo informa la validación normal.
+    """
+    raw = data.get('client_order_id') if hasattr(data, 'get') else None
+    if raw in (None, ''):
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _existing_sale_response(*, sale, request) -> Response:
+    """Reintento de una clave ya registrada: duplicado equivalente o conflicto.
+
+    Equivalente → 200 con la venta existente, sin escribir nada. Distinto → 409
+    IDEMPOTENCY_CONFLICT; la venta del servidor no se modifica. Ver
+    pos_idempotency.py.
+    """
+    differences = compare_retry(request.data, sale)
+    if differences:
+        return Response(conflict_payload(sale, differences), status=status.HTTP_409_CONFLICT)
+    return Response(
+        _build_sale_response(sale=sale, request=request, duplicate=True),
+        status=status.HTTP_200_OK,
+    )
 
 
 def _build_sale_response(*, sale, request, duplicate: bool) -> dict:
@@ -173,19 +205,22 @@ class PosSaleCreateView(APIView):
                 # Intentionally no 'request' key → created_by stays NULL.
             },
         )
-        serializer.is_valid(raise_exception=True)
-        client_order_id = serializer.validated_data.get('client_order_id')
-
-        if client_order_id is not None:
+        # Idempotencia antes de validar (bloques TJ/TJ.1). Ya pasaron la
+        # autenticación del operador, el capability y el negocio del token: la
+        # búsqueda se limita a ese negocio. Una venta existente se reconoce aunque
+        # el payload hoy no valide (caja ya cerrada), pero solo si el contenido
+        # comercial es equivalente; si no, 409 sin escrituras.
+        early_client_order_id = _parse_client_order_id(request.data)
+        if early_client_order_id is not None:
             existing_sale = Sale.objects.filter(
                 business=business,
-                client_order_id=client_order_id,
+                client_order_id=early_client_order_id,
             ).first()
             if existing_sale is not None:
-                return Response(
-                    _build_sale_response(sale=existing_sale, request=request, duplicate=True),
-                    status=status.HTTP_200_OK,
-                )
+                return _existing_sale_response(sale=existing_sale, request=request)
+
+        serializer.is_valid(raise_exception=True)
+        client_order_id = serializer.validated_data.get('client_order_id')
 
         try:
             sale = serializer.save()
@@ -198,10 +233,9 @@ class PosSaleCreateView(APIView):
             ).first()
             if existing_sale is None:
                 raise
-            return Response(
-                _build_sale_response(sale=existing_sale, request=request, duplicate=True),
-                status=status.HTTP_200_OK,
-            )
+            # Carrera: otra solicitud con la misma clave ganó la restricción
+            # única. Misma regla que el chequeo temprano.
+            return _existing_sale_response(sale=existing_sale, request=request)
 
         _audit_sale_created(employee, business, sale)
 

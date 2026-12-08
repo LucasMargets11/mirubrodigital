@@ -13,9 +13,22 @@
  * The component is stateless — it receives all data and callbacks as props.
  */
 
+import { useState } from 'react';
+
 import { formatCurrency } from '@/features/cash/utils';
 import type { PosProduct } from '@/types/pos-cash';
-import { getStockStatus, StockBadge } from './StockBadge';
+import {
+  posCanAddProduct,
+  posLocationStockState,
+  posReservedQuantity,
+  posSellableQuantity,
+} from '@/features/pos/stock-availability';
+
+function formatQty(value: string | number): string {
+  const n = typeof value === 'number' ? value : parseFloat(value);
+  return (Number.isFinite(n) ? n : 0).toLocaleString('es-AR', { maximumFractionDigits: 2 });
+}
+import { StockBadge } from './StockBadge';
 
 interface CategoryProductBrowserProps {
   products: PosProduct[];
@@ -24,6 +37,11 @@ interface CategoryProductBrowserProps {
   disabled?: boolean;
   /** Category name shown in the empty/loading state */
   categoryLabel?: string;
+  /**
+   * CommercialSettings.allow_sell_without_stock del snapshot del POS; null si
+   * no se conoce. Ver posCanAddProduct.
+   */
+  allowSellWithoutStock?: boolean | null;
 }
 
 export function CategoryProductBrowser({
@@ -32,6 +50,7 @@ export function CategoryProductBrowser({
   onAdd,
   disabled = false,
   categoryLabel,
+  allowSellWithoutStock = null,
 }: CategoryProductBrowserProps) {
   if (loading) {
     return (
@@ -71,6 +90,7 @@ export function CategoryProductBrowser({
           product={product}
           onAdd={onAdd}
           disabled={disabled}
+          allowSellWithoutStock={allowSellWithoutStock}
         />
       ))}
     </ul>
@@ -83,15 +103,29 @@ interface ProductCardProps {
   product: PosProduct;
   onAdd: (p: PosProduct) => void;
   disabled?: boolean;
+  allowSellWithoutStock?: boolean | null;
 }
 
-function ProductCard({ product, onAdd, disabled = false }: ProductCardProps) {
-  const stockStatus = getStockStatus(product.stock_quantity, product.stock_min);
-  const isOutOfStock = stockStatus === 'out';
+function ProductCard({
+  product,
+  onAdd,
+  disabled = false,
+  allowSellWithoutStock = null,
+}: ProductCardProps) {
+  // Caja muestra lo vendible en la ubicación principal (físico − reservado,
+  // nunca negativo); las unidades reservadas se informan aparte.
+  const sellable = posSellableQuantity(product);
+  const reserved = posReservedQuantity(product);
+  const isOutOfStock = !posCanAddProduct(product, allowSellWithoutStock);
   const canAdd = !disabled && !isOutOfStock;
+  // Bloque F: con varias ubicaciones se nombra la de venta y el resto se
+  // consulta con una acción aparte (no agrega al carrito).
+  const locationState = posLocationStockState(product);
+  const locationStock = locationState === 'multi' ? product.location_stock ?? null : null;
+  const [showOthers, setShowOthers] = useState(false);
 
   return (
-    <li>
+    <li className="flex flex-col">
       <button
         type="button"
         onClick={() => canAdd && onAdd(product)}
@@ -113,12 +147,25 @@ function ProductCard({ product, onAdd, disabled = false }: ProductCardProps) {
             {product.name}
           </span>
           <StockBadge
-            stockQuantity={product.stock_quantity}
+            stockQuantity={sellable}
             stockMin={product.stock_min}
             showQty
             className="mt-0.5 shrink-0"
           />
         </div>
+
+        {locationStock && (
+          <span className="text-xs font-medium text-slate-600" data-testid="sale-location-label">
+            Disponible en {locationStock.sale_location_name}: {formatQty(sellable)}
+          </span>
+        )}
+
+        {/* Reservadas por pedidos: no se pueden vender en Caja */}
+        {reserved > 0 && (
+          <span className="text-xs text-amber-700">
+            {reserved.toLocaleString('es-AR')} {reserved === 1 ? 'reservada' : 'reservadas'} para pedidos
+          </span>
+        )}
 
         {/* SKU */}
         {product.sku && (
@@ -132,6 +179,34 @@ function ProductCard({ product, onAdd, disabled = false }: ProductCardProps) {
           </span>
         </div>
       </button>
+      {locationStock && (
+        <div className="px-1 pt-1">
+          <button
+            type="button"
+            onClick={() => setShowOthers((value) => !value)}
+            aria-expanded={showOthers}
+            className="text-xs font-medium text-indigo-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+          >
+            {showOthers ? 'Ocultar otras ubicaciones' : 'Ver otras ubicaciones'}
+          </button>
+          {showOthers && (
+            <ul
+              aria-label={`Stock de ${product.name} en otras ubicaciones`}
+              className="mt-1 space-y-0.5 rounded-lg bg-slate-50 px-2 py-1.5 text-xs text-slate-700"
+            >
+              {locationStock.others.map((other) => {
+                const qty = parseFloat(other.physical_quantity);
+                return (
+                  <li key={other.location_id}>
+                    {other.location_name}: {formatQty(qty)} {qty === 1 ? 'física' : 'físicas'}
+                  </li>
+                );
+              })}
+              <li className="text-slate-400">Existencia física, sin descontar reservas. No se vende desde Caja.</li>
+            </ul>
+          )}
+        </div>
+      )}
     </li>
   );
 }

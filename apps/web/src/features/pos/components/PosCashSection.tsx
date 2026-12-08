@@ -45,6 +45,22 @@ const MOVEMENT_CATEGORY_LABELS: Record<string, string> = {
   other: 'Otro',
 };
 
+const MOVEMENT_METHOD_LABELS: Record<string, string> = {
+  cash: 'Efectivo',
+  transfer: 'Transferencia',
+  debit: 'Débito',
+  credit: 'Crédito',
+  wallet: 'Billetera',
+  account: 'Cuenta corriente',
+  other: 'Otro',
+};
+
+/** Sub-línea de Ingresos/Egresos: aclara la parte en efectivo cuando hay otros medios. */
+function cashPartSub(total: string | undefined, cash: string | undefined) {
+  if (cash === undefined || Number(total ?? 0) === Number(cash)) return undefined;
+  return `En efectivo: ${formatCurrency(cash)}`;
+}
+
 function MovementRow({ mv }: { mv: PosCashMovement }) {
   const isIn = mv.movement_type === 'in';
   return (
@@ -57,6 +73,9 @@ function MovementRow({ mv }: { mv: PosCashMovement }) {
         <div className="min-w-0">
           <p className="text-sm font-medium text-slate-900">
             {MOVEMENT_CATEGORY_LABELS[mv.category] ?? mv.category}
+            <span className="font-normal text-slate-500">
+              {' · '}{MOVEMENT_METHOD_LABELS[mv.method] ?? mv.method}
+            </span>
           </p>
           {mv.note && (
             <p className="truncate text-xs text-slate-500">{mv.note}</p>
@@ -161,6 +180,9 @@ export function PosCashSection() {
               {formatDateTime(session.opened_at)}
               {session.opened_by_name ? ` · ${session.opened_by_name}` : ''}
             </p>
+            <p className="mt-0.5 text-sm text-slate-500">
+              {session.register ? `Caja: ${session.register.name}` : 'Sin caja física asignada'}
+            </p>
           </div>
 
           {/* Actions */}
@@ -211,10 +233,12 @@ export function PosCashSection() {
             <StatCard
               label="Ingresos"
               value={formatCurrency(totals.total_in)}
+              sub={cashPartSub(totals.total_in, totals.cash_in)}
             />
             <StatCard
               label="Egresos"
               value={formatCurrency(totals.total_out)}
+              sub={cashPartSub(totals.total_out, totals.cash_out)}
             />
           </div>
         )}

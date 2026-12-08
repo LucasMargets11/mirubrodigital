@@ -19,6 +19,8 @@ export default async function GestionStockPage({ searchParams }: GestionStockPag
     const featureEnabled = session.features?.inventory !== false;
     const canView = session.permissions?.view_stock ?? false;
     const canManage = session.permissions?.manage_stock ?? false;
+    // Bloque B: entradas con receive_stock (sin override vale lo mismo que manage_stock).
+    const canReceive = session.permissions?.receive_stock ?? canManage;
     const canManagePurchases = session.permissions?.manage_purchases ?? false;
 
     if (!featureEnabled) {
@@ -35,6 +37,6 @@ export default async function GestionStockPage({ searchParams }: GestionStockPag
     const initialProductId = typeof resolvedParams?.product === 'string' ? resolvedParams.product : undefined;
 
     return (
-        <StockClient canManage={canManage} canManagePurchases={canManagePurchases} initialStatus={initialStatus} initialAction={initialAction as any} initialProductId={initialProductId} />
+        <StockClient canManage={canManage} canReceive={canReceive} canManagePurchases={canManagePurchases} initialStatus={initialStatus} initialAction={initialAction as any} initialProductId={initialProductId} />
     );
 }

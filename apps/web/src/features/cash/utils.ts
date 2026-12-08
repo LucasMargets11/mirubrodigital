@@ -40,6 +40,7 @@ const methodLabels: Record<CashPaymentMethod, string> = {
   transfer: 'Transferencia',
   wallet: 'Billetera',
   account: 'Cuenta corriente',
+  other: 'Otro',
 };
 
 export function getMethodLabel(method: CashPaymentMethod): string {
@@ -61,6 +62,17 @@ export const movementCategoryLabels: Record<CashMovementCategory, string> = {
 export const paymentMethodOptions = (
   Object.entries(methodLabels) as Array<[CashPaymentMethod, string]>
 ).map(([value, label]) => ({ value, label }));
+
+/**
+ * CAJA-1: medios que no se ofrecen para cobros nuevos. «Cuenta corriente» no
+ * tiene circuito (no registra la deuda del cliente) y el servidor la rechaza.
+ * Las etiquetas se conservan para leer cobros históricos.
+ */
+export const unavailableNewPaymentMethods: ReadonlySet<CashPaymentMethod> = new Set<CashPaymentMethod>(['account']);
+
+export const newPaymentMethodOptions = paymentMethodOptions.filter(
+  (option) => !unavailableNewPaymentMethods.has(option.value),
+);
 
 export const movementTypeOptions: { value: CashMovementType; label: string }[] = [
   { value: 'in', label: 'Ingreso' },

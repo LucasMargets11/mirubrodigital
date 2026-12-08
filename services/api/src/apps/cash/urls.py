@@ -4,7 +4,10 @@ from .views import (
 	ActiveCashSessionView,
 	CashMovementView,
 	CashPaymentView,
+	CashRegisterDeactivateView,
+	CashRegisterDetailView,
 	CashRegisterListView,
+	CashRegisterReactivateView,
 	CashSessionCloseView,
 	CashSessionCollectPendingView,
 	CashSessionOpenView,
@@ -16,6 +19,9 @@ app_name = 'cash'
 
 urlpatterns = [
 	path('registers/', CashRegisterListView.as_view(), name='register-list'),
+	path('registers/<uuid:pk>/', CashRegisterDetailView.as_view(), name='register-detail'),
+	path('registers/<uuid:pk>/deactivate/', CashRegisterDeactivateView.as_view(), name='register-deactivate'),
+	path('registers/<uuid:pk>/reactivate/', CashRegisterReactivateView.as_view(), name='register-reactivate'),
 	path('sessions/', CashSessionOpenView.as_view(), name='session-open'),
 	path('sessions/active/', ActiveCashSessionView.as_view(), name='session-active'),
 	path('summary/', CashSummaryView.as_view(), name='summary'),

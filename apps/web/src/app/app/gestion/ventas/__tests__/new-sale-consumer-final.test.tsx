@@ -9,24 +9,47 @@ const mockCreateCustomerMutate = vi.fn();
 const mockCustomersQuery = vi.fn((_filters?: unknown, _options?: unknown) => ({ data: { results: [] }, isLoading: false, isError: false }));
 
 let settingsRequireCustomer = true;
+let saleRulesError = false;
 let activeSession: { id: string } | null = null;
+const mockCommercialSettingsQuery = vi.fn();
 
 vi.mock('@/features/gestion/hooks', () => ({
     useCreateSale: () => ({
         mutateAsync: mockCreateSaleMutate,
         isPending: false,
     }),
-    useCommercialSettingsQuery: () => ({
-        data: {
-            require_customer_for_sales: settingsRequireCustomer,
-            allow_sell_without_stock: true,
-            allow_negative_price_or_discount: false,
-            warn_on_low_stock_threshold_enabled: true,
-            low_stock_threshold_default: 5,
-            enable_sales_notes: true,
-            block_sales_if_no_open_cash_session: false,
-        },
-    }),
+    // /commercial/sale-rules/: lo que ve Caja.
+    useSaleRulesQuery: () =>
+        saleRulesError
+            ? { data: undefined, isError: true, isLoading: false }
+            : {
+                  data: {
+                      require_customer_for_sales: settingsRequireCustomer,
+                      allow_sell_without_stock: true,
+                      allow_negative_price_or_discount: false,
+                      block_sales_if_no_open_cash_session: false,
+                  },
+                  isError: false,
+                  isLoading: false,
+              },
+    // /commercial/settings/: solo administración. Si la pantalla lo pidiera
+    // para Caja, devolvería lo contrario de las reglas (y el servidor, 403).
+    useCommercialSettingsQuery: (options?: { enabled?: boolean }) => {
+        mockCommercialSettingsQuery(options);
+        return options?.enabled
+            ? {
+                  data: {
+                      require_customer_for_sales: !settingsRequireCustomer,
+                      allow_sell_without_stock: true,
+                      allow_negative_price_or_discount: false,
+                      warn_on_low_stock_threshold_enabled: true,
+                      low_stock_threshold_default: 5,
+                      enable_sales_notes: true,
+                      block_sales_if_no_open_cash_session: false,
+                  },
+              }
+            : { data: undefined };
+    },
 }));
 
 vi.mock('@/features/cash/hooks', () => ({
@@ -101,9 +124,9 @@ function wrapper({ children }: { children: ReactNode }) {
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-async function renderNewSale() {
+async function renderNewSale(props: { canManageCommercialSettings?: boolean } = {}) {
     const { NewSaleClient } = await import('../new-sale-client');
-    return render(<NewSaleClient />, { wrapper });
+    return render(<NewSaleClient {...props} />, { wrapper });
 }
 
 describe('NewSaleClient — Consumidor Final submission', () => {
@@ -114,6 +137,7 @@ describe('NewSaleClient — Consumidor Final submission', () => {
         mockRouterPush.mockReset();
         activeSession = null;
         settingsRequireCustomer = false;
+        saleRulesError = false;
     });
 
     afterEach(() => {
@@ -155,6 +179,40 @@ describe('NewSaleClient — Consumidor Final submission', () => {
         expect(confirmBtn).toBeDisabled();
 
         fireEvent.click(confirmBtn);
+        expect(mockCreateSaleMutate).not.toHaveBeenCalled();
+    });
+
+    it('cashier (no manage_commercial_settings) never requests the admin settings', async () => {
+        await renderNewSale();
+
+        expect(mockCommercialSettingsQuery).toHaveBeenCalled();
+        for (const [options] of mockCommercialSettingsQuery.mock.calls) {
+            expect(options).toMatchObject({ enabled: false });
+        }
+        // Las reglas de venta llegan igual: Consumidor Final habilitado.
+        fireEvent.click(screen.getByLabelText(/Elegir opción Consumidor Final/i));
+        fireEvent.click(screen.getByTestId('add-test-product'));
+        expect(screen.getByRole('button', { name: /Confirmar venta/i })).not.toBeDisabled();
+    });
+
+    it('sale rules are the source of truth even for administrators', async () => {
+        settingsRequireCustomer = true;
+        await renderNewSale({ canManageCommercialSettings: true });
+
+        expect(mockCommercialSettingsQuery).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }));
+        fireEvent.click(screen.getByLabelText(/Elegir opción Consumidor Final/i));
+        fireEvent.click(screen.getByTestId('add-test-product'));
+        expect(screen.getByRole('button', { name: /Confirmar venta/i })).toBeDisabled();
+    });
+
+    it('if sale rules cannot load: alert and fail closed (customer required)', async () => {
+        saleRulesError = true;
+        await renderNewSale();
+
+        expect(screen.getByRole('alert').textContent).toMatch(/No pudimos cargar las reglas de venta/i);
+        fireEvent.click(screen.getByLabelText(/Elegir opción Consumidor Final/i));
+        fireEvent.click(screen.getByTestId('add-test-product'));
+        expect(screen.getByRole('button', { name: /Confirmar venta/i })).toBeDisabled();
         expect(mockCreateSaleMutate).not.toHaveBeenCalled();
     });
 

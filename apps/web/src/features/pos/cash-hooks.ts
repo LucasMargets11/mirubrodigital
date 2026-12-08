@@ -17,6 +17,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { ApiError } from '@/lib/api/client';
+import { posApiErrorText } from '@/lib/api/pos-error';
 import {
   posCloseCurrentCashSession,
   posCreateCashMovement,
@@ -25,6 +26,7 @@ import {
   posCreateSale,
   posGetCategories,
   posGetCurrentCashMovements,
+  posGetCashRegisters,
   posGetCurrentCashSales,
   posGetCurrentCashSession,
   posGetProducts,
@@ -41,6 +43,7 @@ import type {
   PosCashCurrentSalesResponse,
   PosCashMovementRequest,
   PosCashOpenRequest,
+  PosCashRegistersResponse,
   PosCashSession,
   PosCashSessionResponse,
   PosCategoriesResponse,
@@ -129,6 +132,24 @@ export function usePosCashCurrentMovements() {
     enabled,
     staleTime: 15_000,
     refetchInterval: 30_000,
+    retry: false,
+  });
+}
+
+// ── Registers available to open a session ────────────────────────────────────
+
+/** GET /api/v1/pos/cash/registers/ — solo mientras el modal de apertura está abierto. */
+export function usePosCashRegisters(open: boolean) {
+  const { token, enabled } = useTokenGuard();
+
+  return useQuery<PosCashRegistersResponse, ApiError>({
+    queryKey: ['pos', 'cash', 'registers', token] as const,
+    queryFn: () => {
+      if (!token) throw new Error('No hay token de sesión operativa');
+      return posGetCashRegisters(token);
+    },
+    enabled: enabled && open,
+    staleTime: 0,
     retry: false,
   });
 }
@@ -253,7 +274,9 @@ export function usePosErrorHandler() {
       return 'Debés cambiar tu PIN antes de operar.';
     }
 
-    return payload?.detail ?? payload?.error ?? err.message ?? 'Error inesperado.';
+    // posApiErrorText también resuelve errores estructurados ({ code, message }),
+    // como el rechazo de stock «… quedan N disponibles en Local».
+    return posApiErrorText(err.payload) ?? err.message ?? 'Error inesperado.';
   };
 }
 

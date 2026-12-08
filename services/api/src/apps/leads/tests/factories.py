@@ -6,6 +6,7 @@ import uuid
 from cryptography.fernet import Fernet
 from django.utils import timezone
 
+from apps.billing.models import SubscriptionV2
 from apps.business.models import Business
 from apps.leads.models import AgentChannel, AgentCredential, AgentInstance, Lead, LeadAgentState
 
@@ -20,6 +21,20 @@ def make_business(slug: str) -> Business:
     )
 
 
+def activate_turnos(business: Business) -> SubscriptionV2:
+    """Suscripción V2 manual activa de Turnos (como el piloto).
+
+    Crear un AppointmentProfessional activo exige cuota de Turnos
+    (services/professional_quota, fail-closed): sin esta suscripción el
+    Business no puede tener agenda.
+    """
+    return SubscriptionV2.objects.create(
+        business=business, service_type='appointments', plan_code='appointments_base',
+        provider=SubscriptionV2.Provider.MANUAL, external_reference=f'SUB-{uuid.uuid4()}',
+        status=SubscriptionV2.Status.ACTIVE,
+    )
+
+
 def make_instance(external_id: str = 'dental-agent-test', **kwargs) -> AgentInstance:
     return AgentInstance.objects.create(external_id=external_id, name=kwargs.pop('name', external_id), **kwargs)
 
@@ -29,6 +44,21 @@ def make_credential(instance: AgentInstance, key_id: str = 'k1', secret: str = S
     credential.set_secret(secret)
     credential.save()
     return credential
+
+
+def enable_reception_attention(business: Business):
+    """PROD-09C1: configuración lista con atención automática habilitada.
+
+    La autorización IA de Recepcionista la exige; los suites de consumo la
+    crean para seguir probando lo mismo que antes. Idempotente por Business.
+    """
+    from apps.leads.models import ReceptionistConfig
+    from apps.leads.tests.test_receptionist_config_03a import complete
+
+    config, _ = ReceptionistConfig.objects.get_or_create(
+        business=business, defaults={**complete(), 'status': 'ready', 'automatic_attention_enabled': True},
+    )
+    return config
 
 
 def make_channel(instance: AgentInstance, business: Business, phone_number_id: str = '1234567890', **kwargs) -> AgentChannel:

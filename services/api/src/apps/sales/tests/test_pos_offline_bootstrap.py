@@ -198,7 +198,8 @@ class PosOfflineBootstrapTests(TestCase):
     def test_includes_payment_methods(self):
         response = self._get()
         codes = {m['code'] for m in response.data['payment_methods']}
-        self.assertEqual(codes, {'cash', 'transfer', 'card', 'other'})
+        # Bloque TJ: códigos canónicos de las líneas de pago; `card` ya no se publica.
+        self.assertEqual(codes, {'cash', 'transfer', 'debit', 'credit', 'other'})
 
     def test_includes_commercial_settings(self):
         response = self._get()

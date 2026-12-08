@@ -55,6 +55,17 @@ type ProductsClientProps = {
     canViewCost: boolean;
 };
 
+
+/** IMP-1: el servidor explica por qué no se puede activar (precio pendiente). */
+function activationErrorText(error: unknown): string | null {
+    if (!(error instanceof ApiError) || error.status !== 400) return null;
+    const payload = error.payload as { is_active?: unknown } | undefined;
+    const detail = payload?.is_active;
+    if (Array.isArray(detail) && typeof detail[0] === 'string') return detail[0];
+    if (typeof detail === 'string') return detail;
+    return null;
+}
+
 export function ProductsClient({ canManage, canViewCost }: ProductsClientProps) {
     const [search, setSearch] = useState('');
     const deferredSearch = useDeferredValue(search);
@@ -210,7 +221,7 @@ export function ProductsClient({ canManage, canViewCost }: ProductsClientProps) 
             if (error instanceof ApiError && error.status === 403) {
                 setPermissionNotice('Tu rol no tiene permiso para esta acción.');
             } else {
-                setFeedback('No pudimos actualizar el estado.');
+                setFeedback(activationErrorText(error) ?? 'No pudimos actualizar el estado.');
             }
         }
     }
@@ -368,7 +379,15 @@ export function ProductsClient({ canManage, canViewCost }: ProductsClientProps) 
                                         )}
                                     </td>
                                     <td className="px-3 py-3 text-slate-500">{product.sku || '—'}</td>
-                                    <td className="px-3 py-3">{formatCurrency(product.price)}</td>
+                                    <td className="px-3 py-3">
+                                        {product.price_pending ? (
+                                            <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
+                                                Precio pendiente
+                                            </span>
+                                        ) : (
+                                            formatCurrency(product.price)
+                                        )}
+                                    </td>
                                     <td className="px-3 py-3">{formatQuantity(product.stock_min)}</td>
                                     <td className="px-3 py-3">
                                         <span
@@ -479,6 +498,11 @@ export function ProductsClient({ canManage, canViewCost }: ProductsClientProps) 
                                 aria-required="true"
                             />
                             {errors.cost && <span className="text-xs text-rose-600">{errors.cost}</span>}
+                            {editing?.cost_pending ? (
+                                <span className="mt-1 block text-xs text-amber-700">
+                                    Costo pendiente desde la importación: el 0 no es un dato. Cargá el costo real.
+                                </span>
+                            ) : null}
                         </label>
                     ) : null}
                     <label className="text-sm font-medium text-slate-700">
@@ -495,6 +519,11 @@ export function ProductsClient({ canManage, canViewCost }: ProductsClientProps) 
                             aria-required="true"
                         />
                         {errors.price && <span className="text-xs text-rose-600">{errors.price}</span>}
+                        {editing?.price_pending ? (
+                            <span className="mt-1 block text-xs text-amber-700">
+                                Precio pendiente desde la importación: el producto no se puede activar ni vender hasta cargar un precio mayor que 0.
+                            </span>
+                        ) : null}
                     </label>
                 </div>
                 <div className="flex justify-end gap-3 pt-2">

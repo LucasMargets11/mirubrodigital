@@ -44,7 +44,7 @@ export interface PaymentLine {
 /** Maps UI payment method → backend Payment.Method choices */
 export function toApiPaymentLineMethod(
   m: UiPaymentMethod,
-): 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' {
+): 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' | 'other' {
   switch (m) {
     case 'efectivo':
       return 'cash';
@@ -57,7 +57,9 @@ export function toApiPaymentLineMethod(
     case 'mercadopago':
       return 'wallet';
     case 'otro':
-      return 'account';
+      // Bloque OT: «Otro» tiene su propio medio. Nunca `account`
+      // («Cuenta corriente»), que el POS no ofrece.
+      return 'other';
   }
 }
 

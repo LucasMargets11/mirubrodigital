@@ -22,7 +22,6 @@ import {
   enqueueOfflineSale,
   listOfflineSales,
   clearSyncedOfflineSales,
-  clearResolvedAndErroredOfflineSales,
   resetRetryableFailedOfflineSales,
 } from '../offline-sales-store';
 import type { CartItem } from '../../components/SaleItemsPanel';
@@ -405,7 +404,9 @@ describe('offline-sales-store error recovery', () => {
     expect(remaining.map((s) => s.local_id).sort()).toEqual(['co', 'fa', 'p']);
   });
 
-  it('clearResolvedAndErroredOfflineSales removes synced, failed and conflict but keeps pending and syncing', async () => {
+  // Bloque TJ.2: «Limpiar sincronizadas» solo quita `synced`. Antes también
+  // borraba `failed`, y con eso cobros ya hechos que el servidor rechazó.
+  it('clearSyncedOfflineSales keeps every unresolved status (TJ.2)', async () => {
     await storage.put(seed('p', { status: 'pending' }));
     await storage.put(seed('sg', { status: 'syncing' }));
     await storage.put(seed('fa', { status: 'failed', retryable: true, last_error: 'x' }));
@@ -413,43 +414,11 @@ describe('offline-sales-store error recovery', () => {
     await storage.put(seed('co', { status: 'conflict', retryable: false, last_error: 'dup' }));
     await storage.put(seed('sy', { status: 'synced', server_id: 'srv' }));
 
-    const removed = await clearResolvedAndErroredOfflineSales(storage);
+    const removed = await clearSyncedOfflineSales(storage);
 
-    expect(removed).toBe(4);
+    expect(removed).toBe(1);
     const remaining = await listOfflineSales(storage);
-    expect(remaining.map((s) => s.local_id).sort()).toEqual(['p', 'sg']);
-  });
-
-  it('clearResolvedAndErroredOfflineSales removes a synced sale', async () => {
-    await storage.put(seed('sy', { status: 'synced', server_id: 'srv' }));
-    await clearResolvedAndErroredOfflineSales(storage);
-    expect((await listOfflineSales(storage)).some((s) => s.local_id === 'sy')).toBe(false);
-  });
-
-  it('clearResolvedAndErroredOfflineSales removes a failed sale (error leaves the panel)', async () => {
-    await storage.put(seed('fa', { status: 'failed', retryable: true, last_error: 'x' }));
-    await clearResolvedAndErroredOfflineSales(storage);
-    expect((await listOfflineSales(storage)).some((s) => s.local_id === 'fa')).toBe(false);
-  });
-
-  it('clearResolvedAndErroredOfflineSales removes a conflict sale', async () => {
-    await storage.put(seed('co', { status: 'conflict', retryable: false, last_error: 'dup' }));
-    await clearResolvedAndErroredOfflineSales(storage);
-    expect((await listOfflineSales(storage)).some((s) => s.local_id === 'co')).toBe(false);
-  });
-
-  it('clearResolvedAndErroredOfflineSales NEVER removes pending sales', async () => {
-    await storage.put(seed('p', { status: 'pending' }));
-    const removed = await clearResolvedAndErroredOfflineSales(storage);
-    expect(removed).toBe(0);
-    expect((await listOfflineSales(storage)).find((s) => s.local_id === 'p')!.status).toBe('pending');
-  });
-
-  it('clearResolvedAndErroredOfflineSales NEVER removes syncing sales', async () => {
-    await storage.put(seed('sg', { status: 'syncing' }));
-    const removed = await clearResolvedAndErroredOfflineSales(storage);
-    expect(removed).toBe(0);
-    expect((await listOfflineSales(storage)).find((s) => s.local_id === 'sg')!.status).toBe('syncing');
+    expect(remaining.map((s) => s.local_id).sort()).toEqual(['co', 'fa', 'nf', 'p', 'sg']);
   });
 
   it('resetRetryableFailedOfflineSales returns retryable failures to pending and clears the error', async () => {

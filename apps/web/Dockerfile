@@ -1,8 +1,12 @@
 # ── Stage 1: Install dependencies ────────────────────────────────────────────
 FROM node:20-alpine AS deps
 WORKDIR /app
-COPY package.json package-lock.json* ./
-RUN npm install
+# Instalación reproducible: el lockfile versionado es pnpm-lock.yaml (pnpm 10).
+# La versión de pnpm sale de `packageManager` en package.json (fuente única) y
+# --frozen-lockfile falla si package.json y el lockfile no coinciden.
+COPY package.json pnpm-lock.yaml ./
+RUN npm install -g "pnpm@$(node -p "require('./package.json').packageManager.split('@')[1]")" \
+    && pnpm install --frozen-lockfile
 
 # ── Stage 2: Build the Next.js application ──────────────────────────────────
 FROM node:20-alpine AS builder

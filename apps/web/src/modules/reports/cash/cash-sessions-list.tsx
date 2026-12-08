@@ -4,11 +4,12 @@ import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 
 import { useCashClosures } from '@/features/reports/hooks';
+import { closerText } from '@/features/reports/payment-attribution';
 import type { CashClosure } from '@/features/reports/types';
 import { downloadCsv } from '@/lib/csv';
 import { formatCurrency } from '@/lib/format';
 import { todayDateString, dateOffsetFromToday } from '@/lib/dates';
-import { ReportsFilters, type ReportsFiltersValue, type StatusOption } from '@/modules/reports/components/filters';
+import { ReportsFilters, operatorQueryParams, type ReportsFiltersValue, type StatusOption } from '@/modules/reports/components/filters';
 import { ReportsPagination } from '@/modules/reports/components/pagination';
 
 type CashSessionsListProps = {
@@ -67,7 +68,7 @@ export function CashSessionsList({
             from: filters.from,
             to: filters.to,
             register_id: filters.registerId,
-            user_id: filters.userId,
+            ...operatorQueryParams(filters.operator),
             status: filters.status,
             q: filters.query,
             limit,
@@ -115,6 +116,7 @@ export function CashSessionsList({
                 statusOptions={statusOptions}
                 showRegister={showRegister}
                 showUser={showUser}
+                operatorLabel="Abrió o cerró"
                 showSearch={showSearch}
                 searchPlaceholder={searchPlaceholder}
             />
@@ -208,7 +210,7 @@ function SessionRow({ closure, detailHref, ctaLabel }: SessionRowProps) {
                 {closure.closed_at ? (
                     <>
                         <p className="font-semibold">{formatDate(closure.closed_at)}</p>
-                        <p className="text-xs text-slate-500">Cierre: {closure.closed_by?.name ?? '—'}</p>
+                        <p className="text-xs text-slate-500">Cierre: {closerText(closure)}</p>
                     </>
                 ) : (
                     <span className="text-xs font-semibold text-amber-600">Sesión abierta</span>
