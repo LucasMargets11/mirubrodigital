@@ -166,10 +166,20 @@ describe('MemberPermissionsModal', () => {
         expect(within(screen.getByTestId('perm-view_dashboard')).getByRole('radio', { name: 'Quitar' })).toBeDisabled();
     });
 
-    it('persona suspendida: avisa que los permisos se aplican al reactivarla', async () => {
-        api.getMemberPermissions.mockResolvedValue(permissionsResponse([DASHBOARD], { status: 'suspended' }));
+    it('persona suspendida: muestra lo que tendrá al reactivarla, no el «no» de hoy', async () => {
+        // El servidor informa efectivo=false para todo mientras está suspendida.
+        api.getMemberPermissions.mockResolvedValue(permissionsResponse(
+            [{ ...DASHBOARD, effective: false }, CASH, { ...INVOICES, override: true }], { status: 'suspended' },
+        ));
         await renderPermissions();
-        expect(screen.getByText(/se\s+aplican cuando la reactives/)).toBeInTheDocument();
+        expect(screen.getByText(/hoy no tiene ningún permiso efectivo/)).toBeInTheDocument();
+        expect(screen.getByTestId('effective-view_dashboard')).toHaveTextContent('Al reactivar: sí');
+        expect(screen.getByTestId('effective-manage_cash')).toHaveTextContent('Al reactivar: no');
+        expect(screen.getByTestId('effective-issue_invoices')).toHaveTextContent('Al reactivar: no');
+        fireEvent.click(within(screen.getByTestId('perm-manage_cash')).getByRole('radio', { name: 'Permitir' }));
+        expect(screen.getByTestId('effective-manage_cash')).toHaveTextContent('Al reactivar: sí');
+        fireEvent.click(within(screen.getByTestId('perm-view_dashboard')).getByRole('radio', { name: 'Quitar' }));
+        expect(screen.getByTestId('effective-view_dashboard')).toHaveTextContent('Al reactivar: no');
     });
 
     it('señala la cobertura vigente aunque el ajuste quite el permiso', async () => {

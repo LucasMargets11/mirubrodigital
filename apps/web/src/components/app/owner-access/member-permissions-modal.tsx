@@ -120,8 +120,9 @@ export function MemberPermissionsModal({ isOpen, onClose, user }: MemberPermissi
 
                     {data && data.status !== 'active' && (
                         <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-                            Esta persona está suspendida y no puede entrar. Podés preparar sus permisos ahora: se
-                            aplican cuando la reactives.
+                            Esta persona está suspendida y no puede entrar: hoy no tiene ningún permiso efectivo.
+                            Podés preparar sus permisos ahora; «Al reactivar» muestra lo que va a tener cuando la
+                            habilites.
                         </div>
                     )}
 
@@ -133,8 +134,13 @@ export function MemberPermissionsModal({ isOpen, onClose, user }: MemberPermissi
                                     const value = draft[cap.code] ?? null;
                                     const isChanged = value !== cap.override;
                                     // Una cobertura vigente concede aunque el ajuste lo quite.
-                                    const coverageActive = cap.coverable && cap.effective && !previewEffective(cap, cap.override);
-                                    const effective = isChanged ? previewEffective(cap, value) || coverageActive : cap.effective;
+                                    const suspended = data?.status !== 'active';
+                                    const coverageActive = !suspended && cap.coverable && cap.effective && !previewEffective(cap, cap.override);
+                                    // Suspendida: el efectivo de hoy es «no» en todo; se muestra el que tendrá al reactivarla.
+                                    const effective = suspended
+                                        ? previewEffective(cap, value)
+                                        : isChanged ? previewEffective(cap, value) || coverageActive : cap.effective;
+                                    const effectiveLabel = suspended ? 'Al reactivar' : 'Efectivo';
                                     return (
                                         <li key={cap.code} data-testid={`perm-${cap.code}`} className="px-3 py-2">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -178,7 +184,7 @@ export function MemberPermissionsModal({ isOpen, onClose, user }: MemberPermissi
                                                         data-testid={`effective-${cap.code}`}
                                                         className={`w-28 text-right text-xs font-medium ${effective ? 'text-green-700' : 'text-slate-500'}`}
                                                     >
-                                                        {effective ? 'Efectivo: sí' : 'Efectivo: no'}
+                                                        {effectiveLabel}: {effective ? 'sí' : 'no'}
                                                         {isChanged && <span className="block font-normal text-slate-400">al guardar</span>}
                                                     </span>
                                                 </div>
