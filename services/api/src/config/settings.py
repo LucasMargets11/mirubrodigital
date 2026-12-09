@@ -233,6 +233,11 @@ AUTH_COOKIE_PATH = '/'
 AUTH_COOKIE_ACCESS_MAX_AGE = int(os.getenv('ACCESS_TOKEN_MAX_AGE_SECONDS', str(ACCESS_TOKEN_MINUTES * 60)))
 AUTH_COOKIE_REFRESH_MAX_AGE = int(os.getenv('REFRESH_TOKEN_MAX_AGE_SECONDS', str(REFRESH_TOKEN_DAYS * 24 * 60 * 60)))
 
+# Coberturas temporales por persona (accounts.member_permissions): duración
+# máxima en horas. Sin valor (por defecto) NO se pueden otorgar coberturas: la
+# duración es una decisión del negocio todavía pendiente (propuesta: 12).
+MEMBER_COVERAGE_MAX_HOURS = os.getenv('MEMBER_COVERAGE_MAX_HOURS') or None
+
 # ── Google OAuth ─────────────────────────────────────────────────────────────
 GOOGLE_OAUTH_CLIENT_ID = os.getenv('GOOGLE_OAUTH_CLIENT_ID', '')
 

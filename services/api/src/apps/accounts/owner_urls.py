@@ -4,7 +4,7 @@ All routes are prefixed with /api/v1/owner/access/
 """
 from django.urls import path
 
-from . import owner_views, employee_views
+from . import member_permission_views, owner_views, employee_views
 
 urlpatterns = [
     # Summary and lists
@@ -24,6 +24,12 @@ urlpatterns = [
     # Wave 2 — extended owner management (B.1.a)
     path('accounts/<int:user_id>/role/', owner_views.change_role, name='owner-change-role'),
     path('accounts/<int:user_id>/suspend/', owner_views.suspend_member, name='owner-suspend-member'),
+    path('accounts/<int:user_id>/permissions/', member_permission_views.member_permissions, name='owner-member-permissions'),
+    path('accounts/<int:user_id>/coverages/', member_permission_views.member_coverages, name='owner-member-coverages'),
+    path(
+        'accounts/<int:user_id>/coverages/<uuid:coverage_id>/revoke/',
+        member_permission_views.revoke_member_coverage, name='owner-member-coverage-revoke',
+    ),
     path('accounts/<int:user_id>/', owner_views.remove_member, name='owner-remove-member'),
     
     # Audit logs

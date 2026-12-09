@@ -393,6 +393,10 @@ class AccessAuditLog(models.Model):
         ('ROLE_CHANGED',              'Role Changed'),
         ('PERMISSION_OVERRIDE_SET',   'Permission Override Set'),
         ('ROLE_PERMISSIONS_UPDATED',  'Role Permissions Updated'),  # legacy
+        # ── Permisos por persona y coberturas temporales ──────────────────
+        ('MEMBER_PERMISSIONS_UPDATED', 'Member Permissions Updated'),
+        ('MEMBER_COVERAGE_GRANTED',    'Member Coverage Granted'),
+        ('MEMBER_COVERAGE_REVOKED',    'Member Coverage Revoked'),
         # ── Caja ─────────────────────────────────────────────────────────
         ('CASH_SESSION_OPENED',      'Cash Session Opened'),
         ('CASH_SESSION_CLOSED',      'Cash Session Closed'),
@@ -601,6 +605,46 @@ class RolePermissionOverride(models.Model):
     def __str__(self) -> str:
         status = "✓" if self.enabled else "✗"
         return f"{status} {self.business} - {self.role} - {self.service}.{self.permission}"
+
+
+class MembershipPermissionGrant(models.Model):
+    """Cobertura temporal: un permiso concedido a UNA membresía por un período.
+
+    Vale solo mientras `starts_at <= ahora < ends_at` y `revoked_at` es nulo;
+    vence sola (no hay tareas programadas). Las reglas (lista cerrada de
+    permisos, duración máxima, solapes, plan) viven en `member_permissions`.
+    Las filas no se borran: son el historial de coberturas.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    membership = models.ForeignKey(
+        'accounts.Membership', on_delete=models.CASCADE, related_name='permission_grants',
+    )
+    service = models.CharField(max_length=24)
+    permission = models.CharField(max_length=64)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    reason = models.CharField(max_length=255)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='membership_grants_created',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='membership_grants_revoked',
+    )
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['membership', 'service', 'permission', 'ends_at'], name='member_grant_lookup_idx'),
+        ]
+        constraints = [
+            models.CheckConstraint(check=models.Q(ends_at__gt=models.F('starts_at')), name='member_grant_window_valid'),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f'{self.permission} {self.starts_at:%Y-%m-%d %H:%M}→{self.ends_at:%H:%M} · m{self.membership_id}'
 
 
 # ── Phase 2A: EmployeeProfile ─────────────────────────────────────────────────

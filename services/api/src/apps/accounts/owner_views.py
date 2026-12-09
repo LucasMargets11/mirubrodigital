@@ -630,6 +630,21 @@ def create_member(request: Request) -> Response:
 
     new_user = result['user']
     new_membership = result['membership']
+    if data.get('start_disabled'):
+        # Alta sin acceso: primero se preparan los permisos, después se
+        # habilita con el mismo «suspender/reactivar» de siempre.
+        new_membership.status = Membership.Status.SUSPENDED
+        new_membership.updated_by_user = request.user
+        new_membership.save(update_fields=['status', 'updated_by_user', 'updated_at'])
+        _log_audit(
+            action='MEMBER_SUSPENDED',
+            actor=request.user,
+            target_user=new_user,
+            business=membership.business,
+            request=request,
+            details={'previous_status': Membership.Status.ACTIVE, 'new_status': Membership.Status.SUSPENDED,
+                     'reason': 'start_disabled'},
+        )
     role_display = dict(Membership.ROLE_CHOICES).get(new_membership.role, new_membership.role)
 
     resp = CreateMemberResponseSerializer({
@@ -641,7 +656,9 @@ def create_member(request: Request) -> Response:
         'role': new_membership.role,
         'role_display': role_display,
     })
-    return Response(resp.data, status=status.HTTP_201_CREATED)
+    payload = dict(resp.data)
+    payload['membership_status'] = new_membership.status
+    return Response(payload, status=status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])

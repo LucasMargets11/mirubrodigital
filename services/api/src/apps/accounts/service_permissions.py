@@ -172,4 +172,7 @@ def membership_effective_permissions(membership, *, service: Optional[str] = Non
         from apps.business.context import build_business_context
 
         service = build_business_context(membership.business)['service']
-    return effective_permissions(membership.business, membership.role, service, base=base)
+    from apps.accounts.member_permissions import apply_member_layers
+
+    role_map = effective_permissions(membership.business, membership.role, service, base=base)
+    return apply_member_layers(membership, service, role_map)

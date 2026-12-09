@@ -232,6 +232,11 @@ class CreateMemberSerializer(serializers.Serializer):
         required=False,
         help_text='Si es True, el usuario deberá cambiar su contraseña en el próximo inicio de sesión',
     )
+    start_disabled = serializers.BooleanField(
+        default=False,
+        required=False,
+        help_text='Si es True, la membresía se crea suspendida: se configuran sus permisos y se habilita después',
+    )
 
 
 class CreateMemberResponseSerializer(serializers.Serializer):
