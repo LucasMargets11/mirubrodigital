@@ -26,7 +26,7 @@ from apps.accounts.models import Membership, AccessAuditLog, AccountProfile
 from apps.accounts.models import RolePermissionOverride
 from apps.accounts.permissions import HasBusinessMembership
 from apps.accounts.rbac import permissions_for_service, SERVICE_ROLE_PERMISSIONS
-from apps.accounts.service_permissions import effective_permissions
+from apps.accounts.service_permissions import membership_effective_permissions
 from apps.accounts.rbac_registry import get_registry
 from apps.accounts.services import LastOwnerProtectionError, OwnerGuardService, InternalUserService
 from apps.accounts.owner_serializers import (
@@ -153,7 +153,7 @@ def access_summary(request: Request) -> Response:
     
     # PROD-02C: effective permissions (Leads/agenda by owner service) and the
     # capabilities of every enabled service (active first, no duplicates).
-    permissions = effective_permissions(membership.business, membership.role, service)
+    permissions = membership_effective_permissions(membership, service=service, user=request.user)
     granted_perms = {code for code, granted in permissions.items() if granted}
     
     # Group by module with full capability details

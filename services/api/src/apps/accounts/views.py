@@ -25,7 +25,7 @@ from apps.accounts import auth_rate_limiter
 from apps.accounts.admin_tokens import TOKEN_SCOPE_CLAIM
 from apps.accounts import security_events
 from apps.accounts.models import AccessAuditLog, AccountProfile
-from apps.accounts.service_permissions import effective_permissions
+from apps.accounts.service_permissions import membership_effective_permissions
 from apps.accounts.services import EmailService
 from apps.accounts.tasks import send_verification_email_task
 from apps.accounts.throttles import (
@@ -196,7 +196,7 @@ def _session_payload(user: User, membership: Membership, memberships: List[Membe
 	service_catalog = serialize_catalog()
 	# PROD-02C: same effective map as request_has_permission (Leads/agenda by
 	# owner service, the rest by the active service).
-	permissions = effective_permissions(membership.business, membership.role, context['service'])
+	permissions = membership_effective_permissions(membership, service=context['service'], user=user)
 	profile = getattr(user, 'account_profile', None)
 	return {
 		'user': {

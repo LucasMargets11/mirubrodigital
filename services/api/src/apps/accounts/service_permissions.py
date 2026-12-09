@@ -130,3 +130,46 @@ def effective_permissions(business, role: str, active_service: str, *, base=None
 
 def permission_in_business(business, role: str, active_service: str, code: str) -> bool:
     return bool(effective_permissions(business, role, active_service).get(code, False))
+
+
+# ── Punto único por membresía ───────────────────────────────────────────────
+#
+# Toda decisión de permisos de una cuenta de usuario (endpoints, sesión,
+# «Mis permisos», elegibles de Leads) pasa por acá. Antes de mirar el rol se
+# valida que la membresía sea utilizable: activa, del usuario que la invoca y
+# del negocio sobre el que se opera (o del HQ de esa sucursal, solo para
+# owner/admin, igual que la herencia de `access`). Una membresía inválida da un
+# mapa completo en False, nunca una excepción.
+#
+# Los operadores de Caja con PIN NO pasan por acá: siguen en
+# `operative_permissions` (rol mapeado + RolePermissionOverride).
+
+INHERITING_ROLES = frozenset({'owner', 'admin'})
+
+
+def membership_is_usable(membership, *, user=None, business=None) -> bool:
+    from apps.accounts.models import Membership
+
+    if membership is None or membership.status != Membership.Status.ACTIVE:
+        return False
+    if user is not None and getattr(user, 'pk', None) != membership.user_id:
+        return False
+    if business is not None and business.pk != membership.business_id:
+        inherited = (
+            getattr(business, 'parent_id', None) == membership.business_id
+            and membership.role in INHERITING_ROLES
+        )
+        if not inherited:
+            return False
+    return True
+
+
+def membership_effective_permissions(membership, *, service: Optional[str] = None, user=None, business=None, base=None) -> Dict[str, bool]:
+    """Mapa efectivo de una membresía concreta (misma forma que permissions_for_service)."""
+    if not membership_is_usable(membership, user=user, business=business):
+        return {code: False for code in ALL_PERMISSIONS}
+    if service is None:
+        from apps.business.context import build_business_context
+
+        service = build_business_context(membership.business)['service']
+    return effective_permissions(membership.business, membership.role, service, base=base)
