@@ -126,6 +126,28 @@ export function MemberPermissionsModal({ isOpen, onClose, user }: MemberPermissi
                         </div>
                     )}
 
+                    {data && data.role_inherent_powers.length > 0 && (
+                        <section
+                            aria-label="Facultades propias del rol"
+                            className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-sm text-indigo-900"
+                        >
+                            <h3 className="font-semibold">
+                                Facultades propias del rol {data.role_display}: «Quitar» no las revoca
+                            </h3>
+                            <p className="mt-1 text-xs">
+                                El mapa de abajo no las incluye. Las da el rol: para sacarlas hay que cambiar el rol de
+                                la persona.
+                            </p>
+                            <ul className="mt-2 list-disc space-y-1 pl-5 text-xs">
+                                {data.role_inherent_powers.map((power) => (
+                                    <li key={power.code} data-testid={`inherent-${power.code}`}>
+                                        <strong>{power.title}.</strong> {power.description}
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+
                     {modules.map(([module, caps]) => (
                         <section key={module} aria-label={module}>
                             <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">{module}</h3>

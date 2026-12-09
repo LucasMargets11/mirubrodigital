@@ -176,3 +176,9 @@ def membership_effective_permissions(membership, *, service: Optional[str] = Non
 
     role_map = effective_permissions(membership.business, membership.role, service, base=base)
     return apply_member_layers(membership, service, role_map)
+
+
+def role_default_map(business, role: str, service: str) -> Dict[str, bool]:
+    """Solo para MOSTRAR lo que da un rol (p. ej. el efecto previsto de un cambio
+    de rol). Nunca para autorizar: eso es `membership_effective_permissions`."""
+    return effective_permissions(business, role, service)

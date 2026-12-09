@@ -11,6 +11,7 @@ const api = {
     createMemberCoverage: vi.fn(),
     revokeMemberCoverage: vi.fn(),
     createMember: vi.fn(),
+    changeRole: vi.fn(),
 };
 vi.mock('@/lib/api/owner-access', () => ({
     ownerAccessApi: new Proxy({}, { get: (_t, key: string) => (api as any)[key] ?? vi.fn() }),
@@ -67,6 +68,7 @@ function permissionsResponse(caps: MemberCapability[], extra: Partial<MemberPerm
         overrides: {},
         capabilities: caps,
         coverage_max_hours: null,
+        role_inherent_powers: [],
         ...extra,
     };
 }
@@ -406,5 +408,91 @@ describe('CreateMemberModal: alta suspendida', () => {
         expect(api.createMember.mock.calls[0][0]).not.toHaveProperty('start_disabled');
         expect(await screen.findByText('Usuario creado exitosamente')).toBeInTheDocument();
         expect(screen.queryByText(/Creado suspendido/)).not.toBeInTheDocument();
+    });
+});
+
+describe('MemberPermissionsModal: facultades propias del rol', () => {
+    beforeEach(() => vi.clearAllMocks());
+
+    it('administrador: lista lo que «Quitar» no revoca, fuera del mapa', async () => {
+        const { MemberPermissionsModal } = await import('@/components/app/owner-access/member-permissions-modal');
+        api.getMemberPermissions.mockResolvedValue(permissionsResponse([DASHBOARD], {
+            role: 'admin', role_display: 'Administrador',
+            role_inherent_powers: [
+                { code: 'manage_pin_operators', title: 'Operadores de Caja con PIN', description: 'Crear y editar operadores.' },
+                { code: 'branch_access', title: 'Entrar a las sucursales', description: 'Opera en sucursales.' },
+            ],
+        }));
+        render(<MemberPermissionsModal isOpen onClose={vi.fn()} user={{ ...USER, role: 'admin', role_display: 'Administrador' }} />);
+        const section = await screen.findByRole('region', { name: 'Facultades propias del rol' });
+        expect(section).toHaveTextContent('«Quitar» no las revoca');
+        expect(section).toHaveTextContent('El mapa de abajo no las incluye');
+        expect(within(section).getByTestId('inherent-manage_pin_operators')).toHaveTextContent('Operadores de Caja con PIN');
+        // Las facultades no aparecen como permisos con «Según el rol / Permitir / Quitar».
+        expect(screen.queryByTestId('perm-manage_pin_operators')).toBeNull();
+        expect(screen.getAllByRole('radiogroup')).toHaveLength(1);
+    });
+
+    it('rol sin facultades propias: no muestra la sección', async () => {
+        const { MemberPermissionsModal } = await import('@/components/app/owner-access/member-permissions-modal');
+        api.getMemberPermissions.mockResolvedValue(permissionsResponse([DASHBOARD]));
+        render(<MemberPermissionsModal isOpen onClose={vi.fn()} user={USER} />);
+        await screen.findByTestId('perm-view_dashboard');
+        expect(screen.queryByRole('region', { name: 'Facultades propias del rol' })).toBeNull();
+    });
+});
+
+describe('ChangeRoleModal: ajustes y coberturas se conservan', () => {
+    beforeEach(() => vi.clearAllMocks());
+
+    const PREVIEW = {
+        previous_role: 'staff', new_role: 'manager', adjustments_apply_with_new_role: true, has_adjustments: true,
+        overrides: [{ service: 'gestion', code: 'manage_products', title: 'Gestionar productos', value: false,
+            role_default_current: true, role_default_new: true, effect: 'sigue_aplicando' }],
+        coverages: [{ id: 'c1', service: 'gestion', permission: 'manage_cash', title: 'Operar caja',
+            starts_at: '2026-12-10T12:00:00Z', ends_at: '2026-12-10T18:00:00Z', state: 'scheduled', effect: 'sigue_aplicando' }],
+    };
+
+    it('avisa antes, muestra el efecto del servidor y exige confirmación explícita', async () => {
+        const { ChangeRoleModal } = await import('@/components/app/owner-access/member-actions-modals');
+        const onClose = vi.fn();
+        api.changeRole
+            .mockRejectedValueOnce(Object.assign(new Error('confirmar'), {
+                status: 409, payload: { code: 'member_adjustments_confirmation_required', preview: PREVIEW },
+            }))
+            .mockResolvedValueOnce({ success: true });
+        render(<ChangeRoleModal isOpen onClose={onClose} user={{ ...USER, permissions_customized: true }} />);
+        expect(screen.getByText(/Se conservan/)).toBeInTheDocument();
+
+        fireEvent.change(screen.getByLabelText('Rol nuevo'), { target: { value: 'manager' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Guardar' }));
+        const effect = await screen.findByRole('region', { name: 'Efecto previsto' });
+        expect(api.changeRole).toHaveBeenLastCalledWith(USER.id, 'manager', false);
+        expect(within(effect).getByTestId('role-preview-manage_products')).toHaveTextContent('Quitar');
+        expect(within(effect).getByTestId('role-preview-manage_products')).toHaveTextContent('Sigue aplicando');
+        expect(within(effect).getByTestId('role-preview-coverage-c1')).toHaveTextContent('programada');
+        expect(onClose).not.toHaveBeenCalled();
+
+        const confirm = screen.getByRole('button', { name: 'Cambiar rol y conservar ajustes' });
+        expect(confirm).toBeDisabled();
+        fireEvent.click(screen.getByRole('checkbox'));
+        expect(confirm).toBeEnabled();
+        fireEvent.click(confirm);
+        await waitFor(() => expect(onClose).toHaveBeenCalled());
+        expect(api.changeRole).toHaveBeenLastCalledWith(USER.id, 'manager', true);
+    });
+
+    it('elegir otro rol después del aviso vuelve a pedir el efecto previsto', async () => {
+        const { ChangeRoleModal } = await import('@/components/app/owner-access/member-actions-modals');
+        api.changeRole.mockRejectedValue(Object.assign(new Error('confirmar'), {
+            status: 409, payload: { code: 'member_adjustments_confirmation_required', preview: PREVIEW },
+        }));
+        render(<ChangeRoleModal isOpen onClose={vi.fn()} user={{ ...USER, permissions_customized: true }} />);
+        fireEvent.change(screen.getByLabelText('Rol nuevo'), { target: { value: 'manager' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Guardar' }));
+        await screen.findByRole('region', { name: 'Efecto previsto' });
+        fireEvent.change(screen.getByLabelText('Rol nuevo'), { target: { value: 'cashier' } });
+        expect(screen.queryByRole('region', { name: 'Efecto previsto' })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Guardar' })).toBeEnabled();
     });
 });

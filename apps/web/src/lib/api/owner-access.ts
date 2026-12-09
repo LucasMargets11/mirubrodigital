@@ -93,8 +93,12 @@ export const ownerAccessApi = {
      * Change a member's role
      * Owner-only
      */
-    changeRole: (userId: number, role: string) =>
-        apiPatch<ChangeRoleResponse>(`${BASE}/accounts/${userId}/role/`, { role }),
+    /** Con ajustes o coberturas el servidor responde 409 con `preview` hasta que se confirme. */
+    changeRole: (userId: number, role: string, confirmKeepAdjustments = false) =>
+        apiPatch<ChangeRoleResponse>(`${BASE}/accounts/${userId}/role/`, {
+            role,
+            ...(confirmKeepAdjustments ? { confirm_keep_adjustments: true } : {}),
+        }),
 
     /**
      * Toggle suspend/reactivate a member's membership

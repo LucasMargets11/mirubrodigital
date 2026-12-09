@@ -151,6 +151,35 @@ export interface CreateMemberResponse {
   membership_status?: 'active' | 'suspended' | 'inactive';
 }
 
+export type RoleChangeEffect = 'sigue_aplicando' | 'coincide_con_el_rol' | 'sin_efecto_por_plan' | 'sin_efecto_con_este_rol';
+
+/** Efecto previsto de un cambio de rol sobre ajustes y coberturas (409 del servidor). */
+export interface RoleChangePreview {
+  previous_role: string;
+  new_role: string;
+  adjustments_apply_with_new_role: boolean;
+  has_adjustments: boolean;
+  overrides: {
+    service: string;
+    code: string;
+    title: string;
+    value: boolean;
+    role_default_current: boolean;
+    role_default_new: boolean;
+    effect: RoleChangeEffect;
+  }[];
+  coverages: {
+    id: string;
+    service: string;
+    permission: string;
+    title: string;
+    starts_at: string;
+    ends_at: string;
+    state: 'active' | 'scheduled';
+    effect: RoleChangeEffect;
+  }[];
+}
+
 export interface ChangeRoleResponse {
   success: boolean;
   message: string;
@@ -205,6 +234,14 @@ export interface MemberPermissions {
   overrides: Record<string, boolean>;
   capabilities: MemberCapability[];
   coverage_max_hours: number | null;
+  /** Facultades que da el rol y que el mapa no controla («Quitar» no las revoca). */
+  role_inherent_powers: RoleInherentPower[];
+}
+
+export interface RoleInherentPower {
+  code: string;
+  title: string;
+  description: string;
 }
 
 export type CoverageState = 'active' | 'scheduled' | 'expired' | 'revoked';

@@ -130,6 +130,8 @@ def _permissions_payload(target, service: str) -> dict:
         'overrides': overrides,
         'capabilities': capabilities,
         'coverage_max_hours': (mp.coverage_max_duration().total_seconds() / 3600) if mp.coverage_max_duration() else None,
+        # Lo que el rol da por sí mismo y este mapa no controla («Quitar» no lo revoca).
+        'role_inherent_powers': mp.role_inherent_powers(target.role),
     }
 
 

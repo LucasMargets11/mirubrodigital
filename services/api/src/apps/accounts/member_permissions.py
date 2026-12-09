@@ -76,6 +76,40 @@ PERMISSION_ENTITLEMENTS: Dict[str, Dict[str, str]] = {
 }
 
 
+# Facultades que da el ROL y que el mapa de permisos no controla: el servidor
+# las decide por rol, sin mirar los permisos efectivos, así que «Quitar» no las
+# revoca. Se muestran en la pantalla para no presentar el mapa como completo.
+# Si cambia alguno de estos controles, actualizar esta lista (hay pruebas que
+# verifican cada una contra su control real):
+#   * operadores con PIN   → employee_views._can_manage_employees
+#   * entrada a sucursales → access._try_resolve_inherited_membership y
+#                            service_permissions.INHERITING_ROLES
+#   * asistente inicial    → business.onboarding_views (rol owner/admin)
+ROLE_INHERENT_POWERS: Dict[str, tuple] = {
+    'admin': (
+        {
+            'code': 'manage_pin_operators',
+            'title': 'Operadores de Caja con PIN',
+            'description': 'Crear, editar, suspender y reactivar operadores con PIN, y restablecer su PIN.',
+        },
+        {
+            'code': 'branch_access',
+            'title': 'Entrar a las sucursales',
+            'description': 'Opera en las sucursales del negocio. Allí rigen estos mismos permisos, incluidos los quitados.',
+        },
+        {
+            'code': 'onboarding_assistant',
+            'title': 'Asistente de configuración inicial',
+            'description': 'Usar el asistente de configuración del negocio.',
+        },
+    ),
+}
+
+
+def role_inherent_powers(role: str) -> list:
+    return [dict(power) for power in ROLE_INHERENT_POWERS.get(role, ())]
+
+
 class MemberPermissionError(Exception):
     """Error de validación con código estable para la API."""
 
@@ -324,3 +358,81 @@ def apply_member_layers(membership, service: str, base_map: Dict[str, bool], *, 
         if plan_allows(code, service, entitlements):
             result[code] = True
     return result
+
+
+# ── Cambio de rol ───────────────────────────────────────────────────────────
+#
+# Cambiar el rol NO borra los ajustes individuales ni las coberturas: siguen
+# guardados y se aplican sobre el rol nuevo. Como eso puede sorprender, el
+# cambio de rol exige confirmación explícita cuando la persona tiene alguno, y
+# muestra antes el efecto previsto con el rol nuevo.
+
+def pending_coverages(membership, now=None):
+    """Coberturas no revocadas que todavía no terminaron (vigentes o programadas)."""
+    from apps.accounts.models import MembershipPermissionGrant
+
+    now = now or timezone.now()
+    return list(
+        MembershipPermissionGrant.objects.filter(membership=membership, revoked_at__isnull=True, ends_at__gt=now)
+        .order_by('starts_at')
+    )
+
+
+def role_change_preview(membership, new_role: str, now=None) -> dict:
+    """Efecto previsto de pasar `membership` a `new_role` sobre sus ajustes y coberturas.
+
+    `effect` de cada ajuste: `sigue_aplicando` (difiere del rol nuevo),
+    `coincide_con_el_rol` (el rol nuevo ya da lo mismo), `sin_efecto_por_plan`
+    o `sin_efecto_con_este_rol` (owner/professional: quedan guardados y vuelven
+    a aplicarse si regresa a un rol personalizable).
+    """
+    from apps.accounts.service_permissions import role_default_map
+
+    now = now or timezone.now()
+    registry = {cap.code: cap.title for cap in get_registry().get_all()}
+    applies = new_role not in NON_CUSTOMIZABLE_ROLES
+    data = membership.permissions
+    services = (
+        data.get('services') if isinstance(data, dict) and data.get('v') == MEMBER_PERMISSIONS_VERSION else None
+    ) or {}
+    overrides = []
+    for service in sorted(services):
+        stored = stored_overrides(membership, service)
+        if not stored:
+            continue
+        current_map = role_default_map(membership.business, membership.role, service)
+        new_map = role_default_map(membership.business, new_role, service)
+        entitlements = plan_entitlements(membership.business, service)
+        for code, value in sorted(stored.items()):
+            new_default = bool(new_map.get(code, False))
+            if not applies:
+                effect = 'sin_efecto_con_este_rol'
+            elif value and not plan_allows(code, service, entitlements):
+                effect = 'sin_efecto_por_plan'
+            elif value == new_default:
+                effect = 'coincide_con_el_rol'
+            else:
+                effect = 'sigue_aplicando'
+            overrides.append({
+                'service': service, 'code': code, 'title': registry.get(code, code), 'value': value,
+                'role_default_current': bool(current_map.get(code, False)),
+                'role_default_new': new_default, 'effect': effect,
+            })
+    coverages = [
+        {
+            'id': str(grant.pk), 'service': grant.service, 'permission': grant.permission,
+            'title': registry.get(grant.permission, grant.permission),
+            'starts_at': grant.starts_at.isoformat(), 'ends_at': grant.ends_at.isoformat(),
+            'state': 'active' if grant.starts_at <= now else 'scheduled',
+            'effect': 'sigue_aplicando' if applies else 'sin_efecto_con_este_rol',
+        }
+        for grant in pending_coverages(membership, now)
+    ]
+    return {
+        'previous_role': membership.role,
+        'new_role': new_role,
+        'adjustments_apply_with_new_role': applies,
+        'overrides': overrides,
+        'coverages': coverages,
+        'has_adjustments': bool(overrides or coverages),
+    }

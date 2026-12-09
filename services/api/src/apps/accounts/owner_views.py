@@ -1016,6 +1016,23 @@ def change_role(request: Request, user_id: int) -> Response:
             )
             return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
 
+    # Ajustes individuales y coberturas se CONSERVAN al cambiar de rol (nunca se
+    # borran en silencio). Si la persona tiene alguno, el cambio exige
+    # confirmación explícita y devuelve antes el efecto previsto.
+    from apps.accounts.member_permissions import role_change_preview
+
+    preview = role_change_preview(target_membership, new_role) if new_role != previous_role else None
+    if preview and preview['has_adjustments'] and request.data.get('confirm_keep_adjustments') is not True:
+        message = (
+            'Esta persona tiene ajustes individuales o coberturas de Caja. Se conservan con el rol nuevo: '
+            'revisá el efecto previsto y confirmá el cambio.'
+        )
+        return Response(
+            {'code': 'member_adjustments_confirmation_required', 'error': message, 'detail': message,
+             'preview': preview},
+            status=status.HTTP_409_CONFLICT,
+        )
+
     target_membership.role = new_role
     target_membership.updated_by_user = request.user
     target_membership.save(update_fields=['role', 'updated_by_user', 'updated_at'])
@@ -1030,6 +1047,11 @@ def change_role(request: Request, user_id: int) -> Response:
             'previous_role': previous_role,
             'new_role': new_role,
             'target_email': target_user.email,
+            **({'kept_adjustments': {
+                'overrides': [{'service': o['service'], 'code': o['code'], 'value': o['value'], 'effect': o['effect']}
+                              for o in preview['overrides']],
+                'coverage_ids': [c['id'] for c in preview['coverages']],
+            }} if preview and preview['has_adjustments'] else {}),
         },
     )
 
