@@ -25,6 +25,14 @@ Autorizaciones de WhatsApp (PROD-04B; solo personal de plataforma, `--actor-emai
   python manage.py provision_agent --rotate-whatsapp-authorization <uuid> --whatsapp-token-stdin --actor-email ops@x
   python manage.py provision_agent --revoke-whatsapp-authorization <uuid> --actor-email ops@x
 
+Alcance de la instancia (compartida por defecto):
+
+  # Dedicarla a un negocio: solo operará canales de ese negocio. Se rechaza si
+  # la instancia ya tiene canales (activos o históricos) de otro negocio.
+  python manage.py provision_agent --external-id X --dedicated-business-id 42
+  # Volverla compartida
+  python manage.py provision_agent --external-id X --shared-instance
+
 Credenciales HMAC del agente y clave de cifrado (PROD-13D):
 
   # Rotación sin corte: alta de la nueva (--key-id k2), el bot pasa a k2, y luego
@@ -63,6 +71,7 @@ from apps.leads.crypto import (
     AgentSecretEncryptionError, decrypt_agent_secret, is_current_key_ciphertext, reencrypt_agent_secret,
 )
 from apps.leads.models import AgentChannel, AgentCredential, AgentInstance, WhatsAppAuthorization
+from apps.leads.services import agent_instance_scope as scope
 from apps.leads.services import whatsapp_authorizations as wa
 
 SECRET_ENV = 'AGENT_PROVISION_SECRET'
@@ -82,6 +91,11 @@ class Command(BaseCommand):
             help=f'Leer el secreto de stdin (oculto si es terminal) en vez de la env {SECRET_ENV}',
         )
         parser.add_argument('--business-id', type=int)
+        scope_group = parser.add_mutually_exclusive_group()
+        scope_group.add_argument('--dedicated-business-id', type=int,
+                                 help='Dedicar la instancia a este negocio (solo operará sus canales)')
+        scope_group.add_argument('--shared-instance', action='store_true',
+                                 help='Volver la instancia compartida (cualquier negocio)')
         parser.add_argument('--provider', choices=AgentChannel.Provider.values, default=AgentChannel.Provider.WHATSAPP_CLOUD)
         parser.add_argument('--phone-number-id')
         # ── PROD-04B: autorizaciones de WhatsApp ──
@@ -144,6 +158,8 @@ class Command(BaseCommand):
         try:
             with transaction.atomic():
                 instance = self._instance(opts)
+                if opts['dedicated_business_id'] is not None or opts['shared_instance']:
+                    instance = self._scope(instance, opts)
                 if opts['key_id']:
                     self._credential(instance, opts)
                 if opts['business_id'] is not None:
@@ -330,13 +346,36 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.WARNING('  AgentInstance existente: --name ignorado (no se renombra).'))
             if not instance.is_enabled:
                 self.stdout.write(self.style.WARNING('  AgentInstance deshabilitada (is_enabled=False).'))
-            self.stdout.write(f'AgentInstance existente: id={instance.pk} external_id={instance.external_id}')
+            self.stdout.write(
+                f'AgentInstance existente: id={instance.pk} external_id={instance.external_id} '
+                f'{self._describe_scope(instance)}'
+            )
             return instance
 
         instance = AgentInstance(external_id=external_id, name=opts['name'] or external_id)
         self._validate(instance)
         instance.save()
         self.stdout.write(self.style.SUCCESS(f'AgentInstance creada: id={instance.pk} external_id={instance.external_id}'))
+        return instance
+
+    @staticmethod
+    def _describe_scope(instance: AgentInstance) -> str:
+        if instance.is_dedicated:
+            return f'(dedicada al negocio {instance.dedicated_business_id})'
+        return '(compartida)'
+
+    def _scope(self, instance: AgentInstance, opts) -> AgentInstance:
+        business = None
+        if opts['dedicated_business_id'] is not None:
+            business = Business.objects.filter(pk=opts['dedicated_business_id']).first()
+            if business is None:
+                raise CommandError(f'Business {opts["dedicated_business_id"]} no existe.')
+        try:
+            instance, changed = scope.set_instance_scope(instance_id=instance.pk, business=business)
+        except scope.AgentInstanceScopeError as exc:
+            raise CommandError(f'{exc.code}: {exc}') from exc
+        message = f'AgentInstance {instance.external_id} {self._describe_scope(instance)}'
+        self.stdout.write(self.style.SUCCESS(message) if changed else f'{message}: sin cambios')
         return instance
 
     # ── AgentCredential ────────────────────────────────────────────────────
@@ -388,6 +427,14 @@ class Command(BaseCommand):
         business = Business.objects.filter(pk=opts['business_id']).first()
         if business is None:
             raise CommandError(f'Business {opts["business_id"]} no existe.')
+
+        # Bloquea la instancia (carrera con un cambio de alcance) y exige que
+        # una dedicada sea de este negocio, también para un canal existente.
+        instance = scope.lock_instance_for_channel(instance.pk)
+        try:
+            scope.require_instance_serves(instance, business.pk)
+        except scope.AgentInstanceScopeError as exc:
+            raise CommandError(f'{exc.code}: {exc}') from exc
 
         provider, phone_number_id = opts['provider'], opts['phone_number_id']
         active = (

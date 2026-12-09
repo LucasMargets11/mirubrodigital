@@ -5,10 +5,12 @@ from .models import AgentChannel, AgentCredential, AgentInstance, ConversationCo
 
 @admin.register(AgentInstance)
 class AgentInstanceAdmin(admin.ModelAdmin):
-    list_display = ["external_id", "name", "is_enabled", "created_at", "disabled_at"]
+    list_display = ["external_id", "name", "is_enabled", "dedicated_business", "created_at", "disabled_at"]
     list_filter = ["is_enabled"]
     search_fields = ["external_id", "name"]
-    readonly_fields = ["id", "created_at"]
+    # El alcance se cambia solo con `provision_agent --dedicated-business-id /
+    # --shared-instance` (valida los canales existentes bajo lock).
+    readonly_fields = ["id", "created_at", "dedicated_business"]
     ordering = ["external_id"]
 
     def get_readonly_fields(self, request, obj=None):

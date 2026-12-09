@@ -5,7 +5,8 @@ asistida y de Embedded Signup (solo cambia `source`). Compone lo existente:
 
 1. Validaciones locales baratas, sin locks: actor superadmin, cliente HQ con
    Recepcionista no cancelada (`admin_reception_business`), instancia
-   compartida configurada y habilitada, y conflictos visibles del número.
+   configurada y habilitada (si es dedicada, al mismo negocio; se revalida
+   bajo lock de la instancia), y conflictos visibles del número.
 2. `verify_whatsapp_resources` (PROD-10B1): solo lecturas a Meta, FUERA de
    cualquier transacción o lock.
 3. Una transacción: lock del Business → revalidación local → (autorización
@@ -45,6 +46,7 @@ from apps.business.models import Business
 
 from ..crypto import AgentSecretEncryptionError
 from ..models import AgentChannel, AgentInstance, ReceptionistConfig, WhatsAppAuthorization
+from . import agent_instance_scope as scope
 from . import whatsapp_authorizations as wa
 from .whatsapp_authorizations import EVIDENCE_VERSION, channel_meta_verification  # noqa: F401 (contrato 10B2)
 from .meta_graph import WhatsAppResourceVerification, verify_whatsapp_resources
@@ -111,6 +113,14 @@ def _shared_instance() -> AgentInstance:
     if instance is None or not instance.is_enabled:
         raise _fail('agent_instance_unavailable', 'Instancia compartida del agente inexistente o deshabilitada.')
     return instance
+
+
+def _require_serves(instance: AgentInstance, business: Business) -> None:
+    """Instancia dedicada a otro negocio: nunca vincula (no revela cuál)."""
+    try:
+        scope.require_instance_serves(instance, business.pk)
+    except scope.AgentInstanceScopeError as exc:
+        raise _fail(exc.code, str(exc)) from exc
 
 
 def _active_channel(phone_number_id: str, *, lock: bool = False) -> AgentChannel | None:
@@ -280,6 +290,7 @@ def link_whatsapp_channel(
     business = _eligible_business(business)
     instance = _shared_instance()
     # Falla rápido, antes de llamar a Meta (todo se revalida bajo lock).
+    _require_serves(instance, business)
     existing = _active_channel(phone_number_id) if isinstance(phone_number_id, str) else None
     _check_existing(existing, business=business, instance=instance, waba_id=waba_id, now=timezone.now())
     if isinstance(phone_number_id, str):
@@ -307,6 +318,10 @@ def link_whatsapp_channel(
             attention = _attention_enabled(business, lock=True)
             if _shared_instance().pk != instance.pk:
                 raise _fail('agent_instance_unavailable', 'La instancia compartida cambió; reintentar.')
+            # Lock Business → config → instancia: un cambio de alcance concurrente
+            # espera a esta alta o ya se ve acá (ver agent_instance_scope).
+            instance = scope.lock_instance_for_channel(instance.pk)
+            _require_serves(instance, business)
             now = timezone.now()
             if expires_at is not None and expires_at <= now:
                 raise _fail('whatsapp_authorization_expired', 'La autorización venció durante la vinculación.')
