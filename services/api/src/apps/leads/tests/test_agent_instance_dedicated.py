@@ -1,0 +1,372 @@
+"""Instancia del agente dedicada a un negocio.
+
+Una instancia dedicada solo opera canales de su negocio: no se le pueden crear
+canales de otro (vinculación asistida, `provision_agent`, `AgentChannel.save`),
+no se puede dedicar si ya tiene canales de otro negocio, y cualquier
+inconsistencia (forzada acá con `update()`, que saltea las validaciones) se
+niega en credencial de WhatsApp, configuración, lead sync, contexto de turnos,
+autorización y telemetría de IA. Las instancias compartidas no cambian (las
+suites existentes cubren ese comportamiento; acá van los contrastes).
+"""
+from __future__ import annotations
+
+import io
+import os
+import uuid
+from datetime import timedelta
+from unittest import mock
+from unittest.mock import patch
+
+from django.core.exceptions import ValidationError
+from django.core.management import CommandError, call_command
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.appointments.models import AppointmentAIUsageAuthorization
+from apps.appointments.tests.test_ai_usage_s8a import AT
+from apps.appointments.tests.test_ai_usage_s8b import AIUsagePolicyFixture
+from apps.leads.management.commands.provision_agent import SECRET_ENV
+from apps.leads.models import AgentAIExecution, AgentChannel, AgentInstance, Lead, ReceptionistConfig
+from apps.leads.services import agent_instance_scope as scope
+from apps.leads.services import whatsapp_link as wl
+
+from . import test_agent_receptionist_config_03c as config_03c
+from . import test_agent_whatsapp_credential_04c as credential_04c
+from . import test_ai_telemetry_02e4a as telemetry_02e4a
+from . import test_whatsapp_link_10b2 as link_10b2
+from .agent_client import encode, lead_path, sign_headers
+from .factories import SECRET, TEST_KEY, make_business, make_channel, make_credential, make_instance
+from .test_receiver_api import ProposalReceiverTestBase, ReceiverTestBase
+from .test_receptionist_config_03a import complete
+
+OTHER_PHONE = '2222222222'
+
+
+def dedicate(instance, business):
+    """Cambio legítimo (servicio con validación)."""
+    return scope.set_instance_scope(instance_id=instance.pk, business=business)
+
+
+def force_dedication(instance, business):
+    """Inconsistencia simulada: saltea `set_instance_scope` (como un UPDATE manual)."""
+    AgentInstance.objects.filter(pk=instance.pk).update(dedicated_business=business)
+    instance.refresh_from_db()
+
+
+# ── Modelo y servicio de alcance ─────────────────────────────────────────────
+
+class ScopeServiceTests(TestCase):
+    def setUp(self):
+        self.business = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.instance = make_instance(f'agent-{uuid.uuid4().hex[:8]}')
+
+    def test_new_instance_is_shared_and_serves_everyone(self):
+        self.assertFalse(self.instance.is_dedicated)
+        self.assertTrue(self.instance.serves_business(self.business.pk))
+        self.assertTrue(self.instance.serves_business(self.other.pk))
+
+    def test_dedicate_empty_instance(self):
+        instance, changed = dedicate(self.instance, self.business)
+        self.assertTrue(changed)
+        self.assertEqual(instance.dedicated_business_id, self.business.pk)
+        self.assertTrue(instance.serves_business(self.business.pk))
+        self.assertFalse(instance.serves_business(self.other.pk))
+        self.assertEqual(dedicate(self.instance, self.business)[1], False)  # idempotente
+
+    def test_dedicate_with_own_channels(self):
+        make_channel(self.instance, self.business)
+        self.assertTrue(dedicate(self.instance, self.business)[1])
+
+    def test_dedication_rejected_with_active_channel_of_another_business(self):
+        make_channel(self.instance, self.business)
+        make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)
+        with self.assertRaises(scope.AgentInstanceScopeError) as ctx:
+            dedicate(self.instance, self.business)
+        self.assertEqual(ctx.exception.code, scope.SCOPE_CONFLICT)
+        self.instance.refresh_from_db()
+        self.assertIsNone(self.instance.dedicated_business_id)
+
+    def test_dedication_rejected_with_historical_channel_of_another_business(self):
+        make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE, is_active=False,
+                     deactivated_at=timezone.now())
+        with self.assertRaises(scope.AgentInstanceScopeError):
+            dedicate(self.instance, self.business)
+
+    def test_switching_dedication_with_existing_channels_is_rejected(self):
+        dedicate(self.instance, self.business)
+        make_channel(self.instance, self.business)
+        with self.assertRaises(scope.AgentInstanceScopeError):
+            dedicate(self.instance, self.other)
+        self.instance.refresh_from_db()
+        self.assertEqual(self.instance.dedicated_business_id, self.business.pk)
+
+    def test_back_to_shared_is_always_allowed(self):
+        dedicate(self.instance, self.business)
+        make_channel(self.instance, self.business)
+        instance, changed = scope.set_instance_scope(instance_id=self.instance.pk, business=None)
+        self.assertTrue(changed)
+        self.assertIsNone(instance.dedicated_business_id)
+
+    def test_channel_save_refuses_another_business(self):
+        dedicate(self.instance, self.business)
+        with self.assertRaises(ValidationError):
+            make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)
+        self.assertFalse(AgentChannel.objects.filter(business=self.other).exists())
+        make_channel(self.instance, self.business)  # el propio, sí
+
+    def test_channel_cannot_be_moved_into_a_foreign_dedicated_instance(self):
+        dedicate(self.instance, self.business)
+        channel = make_channel(make_instance(f'shared-{uuid.uuid4().hex[:8]}'), self.other, phone_number_id=OTHER_PHONE)
+        channel.agent_instance = self.instance
+        with self.assertRaises(ValidationError):
+            channel.save(update_fields=['agent_instance'])
+        with self.assertRaises(ValidationError):
+            channel.save()
+
+    def test_inconsistent_channel_can_still_be_deactivated(self):
+        channel = make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)
+        force_dedication(self.instance, self.business)
+        channel.is_active, channel.deactivated_at = False, timezone.now()
+        channel.save(update_fields=['is_active', 'deactivated_at'])
+        channel.refresh_from_db()
+        self.assertFalse(channel.is_active)
+
+    def test_shared_instance_accepts_any_business(self):
+        make_channel(self.instance, self.business)
+        make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)
+        self.assertEqual(AgentChannel.objects.filter(agent_instance=self.instance).count(), 2)
+
+    def test_dedicated_business_is_protected(self):
+        from django.db.models import ProtectedError
+        dedicate(self.instance, self.business)
+        with self.assertRaises(ProtectedError):
+            self.business.delete()
+
+
+# ── Credencial de WhatsApp ───────────────────────────────────────────────────
+
+class CredentialTests(credential_04c._Base):
+    def test_dedicated_to_its_business_delivers_credential(self):
+        dedicate(self.instance, self.business)
+        self.assertEqual(self.ok(self.get())['business_id'], self.business.pk)
+
+    def test_inconsistent_channel_is_denied(self):
+        other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        foreign_channel = make_channel(self.instance, other, phone_number_id=OTHER_PHONE)
+        self.authorize(foreign_channel, token=credential_04c.TOKEN_2, waba='999888777')
+        self.assertEqual(self.ok(self.get(OTHER_PHONE))['business_id'], other.pk)  # compartida: sí
+        force_dedication(self.instance, self.business)
+        self.denied(self.get(OTHER_PHONE), 403, 'channel_disabled')
+        self.assertEqual(self.ok(self.get())['business_id'], self.business.pk)  # el propio sigue
+
+    def test_other_business_on_its_own_instance_is_unaffected(self):
+        other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        other_instance = make_instance(f'shared-{uuid.uuid4().hex[:8]}')
+        other_key = make_credential(other_instance, key_id=f'key-{uuid.uuid4().hex[:8]}')
+        other_channel = make_channel(other_instance, other, phone_number_id=OTHER_PHONE)
+        self.authorize(other_channel, token=credential_04c.TOKEN_2, waba='999888777')
+        dedicate(self.instance, self.business)
+        # La dedicada no ve el canal ajeno; la compartida del otro negocio sí.
+        self.denied(self.get(OTHER_PHONE), 403, 'channel_disabled')
+        self.assertEqual(self.ok(self.get(OTHER_PHONE, credential=other_key))['business_id'], other.pk)
+
+
+# ── Configuración del recepcionista ──────────────────────────────────────────
+
+class ReceptionistConfigTests(config_03c._Base):
+    def test_dedicated_and_inconsistent(self):
+        other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        make_channel(self.instance, other, phone_number_id=OTHER_PHONE)
+        ReceptionistConfig.objects.create(business=self.business, status='ready', **complete(assistant_name='Ana'))
+        ReceptionistConfig.objects.create(business=other, status='ready', **complete(assistant_name='Bruno'))
+        self.ok(self.get(other, OTHER_PHONE))  # compartida: sí
+        force_dedication(self.instance, self.business)
+        self.assertError(self.get(other, OTHER_PHONE), 403, 'channel_disabled')
+        self.assertEqual(self.ok(self.get())['config']['content']['assistant_name'], 'Ana')
+
+
+# ── Lead sync ────────────────────────────────────────────────────────────────
+
+class LeadSyncTests(ReceiverTestBase):
+    def test_dedicated_accepts_own_and_denies_inconsistent(self):
+        dedicate(self.instance, self.business)
+        self.assertEqual(self.put(self.payload()).status_code, 201)
+        AgentInstance.objects.filter(pk=self.instance.pk).update(dedicated_business=None)
+        other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        make_channel(self.instance, other, phone_number_id=OTHER_PHONE)
+        force_dedication(self.instance, self.business)
+        response = self.put(self.payload(business_id=other.pk, phone_number_id=OTHER_PHONE))
+        self.assertError(response, 403, 'channel_disabled')
+        self.assertFalse(Lead.objects.filter(business=other).exists())
+
+
+# ── Contexto de turnos ───────────────────────────────────────────────────────
+
+class AppointmentContextTests(ProposalReceiverTestBase):
+    def context(self):
+        path = lead_path(self.base_payload['external_lead_id']) + 'appointment-context/'
+        headers = sign_headers(path=path, body=b'', key_id=self.credential.key_id, method='GET')
+        return self.client.get(path, **headers)
+
+    def test_dedicated_and_inconsistent(self):
+        dedicate(self.instance, self.business)
+        self.assertEqual(self.context().status_code, 200)
+        force_dedication(self.instance, make_business(f'biz-{uuid.uuid4().hex[:8]}'))
+        self.assertError(self.context(), 403, 'channel_disabled')
+
+
+# ── Autorización de IA (cupo) ────────────────────────────────────────────────
+
+AI_PATH = '/api/internal/appointments/ai-usage/authorize/'
+
+
+@override_settings(AI_USAGE_METERING_ENABLED=True, AGENT_INTEGRATION_ENABLED=True, AGENT_SECRET_ENCRYPTION_KEY=TEST_KEY)
+class AIUsageAuthorizationTests(AIUsagePolicyFixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.state.external_conversation_id = 'wac1_' + 'b' * 32
+        self.state.save(update_fields=['external_conversation_id'])
+        self.instance = self.channel.agent_instance
+        self.credential = make_credential(self.instance, key_id=uuid.uuid4().hex)
+        self.client = APIClient()
+
+    def post(self):
+        body = encode({
+            'external_conversation_id': self.state.external_conversation_id,
+            'interaction_id': str(self.event_id), 'occurred_at': AT.isoformat(),
+        })
+        headers = sign_headers(path=AI_PATH, body=body, key_id=self.credential.key_id, secret=SECRET, method='POST')
+        with patch('apps.appointments.services.ai_usage_authorization.timezone.now', return_value=AT):
+            return self.client.generic('POST', AI_PATH, data=body, content_type='application/json', **headers)
+
+    def test_dedicated_to_its_business_is_allowed(self):
+        dedicate(self.instance, self.business)
+        response = self.post()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()['allowed'])
+
+    def test_inconsistent_dedication_blocks_without_usage(self):
+        force_dedication(self.instance, make_business(f'biz-{uuid.uuid4().hex[:8]}'))
+        response = self.post()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {'allowed': False, 'reason': 'unsafe_conversation_context'})
+        self.assertEqual(AppointmentAIUsageAuthorization.objects.count(), 0)
+
+
+# ── Telemetría de IA ─────────────────────────────────────────────────────────
+
+@override_settings(**telemetry_02e4a.SETTINGS)
+class AITelemetryTests(telemetry_02e4a._TelemetryBase, TestCase):
+    def test_dedicated_records_own_and_denies_inconsistent(self):
+        dedicate(self.instance, self.biz)
+        self.assertEqual(self.post(self.event()).status_code, 201)
+        AgentInstance.objects.filter(pk=self.instance.pk).update(dedicated_business=None)
+        other_channel = self.channel_for(self.instance, make_business(f'biz-{uuid.uuid4().hex[:8]}'))
+        force_dedication(self.instance, self.biz)
+        response = self.post(self.event(other_channel))
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertEqual(response.json()['error']['code'], 'channel_not_authorized')
+        self.assertFalse(AgentAIExecution.objects.filter(channel=other_channel).exists())
+
+
+# ── Vinculación asistida ─────────────────────────────────────────────────────
+
+class AssistedLinkTests(link_10b2._Base):
+    def test_dedicated_to_another_business_rejects_before_meta(self):
+        dedicate(self.instance, make_business(f'biz-{uuid.uuid4().hex[:8]}'))
+        session = link_10b2.graph()
+        self.assertCode(scope.BUSINESS_MISMATCH, session=session)
+        self.assertEqual(session.calls, [])
+        self.assertNothingWritten()
+
+    def test_dedicated_to_the_same_business_links(self):
+        dedicate(self.instance, self.business)
+        result = self.link()
+        self.assertEqual(result.outcome, wl.OUTCOME_LINKED)
+        self.assertEqual((result.channel.business_id, result.channel.agent_instance_id),
+                         (self.business.pk, self.instance.pk))
+
+    def test_dedication_during_meta_verification_is_rechecked_under_lock(self):
+        other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        real = wl.verify_whatsapp_resources
+
+        def verify_then_dedicate(**kwargs):
+            result = real(**kwargs)
+            dedicate(self.instance, other)  # sin canales todavía: el servicio lo permite
+            return result
+
+        with mock.patch.object(wl, 'verify_whatsapp_resources', side_effect=verify_then_dedicate):
+            self.assertCode(scope.BUSINESS_MISMATCH)
+        self.assertNothingWritten()
+
+    def test_shared_instance_keeps_linking_any_business(self):
+        self.assertEqual(self.link().outcome, wl.OUTCOME_LINKED)
+
+
+# ── provision_agent ──────────────────────────────────────────────────────────
+
+@override_settings(AGENT_SECRET_ENCRYPTION_KEY=TEST_KEY)
+class ProvisionCommandTests(TestCase):
+    def setUp(self):
+        self.business = make_business(f'prov-{uuid.uuid4().hex[:6]}')
+        self.other = make_business(f'prov-{uuid.uuid4().hex[:6]}')
+
+    def run_cmd(self, *args):
+        out = io.StringIO()
+        environ = {k: v for k, v in os.environ.items() if k != SECRET_ENV}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            call_command('provision_agent', *args, stdout=out)
+        return out.getvalue()
+
+    def instance(self):
+        return AgentInstance.objects.get(external_id='dedicated-dev')
+
+    def test_create_dedicated_then_channel_of_its_business(self):
+        out = self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', str(self.business.pk))
+        self.assertIn(f'dedicada al negocio {self.business.pk}', out)
+        self.run_cmd('--external-id', 'dedicated-dev', '--business-id', str(self.business.pk),
+                     '--phone-number-id', '1234567890')
+        self.assertTrue(AgentChannel.objects.filter(agent_instance=self.instance(), business=self.business).exists())
+
+    def test_channel_of_another_business_is_rejected(self):
+        self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', str(self.business.pk))
+        with self.assertRaisesMessage(CommandError, scope.BUSINESS_MISMATCH):
+            self.run_cmd('--external-id', 'dedicated-dev', '--business-id', str(self.other.pk),
+                         '--phone-number-id', '1234567890')
+        self.assertFalse(AgentChannel.objects.exists())
+
+    def test_dedication_and_foreign_channel_in_one_run_is_rejected_atomically(self):
+        with self.assertRaisesMessage(CommandError, scope.BUSINESS_MISMATCH):
+            self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', str(self.business.pk),
+                         '--business-id', str(self.other.pk), '--phone-number-id', '1234567890')
+        self.assertFalse(AgentInstance.objects.filter(external_id='dedicated-dev').exists())
+
+    def test_dedicating_instance_with_foreign_channels_is_rejected(self):
+        instance = make_instance('dedicated-dev')
+        make_channel(instance, self.other)
+        with self.assertRaisesMessage(CommandError, scope.SCOPE_CONFLICT):
+            self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', str(self.business.pk))
+        self.assertIsNone(self.instance().dedicated_business_id)
+
+    def test_existing_inconsistent_channel_is_not_reused(self):
+        instance = make_instance('dedicated-dev')
+        make_channel(instance, self.other)
+        force_dedication(instance, self.business)
+        with self.assertRaisesMessage(CommandError, scope.BUSINESS_MISMATCH):
+            self.run_cmd('--external-id', 'dedicated-dev', '--business-id', str(self.other.pk),
+                         '--phone-number-id', '1234567890')
+
+    def test_shared_instance_flag_and_mutual_exclusion(self):
+        self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', str(self.business.pk))
+        out = self.run_cmd('--external-id', 'dedicated-dev', '--shared-instance')
+        self.assertIn('(compartida)', out)
+        self.assertIsNone(self.instance().dedicated_business_id)
+        with self.assertRaises(CommandError):
+            self.run_cmd('--external-id', 'dedicated-dev', '--shared-instance',
+                         '--dedicated-business-id', str(self.business.pk))
+
+    def test_unknown_dedicated_business(self):
+        with self.assertRaisesMessage(CommandError, 'no existe'):
+            self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', '999999999')
