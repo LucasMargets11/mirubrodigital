@@ -37,13 +37,18 @@ def _owner_and_target(request: Request, user_id: int):
     membership = resolve_request_membership(request)
     if not membership or membership.role != 'owner':
         return None, None, None, Response(
-            {'error': 'Solo el propietario puede administrar permisos por persona'}, status=status.HTTP_403_FORBIDDEN,
+            {'code': 'owner_only', 'error': 'Solo el propietario puede administrar permisos por persona',
+             'detail': 'Solo el propietario puede administrar permisos por persona'},
+            status=status.HTTP_403_FORBIDDEN,
         )
     target = Membership.objects.select_related('user', 'business').filter(
         user_id=user_id, business=membership.business,
     ).first()
     if target is None:
-        return None, None, None, Response({'error': 'El usuario no pertenece a este negocio'}, status=status.HTTP_404_NOT_FOUND)
+        message = 'La persona no pertenece a este negocio. Si es de una sucursal, administrala desde esa sucursal.'
+        return None, None, None, Response(
+            {'code': 'not_in_business', 'error': message, 'detail': message}, status=status.HTTP_404_NOT_FOUND,
+        )
     service = build_business_context(membership.business)['service']
     return membership, target, service, None
 
@@ -74,11 +79,20 @@ def _coverage_data(grant: MembershipPermissionGrant, now) -> dict:
         'ends_at': grant.ends_at.isoformat(),
         'reason': grant.reason,
         'state': state,
+        'person': _person(grant.membership.user),
         'created_by': grant.created_by_id,
+        'created_by_name': _person(grant.created_by),
         'created_at': grant.created_at.isoformat(),
         'revoked_at': grant.revoked_at.isoformat() if grant.revoked_at else None,
         'revoked_by': grant.revoked_by_id,
+        'revoked_by_name': _person(grant.revoked_by),
     }
+
+
+def _person(user) -> str | None:
+    if user is None:
+        return None
+    return user.get_full_name() or user.username
 
 
 def _permissions_payload(target, service: str) -> dict:
@@ -100,11 +114,13 @@ def _permissions_payload(target, service: str) -> dict:
             'role_default': bool(role_map.get(cap.code, False)),
             'override': overrides.get(cap.code),
             'plan_allows': mp.plan_allows(cap.code, service, entitlements),
+            'plan_block_reason': mp.plan_block_reason(cap.code, service, entitlements),
             'coverable': cap.code in mp.COVERABLE_PERMISSIONS,
             'effective': bool(effective.get(cap.code, False)),
         })
     return {
         'user_id': target.user_id,
+        'person': _person(target.user),
         'membership_id': target.pk,
         'role': target.role,
         'role_display': dict(Membership.ROLE_CHOICES).get(target.role, target.role),
@@ -160,12 +176,32 @@ def member_coverages(request: Request, user_id: int) -> Response:
         return error
     now = timezone.now()
     if request.method == 'GET':
-        grants = MembershipPermissionGrant.objects.filter(membership=target).order_by('-starts_at')[:100]
+        grants = (
+            MembershipPermissionGrant.objects.filter(membership=target)
+            .select_related('membership__user', 'created_by', 'revoked_by')
+            .order_by('-starts_at')[:100]
+        )
         max_duration = mp.coverage_max_duration()
+        entitlements = mp.plan_entitlements(target.business, service)
+        disabled_reason = None
+        if max_duration is None:
+            disabled_reason = (
+                'Falta definir la duración máxima de las coberturas (MEMBER_COVERAGE_MAX_HOURS). '
+                'Hasta que se configure no se pueden otorgar.'
+            )
+        elif not mp.is_customizable(target):
+            disabled_reason = 'Este rol no admite coberturas.'
+        elif target.status != Membership.Status.ACTIVE:
+            disabled_reason = 'La persona está suspendida: reactivala antes de otorgar una cobertura.'
+        elif not all(mp.plan_allows(code, service, entitlements) for code in mp.COVERABLE_PERMISSIONS):
+            disabled_reason = 'El plan del negocio no incluye Caja.'
         response = Response({
+            'person': _person(target.user),
+            'service': service,
             'coverable': sorted(mp.COVERABLE_PERMISSIONS),
             'max_hours': max_duration.total_seconds() / 3600 if max_duration else None,
-            'enabled': max_duration is not None,
+            'enabled': disabled_reason is None,
+            'disabled_reason': disabled_reason,
             'coverages': [_coverage_data(g, now) for g in grants],
         })
         response['Cache-Control'] = 'no-store'
@@ -201,7 +237,10 @@ def revoke_member_coverage(request: Request, user_id: int, coverage_id) -> Respo
         return error
     grant = MembershipPermissionGrant.objects.filter(pk=coverage_id, membership=target).first()
     if grant is None:
-        return Response({'error': 'Cobertura no encontrada'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            {'code': 'coverage_not_found', 'error': 'Cobertura no encontrada', 'detail': 'Cobertura no encontrada'},
+            status=status.HTTP_404_NOT_FOUND,
+        )
     try:
         grant = mp.revoke_coverage(grant, actor=request.user)
     except mp.MemberPermissionError as exc:

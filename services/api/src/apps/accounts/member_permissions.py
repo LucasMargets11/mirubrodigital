@@ -86,7 +86,8 @@ class MemberPermissionError(Exception):
         self.field = field
 
     def as_dict(self) -> dict:
-        data = {'code': self.code, 'error': self.message}
+        # `detail` es lo que muestra el cliente web (ApiError.message).
+        data = {'code': self.code, 'error': self.message, 'detail': self.message}
         if self.field:
             data['field'] = self.field
         return data
@@ -116,11 +117,42 @@ def plan_allows(code: str, service: str, entitlements: Iterable[str]) -> bool:
     return required is None or required in entitlements
 
 
+# Nombre del módulo para explicar en pantalla por qué el plan bloquea un permiso.
+ENTITLEMENT_LABELS = {
+    'gestion.cash': 'Caja',
+    'gestion.treasury': 'Tesorería',
+    'gestion.invoices': 'Comprobantes',
+    'gestion.reports': 'Reportes',
+    'gestion.customers': 'Clientes',
+}
+
+
+def plan_block_reason(code: str, service: str, entitlements: Iterable[str]) -> Optional[str]:
+    """Texto para la pantalla si el plan no incluye el módulo del permiso; si no, None."""
+    if plan_allows(code, service, entitlements):
+        return None
+    required = PERMISSION_ENTITLEMENTS[service][code]
+    label = ENTITLEMENT_LABELS.get(required, required)
+    return f'El plan del negocio no incluye {label}: este permiso no tiene efecto aunque se permita.'
+
+
 def is_customizable(membership) -> bool:
     return membership.role not in NON_CUSTOMIZABLE_ROLES
 
 
 # ── Permanentes ─────────────────────────────────────────────────────────────
+
+def has_overrides(membership) -> bool:
+    """True si la membresía tiene algún valor individual válido guardado (cualquier servicio)."""
+    data = membership.permissions
+    if not isinstance(data, dict) or data.get('v') != MEMBER_PERMISSIONS_VERSION:
+        return False
+    services = data.get('services')
+    return isinstance(services, dict) and any(
+        isinstance(values, dict) and any(isinstance(v, bool) for v in values.values())
+        for values in services.values()
+    )
+
 
 def stored_overrides(membership, service: str) -> Dict[str, bool]:
     """Valores válidos guardados para `service` (ignora formato desconocido)."""

@@ -505,6 +505,19 @@ def accounts_list(request: Request) -> Response:
         business__id__in=family_ids
     ).select_related('user', 'business').order_by('user__email')
     
+    from django.utils import timezone as _tz
+
+    from apps.accounts.member_permissions import has_overrides
+    from apps.accounts.models import MembershipPermissionGrant
+
+    now = _tz.now()
+    coverage_until = {}
+    for grant in MembershipPermissionGrant.objects.filter(
+        membership__in=memberships, revoked_at__isnull=True, starts_at__lte=now, ends_at__gt=now,
+    ).only('membership_id', 'ends_at'):
+        current = coverage_until.get(grant.membership_id)
+        coverage_until[grant.membership_id] = max(current, grant.ends_at) if current else grant.ends_at
+
     accounts_data = []
     for m in memberships:
         user = m.user
@@ -521,6 +534,10 @@ def accounts_list(request: Request) -> Response:
             'has_usable_password': user.has_usable_password(),
             'membership_status': m.status,
             'account_mode': getattr(profile, 'account_mode', 'owner_managed'),
+            'business_id': m.business_id,
+            'in_current_business': m.business_id == membership.business_id,
+            'permissions_customized': has_overrides(m),
+            'active_coverage_until': coverage_until.get(m.pk),
             'date_joined': user.date_joined,
             'last_login': user.last_login,
         })
