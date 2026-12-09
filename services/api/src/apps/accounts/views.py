@@ -113,6 +113,13 @@ def _clear_session_cookies(response: Response) -> None:
 	_clear_business_cookie(response)
 
 
+class MembershipInactiveSession(PermissionDenied):
+	"""La cuenta solo tiene membresías suspendidas o inactivas: no hay sesión
+	comercial ni se crea un negocio nuevo. 403 sin cookies de negocio."""
+	default_detail = {'code': 'membership_inactive', 'detail': 'Tu acceso a este negocio está suspendido.'}
+	default_code = 'membership_inactive'
+
+
 class PlatformStaffCommercialSession(PermissionDenied):
 	"""ADMIN-AUTH-01E (W2): el personal de Platform Admin no tiene sesión
 	comercial (D2). 403 sin crear ni tocar negocios, membresías ni cookies."""
@@ -141,11 +148,15 @@ def _ensure_membership(user: User) -> Membership:
 		raise PlatformStaffCommercialSession()
 	membership = (
 		Membership.objects.select_related('business')
-		.filter(user=user)
+		.filter(user=user, status=Membership.Status.ACTIVE)
 		.first()
 	)
 	if membership:
 		return membership
+	# Suspendida o inactiva en todos sus negocios: sin acceso, y nunca se le
+	# crea un negocio «HQ» nuevo (eso esquivaría la suspensión).
+	if Membership.objects.filter(user=user).exists():
+		raise MembershipInactiveSession()
 
 	# Brand-new user — create business in onboarding state.  No Subscription.
 	business_name = user.get_full_name() or user.email or user.get_username()
@@ -298,7 +309,11 @@ class LoginView(APIView):
 			return Response({'detail': 'Credenciales inválidas'}, status=status.HTTP_400_BAD_REQUEST)
 
 		auth_rate_limiter.reset_on_success(client_ip, identifier)
-		membership = _ensure_membership(authenticated_user)
+		try:
+			membership = _ensure_membership(authenticated_user)
+		except MembershipInactiveSession as exc:
+			security_events.login_failed(email=identifier, ip=client_ip, reason='membership_inactive')
+			return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 		refresh = RefreshToken.for_user(authenticated_user)
 		response = Response({'status': 'ok', 'onboarding': membership.business.status == 'onboarding'})
 		_set_auth_cookies(response, refresh)
@@ -446,9 +461,17 @@ class MeView(APIView):
 			raise PlatformStaffCommercialSession()
 		memberships = list_user_memberships(request.user)
 		if not memberships:
-			membership = _ensure_membership(request.user)
+			try:
+				membership = _ensure_membership(request.user)
+			except MembershipInactiveSession as exc:
+				response = Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
+				_clear_business_cookie(response)
+				return response
 			memberships = [membership]
 		else:
+			# Si la cookie apunta a un negocio con membresía suspendida, la
+			# sesión pasa explícitamente a un negocio activo (y se reescribe
+			# la cookie); los pedidos con la cookie vieja reciben 403.
 			membership = select_membership(memberships, request.COOKIES.get(BUSINESS_COOKIE_NAME)) or memberships[0]
 		payload = _session_payload(request.user, membership, memberships)
 		response = Response(payload)
@@ -472,11 +495,16 @@ class SwitchBusinessView(APIView):
 		serializer.is_valid(raise_exception=True)
 		memberships = list_user_memberships(request.user)
 		if not memberships:
-			membership = _ensure_membership(request.user)
+			try:
+				membership = _ensure_membership(request.user)
+			except MembershipInactiveSession as exc:
+				return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 			memberships = [membership]
 		business_id = serializer.validated_data['business_id']
 		membership = next((member for member in memberships if member.business_id == business_id), None)
 		if membership is None:
+			if Membership.objects.filter(user=request.user, business_id=business_id).exists():
+				return Response(MembershipInactiveSession.default_detail, status=status.HTTP_403_FORBIDDEN)
 			return Response({'detail': 'No perteneces a este negocio.'}, status=status.HTTP_404_NOT_FOUND)
 		payload = _session_payload(request.user, membership, memberships)
 		response = Response(payload)
@@ -740,7 +768,11 @@ class GoogleAuthView(APIView):
 			return _staff_commercial_login_blocked()
 
 		# 5. Common path: ensure membership + emit cookies
-		membership = _ensure_membership(user)
+		try:
+			membership = _ensure_membership(user)
+		except MembershipInactiveSession as exc:
+			security_events.login_failed(email=user.email, ip=client_ip, reason='membership_inactive')
+			return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 		refresh = RefreshToken.for_user(user)
 
 		response = Response({

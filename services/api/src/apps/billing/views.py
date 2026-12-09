@@ -578,7 +578,10 @@ def _get_returning_user_tenant(user):
 def _get_first_tenant(user):
     """Return the first business the user belongs to, or None."""
     from apps.accounts.models import Membership
-    membership = Membership.objects.filter(user=user).select_related('business').first()
+    membership = (
+        Membership.objects.filter(user=user, status=Membership.Status.ACTIVE)
+        .select_related('business').first()
+    )
     return membership.business if membership else None
 
 

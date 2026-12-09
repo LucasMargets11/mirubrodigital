@@ -69,6 +69,11 @@ class HasBusinessMembership(BasePermission):
     def has_permission(self, request: Request, view) -> bool:
         membership = resolve_request_membership(request)
         if membership is None:
+            if getattr(request, '_membership_inactive', False):
+                self.message = {
+                    'code': 'membership_inactive',
+                    'message': 'Tu acceso a este negocio está suspendido.',
+                }
             return False
 
         # ── Account-status gate (B.1.b) ─────────────────────────────────────
