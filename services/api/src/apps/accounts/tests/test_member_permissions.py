@@ -1,14 +1,19 @@
 """Permisos por persona (membresía) y coberturas temporales de Caja.
 
-Personas genéricas sobre el rol base `staff` (datos ficticios):
-  * administración  — Caja permanente; tablero de totales denegado (pendiente).
-  * vendedor        — vende y confirma pedidos; clientes, estados de pedido y
-                      tablero denegados (pendientes).
-  * respaldo        — como vendedor; Caja solo con cobertura temporal.
-  * depósito        — recibe stock y traslada; ajustes, ventas y tablero no.
+Las personas reproducen la configuración propuesta para un cliente real, con
+nombres genéricos y datos ficticios, sobre el rol base `staff`:
+  * administracion    — Caja, stock, tesorería, comprobantes, pedidos.
+  * vendedor          — ventas y presupuestos.
+  * respaldo          — como vendedor, más entrada de stock; Caja solo con
+                        cobertura temporal.
+  * deposito_entregas — prepara y entrega pedidos; no toca stock a mano.
+
+Las decisiones pendientes del dueño quedan denegadas explícitamente (incluido
+el tablero de totales para vendedores y depósito).
 
 Para cada acción permitida se comprueba la operación exitosa con datos
-válidos (fila creada, stock movido); para cada rechazo, 403 sin escrituras.
+válidos (fila creada, estado cambiado, stock movido); para cada rechazo,
+403 sin escrituras.
 """
 from __future__ import annotations
 
@@ -49,21 +54,32 @@ CREATE_MEMBER = '/api/v1/owner/access/accounts/create/'
 SUSPEND = '/api/v1/owner/access/accounts/{}/suspend/'
 LOGIN = '/api/v1/auth/login/'
 
-# Configuración de ejemplo para las pruebas (no aplicada a ningún negocio real).
-PENDING_DENIED = {'view_dashboard': False}
+# Configuración propuesta (no aplicada a ningún negocio real).
+# Decisiones pendientes → denegadas explícitamente:
+#   D-1 anular venta/comprobante, D-2 compras, D-3 exportar (administración);
+#   D-4 editar clientes, D-5 tablero de totales, D-7 facturar, D-8 preparar
+#   pedidos (vendedores); D-5 tablero (depósito).
+_SELLER_DENIED = {
+    'view_purchases': False, 'manage_customers': False, 'view_reports': False, 'view_reports_sales': False,
+    'view_reports_products': False, 'view_dashboard': False, 'change_order_status': False, 'issue_invoices': False,
+}
 PERSONAS = {
-    'administracion': {**PENDING_DENIED, 'view_cash': True, 'manage_cash': True, 'view_reports_cash': True},
-    'vendedor': {
-        **PENDING_DENIED, 'confirm_orders': True, 'manage_customers': False, 'change_order_status': False,
-        'cancel_sales': False, 'export_reports': False,
+    'administracion': {
+        'manage_products': True, 'manage_stock': True, 'receive_stock': True, 'transfer_stock': True,
+        'manage_quotes': True, 'send_quotes': True, 'issue_invoices': True, 'view_cash': True, 'manage_cash': True,
+        'view_finance': True, 'manage_finance': True, 'view_reports_cash': True, 'manage_customer_notes': True,
+        'manage_customer_reminders': True, 'manage_customer_contact_preferences': True,
+        'view_customer_reminder_notifications': True, 'confirm_orders': True, 'cancel_orders': True,
+        'cancel_sales': False, 'void_invoices': False, 'manage_purchases': False, 'export_reports': False,
     },
-    'respaldo': {**PENDING_DENIED, 'confirm_orders': True, 'manage_customers': False, 'change_order_status': False},
-    'deposito': {
-        **PENDING_DENIED, 'receive_stock': True, 'transfer_stock': True, 'create_sales': False,
-        'manage_customers': False, 'create_orders': False, 'edit_orders': False, 'change_order_status': False,
+    'vendedor': {'manage_quotes': True, 'send_quotes': True, **_SELLER_DENIED},
+    'respaldo': {'manage_quotes': True, 'send_quotes': True, 'receive_stock': True, **_SELLER_DENIED},
+    'deposito_entregas': {
+        'deliver_orders': True, 'create_quotes': False, 'edit_orders': False, 'view_purchases': False,
+        'view_invoices': False, 'manage_customers': False, 'view_reports': False, 'view_reports_sales': False,
+        'view_reports_products': False, 'view_dashboard': False,
     },
 }
-
 
 def _client(user, business):
     client = APIClient()
@@ -76,7 +92,8 @@ class Scenario:
     def __init__(self, plan='pro'):
         suffix = uuid.uuid4().hex[:8]
         self.business = Business.objects.create(name=f'Negocio ficticio {suffix}', default_service='gestion')
-        Subscription.objects.create(business=self.business, plan=plan, status='active')
+        # Asientos de sobra: las pruebas crean varias personas por negocio.
+        Subscription.objects.create(business=self.business, plan=plan, status='active', max_seats=20)
         commercial = CommercialSettings.objects.for_business(self.business)
         commercial.block_sales_if_no_open_cash_session = False
         commercial.require_customer_for_sales = False
@@ -131,78 +148,144 @@ class PersonaActionTests(TestCase):
         self.s.configure(membership, PERSONAS[name])
         return membership, _client(membership.user, self.s.business)
 
-    def test_deposito_receives_and_transfers_but_cannot_adjust_sell_or_see_totals(self):
-        _, client = self._persona('deposito')
-        before = self.s.stock()
-        received = client.post('/api/v1/inventory/movements/', {
-            'product_id': str(self.s.product.pk), 'movement_type': 'IN', 'quantity': '5', 'note': 'remito ficticio',
+    def _movement(self, client, movement_type, quantity='1'):
+        return client.post('/api/v1/inventory/movements/', {
+            'product_id': str(self.s.product.pk), 'movement_type': movement_type, 'quantity': quantity, 'note': 'ficticio',
         }, format='json')
-        self.assertEqual(received.status_code, 201, received.data)
-        self.assertEqual(self.s.stock(), before + Decimal('5'))
 
-        transfer = client.post('/api/v1/inventory/transfers/', {
+    def _transfer(self, client, quantity='3'):
+        return client.post('/api/v1/inventory/transfers/', {
             'origin_location_id': str(self.s.depot.pk), 'destination_location_id': str(self.s.local.pk),
-            'idempotency_key': f'k-{uuid.uuid4().hex}', 'lines': [{'product_id': str(self.s.product.pk), 'quantity': '3'}],
+            'idempotency_key': f'k-{uuid.uuid4().hex}', 'lines': [{'product_id': str(self.s.product.pk), 'quantity': quantity}],
         }, format='json')
-        self.assertEqual(transfer.status_code, 201, transfer.data)
-        self.assertEqual(self.s.stock(self.s.depot), Decimal('17'))
 
-        movements = StockMovement.objects.filter(business=self.s.business).count()
-        for movement_type in ('ADJUST', 'OUT', 'WASTE'):
-            response = client.post('/api/v1/inventory/movements/', {
-                'product_id': str(self.s.product.pk), 'movement_type': movement_type, 'quantity': '1', 'note': 'x',
-            }, format='json')
-            self.assertEqual(response.status_code, 403, (movement_type, response.data))
-        self.assertEqual(StockMovement.objects.filter(business=self.s.business).count(), movements)
-
-        sale = client.post('/api/v1/sales/', {
-            'payment_method': 'cash', 'items': [{'product_id': str(self.s.product.pk), 'quantity': '1'}],
+    def _sale(self, client, quantity='1'):
+        return client.post('/api/v1/sales/', {
+            'payment_method': 'cash', 'items': [{'product_id': str(self.s.product.pk), 'quantity': quantity}],
         }, format='json')
-        self.assertEqual(sale.status_code, 403, sale.data)
-        self.assertFalse(Sale.objects.filter(business=self.s.business).exists())
-        self.assertEqual(client.get('/api/v1/reports/summary/').status_code, 403)
 
-    def test_vendedor_sells_and_confirms_but_pending_decisions_are_denied(self):
-        _, client = self._persona('vendedor')
-        before = self.s.stock()
-        sale = client.post('/api/v1/sales/', {
-            'payment_method': 'cash', 'items': [{'product_id': str(self.s.product.pk), 'quantity': '2'}],
-        }, format='json')
-        self.assertEqual(sale.status_code, 201, sale.data)
-        self.assertEqual(self.s.stock(), before - Decimal('2'))
+    def _order_action(self, client, order, action):
+        return client.post(f'/api/v1/sales/orders/{order.pk}/{action}/', {}, format='json')
 
-        order = self.s.draft_order()
-        confirmed = client.post(f'/api/v1/sales/orders/{order.pk}/confirm/', {}, format='json')
-        self.assertEqual(confirmed.status_code, 200, confirmed.data)
-        order.refresh_from_db()
-        self.assertEqual(order.status, Order.Status.CONFIRMED)
+    def _denied_without_writes(self, response):
+        self.assertEqual(response.status_code, 403, getattr(response, 'data', None))
 
-        # Pendientes del dueño: denegados explícitamente.
-        self.assertEqual(client.post(f'/api/v1/sales/orders/{order.pk}/mark_in_preparation/', {}, format='json').status_code, 403)
-        order.refresh_from_db()
-        self.assertEqual(order.status, Order.Status.CONFIRMED)
-        cancel = client.post(f"/api/v1/sales/{sale.data['id']}/cancel/", {'reason': 'x'}, format='json')
-        self.assertEqual(cancel.status_code, 403)
-        # manage_customers denegado: no edita ni borra clientes. El alta rápida
-        # desde la venta sigue habilitada por `create_sales` (comportamiento
-        # vigente del sistema, no de este cambio).
-        edit = client.patch(f'/api/v1/customers/{self.s.customer.pk}/', {'name': 'Cambiado'}, format='json')
-        self.assertEqual(edit.status_code, 403)
-        self.assertEqual(client.delete(f'/api/v1/customers/{self.s.customer.pk}/').status_code, 403)
-        self.s.customer.refresh_from_db()
-        self.assertEqual(self.s.customer.name, 'Cliente ficticio')
-        self.assertTrue(self.s.customer.is_active)
-        self.assertEqual(client.get('/api/v1/reports/summary/').status_code, 403)
-        self.assertEqual(client.post('/api/v1/cash/sessions/', {'opening_cash_amount': '100.00'}, format='json').status_code, 403)
-        self.assertFalse(CashSession.objects.filter(business=self.s.business).exists())
-
-    def test_administracion_opens_cash_but_not_the_totals_dashboard(self):
+    def test_administracion(self):
         _, client = self._persona('administracion')
         opened = client.post('/api/v1/cash/sessions/', {'opening_cash_amount': '100.00'}, format='json')
         self.assertEqual(opened.status_code, 201, opened.data)
         self.assertTrue(CashSession.objects.filter(business=self.s.business, status='open').exists())
-        self.assertEqual(client.get('/api/v1/cash/sessions/active/').status_code, 200)
-        self.assertEqual(client.get('/api/v1/reports/summary/').status_code, 403)
+
+        before = self.s.stock()
+        self.assertEqual(self._movement(client, 'IN', '5').status_code, 201)
+        adjusted = self._movement(client, 'OUT', '2')
+        self.assertEqual(adjusted.status_code, 201, adjusted.data)
+        self.assertEqual(self.s.stock(), before + Decimal('3'))
+        self.assertEqual(self._transfer(client).status_code, 201)
+        self.assertEqual(self.s.stock(self.s.depot), Decimal('17'))
+
+        order = self.s.draft_order()
+        self.assertEqual(self._order_action(client, order, 'confirm').status_code, 200)
+        cancelled = self._order_action(client, order, 'cancel')
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.CANCELLED)
+
+        self.assertEqual(client.get('/api/v1/reports/summary/').status_code, 200)
+
+        # D-1: anular una venta queda denegado.
+        sale = self._sale(client)
+        self.assertEqual(sale.status_code, 201, sale.data)
+        self._denied_without_writes(client.post(f"/api/v1/sales/{sale.data['id']}/cancel/", {'reason': 'x'}, format='json'))
+        self.assertNotEqual(Sale.objects.get(pk=sale.data['id']).status, 'cancelled')
+
+    def test_vendedor(self):
+        _, client = self._persona('vendedor')
+        before = self.s.stock()
+        sale = self._sale(client, '2')
+        self.assertEqual(sale.status_code, 201, sale.data)
+        self.assertEqual(self.s.stock(), before - Decimal('2'))
+        created = client.post('/api/v1/sales/orders/', {
+            'customer': str(self.s.customer.pk),
+            'items': [{'product_id': str(self.s.product.pk), 'quantity': '1', 'unit_price': '100'}],
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.data)
+
+        # D-8: preparar pedidos queda denegado.
+        order = self.s.draft_order()
+        self.s.owner_client.post(f'/api/v1/sales/orders/{order.pk}/confirm/', {}, format='json')
+        self._denied_without_writes(self._order_action(client, order, 'mark_in_preparation'))
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.CONFIRMED)
+
+        # D-4: editar o borrar clientes queda denegado (el alta rápida desde la
+        # venta sigue habilitada por `create_sales`, comportamiento vigente).
+        self._denied_without_writes(client.patch(f'/api/v1/customers/{self.s.customer.pk}/', {'name': 'Cambiado'}, format='json'))
+        self._denied_without_writes(client.delete(f'/api/v1/customers/{self.s.customer.pk}/'))
+        self.s.customer.refresh_from_db()
+        self.assertEqual(self.s.customer.name, 'Cliente ficticio')
+        self.assertTrue(self.s.customer.is_active)
+
+        # D-5: tablero de totales; reportes quitados.
+        self._denied_without_writes(client.get('/api/v1/reports/summary/'))
+        self._denied_without_writes(client.get('/api/v1/reports/sales/'))
+        # Sin Caja ni stock manual.
+        self._denied_without_writes(client.post('/api/v1/cash/sessions/', {'opening_cash_amount': '100.00'}, format='json'))
+        self.assertFalse(CashSession.objects.filter(business=self.s.business).exists())
+        movements = StockMovement.objects.filter(business=self.s.business).count()
+        self._denied_without_writes(self._movement(client, 'IN'))
+        self.assertEqual(StockMovement.objects.filter(business=self.s.business).count(), movements)
+
+    def test_respaldo_without_coverage(self):
+        _, client = self._persona('respaldo')
+        before = self.s.stock()
+        received = self._movement(client, 'IN', '5')
+        self.assertEqual(received.status_code, 201, received.data)
+        self.assertEqual(self.s.stock(), before + Decimal('5'))
+        movements = StockMovement.objects.filter(business=self.s.business).count()
+        for movement_type in ('ADJUST', 'OUT', 'WASTE'):
+            self._denied_without_writes(self._movement(client, movement_type))
+        self._denied_without_writes(self._transfer(client))
+        self.assertEqual(StockMovement.objects.filter(business=self.s.business).count(), movements)
+        self._denied_without_writes(client.post('/api/v1/cash/sessions/', {'opening_cash_amount': '100.00'}, format='json'))
+        self._denied_without_writes(client.get('/api/v1/cash/sessions/active/'))
+        self.assertFalse(CashSession.objects.filter(business=self.s.business).exists())
+
+    def test_deposito_entregas(self):
+        _, client = self._persona('deposito_entregas')
+        order = self.s.draft_order()
+        self.assertEqual(self.s.owner_client.post(f'/api/v1/sales/orders/{order.pk}/confirm/', {}, format='json').status_code, 200)
+        before = self.s.stock()
+        for action, expected in (('mark_in_preparation', Order.Status.IN_PREPARATION),
+                                 ('mark_ready', Order.Status.READY_FOR_DELIVERY),
+                                 ('deliver', Order.Status.DELIVERED)):
+            response = self._order_action(client, order, action)
+            self.assertEqual(response.status_code, 200, (action, response.data))
+            self.assertEqual(response.data['status'], expected)
+        self.assertEqual(self.s.stock(), before - Decimal('2'))
+
+        # Recepción, conteo/ajuste y traslado quedan fuera (separación pedida).
+        movements = StockMovement.objects.filter(business=self.s.business).count()
+        for movement_type in ('IN', 'ADJUST', 'OUT', 'WASTE'):
+            self._denied_without_writes(self._movement(client, movement_type))
+        self._denied_without_writes(self._transfer(client))
+        self.assertEqual(StockMovement.objects.filter(business=self.s.business).count(), movements)
+        other = self.s.draft_order()
+        self._denied_without_writes(client.patch(f'/api/v1/sales/orders/{other.pk}/', {'notes': 'x'}, format='json'))
+        self._denied_without_writes(client.get('/api/v1/reports/summary/'))
+        self._denied_without_writes(client.get('/api/v1/invoices/'))
+        self._denied_without_writes(client.post('/api/v1/cash/sessions/', {'opening_cash_amount': '1.00'}, format='json'))
+
+    def test_owner_endpoints_are_closed_to_every_persona(self):
+        target = self.s.member('target')
+        for name in PERSONAS:
+            _, client = self._persona(name)
+            self._denied_without_writes(client.get(PERMS.format(target.user_id)))
+            self._denied_without_writes(client.put(PERMS.format(target.user_id), {'permissions': {'manage_cash': True}}, format='json'))
+            self._denied_without_writes(client.post(COVERAGES.format(target.user_id), {}, format='json'))
+        target.refresh_from_db()
+        self.assertIsNone(target.permissions)
+        self.assertFalse(MembershipPermissionGrant.objects.exists())
 
     def test_role_defaults_still_apply_to_a_plain_staff_member(self):
         plain = self.s.member('plain')
@@ -459,7 +542,7 @@ class StartDisabledProvisioningTests(TestCase):
         login = APIClient().post(LOGIN, {'username': user.username, 'password': 'Ficticia-pass-1234'}, format='json')
         self.assertEqual(login.status_code, 403)
 
-        s.configure(Membership.objects.get(user=user, business=s.business), PERSONAS['deposito'])
+        s.configure(Membership.objects.get(user=user, business=s.business), PERSONAS['respaldo'])
         self.assertEqual(s.owner_client.post(SUSPEND.format(user.pk)).status_code, 200)
 
         cache.clear()
