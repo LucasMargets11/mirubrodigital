@@ -37,7 +37,9 @@ def get_allowed_business_ids(
          raise PermissionDenied("La vista consolidada solo está disponible desde la Casa Matriz.")
 
     # 2. Validate User Role in HQ
-    membership = Membership.objects.filter(user=user, business=current_business).first()
+    membership = Membership.objects.filter(
+        user=user, business=current_business, status=Membership.Status.ACTIVE,
+    ).first()
     if not membership or membership.role not in ['owner', 'admin']:
          raise PermissionDenied("Se requieren permisos de administrador/dueño para ver sucursales.")
 

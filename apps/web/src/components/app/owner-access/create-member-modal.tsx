@@ -35,9 +35,15 @@ export function CreateMemberModal({ isOpen, onClose }: CreateMemberModalProps) {
     const [email, setEmail] = useState('');
     const [accountMode, setAccountMode] = useState<'owner_managed' | 'personal'>('owner_managed');
     const [forcePasswordChange, setForcePasswordChange] = useState(false);
+    const [startDisabled, setStartDisabled] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [createdInfo, setCreatedInfo] = useState<{ username: string; fullName: string; role: string } | null>(null);
+    const [createdInfo, setCreatedInfo] = useState<{
+        username: string;
+        fullName: string;
+        role: string;
+        suspended: boolean;
+    } | null>(null);
 
     if (!isOpen) return null;
 
@@ -72,11 +78,13 @@ export function CreateMemberModal({ isOpen, onClose }: CreateMemberModalProps) {
                 account_mode: accountMode,
                 force_password_change: accountMode === 'personal' ? forcePasswordChange : false,
                 ...(email.trim() ? { email: email.trim() } : {}),
+                ...(startDisabled ? { start_disabled: true } : {}),
             });
             setCreatedInfo({
                 username: response.username,
                 fullName: response.full_name,
                 role: response.role_display,
+                suspended: response.membership_status === 'suspended',
             });
         } catch (err: any) {
             setError(err.message || 'Error al crear el usuario');
@@ -94,6 +102,7 @@ export function CreateMemberModal({ isOpen, onClose }: CreateMemberModalProps) {
         setEmail('');
         setAccountMode('owner_managed');
         setForcePasswordChange(false);
+        setStartDisabled(false);
         setError(null);
         setCreatedInfo(null);
         onClose(!!createdInfo);
@@ -137,6 +146,17 @@ export function CreateMemberModal({ isOpen, onClose }: CreateMemberModalProps) {
                                     </div>
                                 </div>
                             </div>
+
+                            {createdInfo.suspended && (
+                                <div role="note" className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800">
+                                    <p className="font-medium">Creado suspendido: todavía no puede entrar.</p>
+                                    <ol className="mt-2 list-decimal list-inside space-y-1 text-xs">
+                                        <li>Abrí «Permisos» en su fila y prepará lo que puede hacer.</li>
+                                        <li>Revisá el permiso efectivo de cada función.</li>
+                                        <li>Recién entonces usá «Reactivar» para habilitarlo.</li>
+                                    </ol>
+                                </div>
+                            )}
 
                             <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
                                 <div className="flex gap-3">
@@ -302,6 +322,23 @@ export function CreateMemberModal({ isOpen, onClose }: CreateMemberModalProps) {
                                     className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                                     placeholder="juan@empresa.com"
                                 />
+                            </div>
+
+                            <div className="flex items-start gap-2 rounded-lg border border-slate-200 p-3">
+                                <input
+                                    type="checkbox"
+                                    id="start_disabled"
+                                    checked={startDisabled}
+                                    onChange={(e) => setStartDisabled(e.target.checked)}
+                                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                />
+                                <label htmlFor="start_disabled" className="text-sm text-slate-700">
+                                    Crear suspendido para preparar permisos
+                                    <span className="block text-xs text-slate-500">
+                                        No podrá entrar hasta que lo reactives. Usalo para cargar sus permisos antes de
+                                        habilitarlo.
+                                    </span>
+                                </label>
                             </div>
 
                             {error && (

@@ -45,6 +45,10 @@ class UserAccountSerializer(serializers.Serializer):
     has_usable_password = serializers.BooleanField()
     membership_status = serializers.CharField(required=False, default='active')
     account_mode = serializers.CharField(required=False, default='owner_managed')
+    business_id = serializers.IntegerField(required=False)
+    in_current_business = serializers.BooleanField(required=False, default=True)
+    permissions_customized = serializers.BooleanField(required=False, default=False)
+    active_coverage_until = serializers.DateTimeField(required=False, allow_null=True, default=None)
     date_joined = serializers.DateTimeField()
     last_login = serializers.DateTimeField(allow_null=True)
 
@@ -231,6 +235,11 @@ class CreateMemberSerializer(serializers.Serializer):
         default=False,
         required=False,
         help_text='Si es True, el usuario deberá cambiar su contraseña en el próximo inicio de sesión',
+    )
+    start_disabled = serializers.BooleanField(
+        default=False,
+        required=False,
+        help_text='Si es True, la membresía se crea suspendida: se configuran sus permisos y se habilita después',
     )
 
 

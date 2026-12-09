@@ -174,6 +174,7 @@ class GooglePreauthorizedProvisionedOwnerTests(AdminClientes04CBaseTest):
         self.assertEqual(self.profile.google_sub, STABLE_SUB)
         self.owner.refresh_from_db()
         self.assertEqual(self.owner.email, self.owner_email)
+        self.assertIsNotNone(self.owner.last_login)
         self.assertFalse(self.owner.has_usable_password())
         self.assertFalse(self.profile.is_platform_staff)
         self.assertIsNone(self.profile.internal_role)

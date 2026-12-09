@@ -69,6 +69,11 @@ class HasBusinessMembership(BasePermission):
     def has_permission(self, request: Request, view) -> bool:
         membership = resolve_request_membership(request)
         if membership is None:
+            if getattr(request, '_membership_inactive', False):
+                self.message = {
+                    'code': 'membership_inactive',
+                    'message': 'Tu acceso a este negocio está suspendido.',
+                }
             return False
 
         # ── Account-status gate (B.1.b) ─────────────────────────────────────
@@ -247,10 +252,14 @@ def request_has_permission(request: Request, permission_code: str) -> bool:
         # de roles; en herencia HQ → sucursal es el HQ, no `request.business`).
         # PROD-02C: Leads y agenda se evalúan en el servicio dueño de la
         # capacidad (service_permissions), el resto en el servicio activo.
-        from apps.accounts.service_permissions import effective_permissions
+        from apps.accounts.service_permissions import membership_effective_permissions
 
-        permission_map = effective_permissions(
-            membership.business, membership.role, context['service'], base=permissions_for_service,
+        permission_map = membership_effective_permissions(
+            membership,
+            service=context['service'],
+            user=getattr(request, 'user', None),
+            business=getattr(request, 'business', None),
+            base=permissions_for_service,
         )
         request._permission_cache = permission_map
     return bool(permission_map.get(permission_code, False))
