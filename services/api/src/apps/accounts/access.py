@@ -43,10 +43,18 @@ def user_has_only_inactive_memberships(user) -> bool:
   return memberships.exists() and not memberships.filter(status=Membership.Status.ACTIVE).exists()
 
 
-def _requested_business_blocked(request: Request, requested_business_id: Optional[str]) -> bool:
-  """True when the requested business (or the HQ of a requested branch) is one
-  where the user's membership is not active. Such a request is rejected instead
-  of silently falling back to another business of the user."""
+def _requested_business_blocked(
+  request: Request, requested_business_id: Optional[str], memberships: Sequence[Membership] = (),
+) -> bool:
+  """True when the request must be rejected instead of silently falling back to
+  another business of the user:
+
+  * the user's own membership in the requested business is not active; or
+  * the requested business is a branch whose HQ membership is not active and
+    the user has NO active membership of their own in that branch (the
+    suspension blocks the access inherited from the HQ; a direct, active
+    branch membership is evaluated by itself).
+  """
   if not requested_business_id:
     return False
   blocked = getattr(request, '_inactive_membership_business_ids', None)
@@ -61,6 +69,8 @@ def _requested_business_blocked(request: Request, requested_business_id: Optiona
     return False
   if requested in blocked:
     return True
+  if any(member.business_id == requested for member in memberships):
+    return False  # membresía directa activa en la sucursal: vale por sí misma
   parent_id = Business.objects.filter(pk=requested).values_list('parent_id', flat=True).first()
   return parent_id is not None and parent_id in blocked
 
@@ -136,7 +146,7 @@ def resolve_request_membership(request: Request) -> Optional[Membership]:
   user = getattr(request, 'user', None)
   # Solo cuentas de usuario (no EmployeeIdentity de la Caja con PIN).
   is_account_user = isinstance(user, get_user_model()) and user.is_authenticated
-  if is_account_user and _requested_business_blocked(request, requested_business_id):
+  if is_account_user and _requested_business_blocked(request, requested_business_id, memberships):
     request._membership_inactive = True
     return None
   if not memberships:
