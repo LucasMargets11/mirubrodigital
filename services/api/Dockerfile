@@ -3,6 +3,7 @@ FROM python:3.12-slim AS dev
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV PYTHON_DOTENV_DISABLED=1
 
 WORKDIR /app
 ENV PYTHONPATH="/app/src"
@@ -31,6 +32,7 @@ FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV PYTHON_DOTENV_DISABLED=1
 
 WORKDIR /app
 
@@ -47,6 +49,7 @@ FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV PYTHON_DOTENV_DISABLED=1
 
 WORKDIR /app
 ENV PYTHONPATH="/app/src"
@@ -66,6 +69,15 @@ COPY --from=builder /install /usr/local
 
 COPY . .
 
+# Canonical pricing catalog (repo-root generated/pricing.json, read by
+# apps/billing/canonical_pricing.py at import time). It lives outside this
+# build context, so it is supplied as the named build context "generated":
+#   compose: build.additional_contexts.generated: ../generated
+#   CLI:     docker buildx build --build-context generated=<repo>/generated ...
+# Only this file enters the image; api, worker and beat need no bind mount.
+COPY --from=generated pricing.json /app/generated/pricing.json
+RUN python -c "import json; json.load(open('/app/generated/pricing.json', encoding='utf-8'))"
+
 # Make entrypoint executable
 RUN chmod +x docker-entrypoint.sh
 
@@ -73,8 +85,12 @@ RUN chmod +x docker-entrypoint.sh
 RUN DJANGO_SECRET_KEY=build-placeholder DJANGO_DEBUG=False \
     python manage.py collectstatic --noinput
 
-# Non-root user for security
+# Non-root user for security.
+# /app/media (MEDIA_ROOT) and /app/var/beat (Celery beat state) exist in the
+# image owned by appuser so that an empty named volume mounted there is
+# initialised writable for the app (see infra/docker-compose.images.yml).
 RUN useradd -r -s /usr/sbin/nologin -u 1000 appuser \
+    && mkdir -p /app/media /app/var/beat \
     && chown -R appuser:appuser /app
 USER appuser
 

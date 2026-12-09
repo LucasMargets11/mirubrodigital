@@ -106,19 +106,22 @@ def _transition_active_to_past_due(SubscriptionV2, now) -> int:
             current_period_end__lt=now,
             current_period_end__isnull=False,
         )
-        .values('pk', 'business_id', 'current_period_end', 'grace_until')
+        .values('pk', 'business_id', 'current_period_end', 'grace_until', 'service_type')
     )
 
     count = 0
     for row in expired:
         grace = row['grace_until'] or (now + timedelta(days=_DEFAULT_GRACE_DAYS))
+        updates = {
+            'status': SubscriptionV2.Status.PAST_DUE,
+            'grace_until': grace,
+        }
+        if row['service_type'] == SubscriptionV2.ServiceType.APPOINTMENTS:
+            updates['grace_started_at'] = now
         updated = SubscriptionV2.objects.filter(
             pk=row['pk'],
             status=SubscriptionV2.Status.ACTIVE,
-        ).update(
-            status=SubscriptionV2.Status.PAST_DUE,
-            grace_until=grace,
-        )
+        ).update(**updates)
         if updated:
             count += 1
             logger.info(
@@ -201,15 +204,18 @@ def _transition_past_due_to_suspended(SubscriptionV2, now) -> int:
             grace_until__lt=now,
             grace_until__isnull=False,
         )
-        .values('pk', 'business_id', 'grace_until')
+        .values('pk', 'business_id', 'grace_until', 'service_type')
     )
 
     count = 0
     for row in grace_expired:
+        updates = {'status': SubscriptionV2.Status.SUSPENDED}
+        if row['service_type'] == SubscriptionV2.ServiceType.APPOINTMENTS:
+            updates['suspended_at'] = now
         updated = SubscriptionV2.objects.filter(
             pk=row['pk'],
             status=SubscriptionV2.Status.PAST_DUE,
-        ).update(status=SubscriptionV2.Status.SUSPENDED)
+        ).update(**updates)
         if updated:
             count += 1
             logger.info(
@@ -272,15 +278,18 @@ def _transition_trial_to_suspended(SubscriptionV2, now) -> int:
             trial_ends_at__lt=now,
             trial_ends_at__isnull=False,
         )
-        .values('pk', 'business_id', 'trial_ends_at')
+        .values('pk', 'business_id', 'trial_ends_at', 'service_type')
     )
 
     count = 0
     for row in trial_expired:
+        updates = {'status': SubscriptionV2.Status.SUSPENDED}
+        if row['service_type'] == SubscriptionV2.ServiceType.APPOINTMENTS:
+            updates['suspended_at'] = now
         updated = SubscriptionV2.objects.filter(
             pk=row['pk'],
             status=SubscriptionV2.Status.TRIALING,
-        ).update(status=SubscriptionV2.Status.SUSPENDED)
+        ).update(**updates)
         if updated:
             count += 1
             logger.info(
@@ -545,3 +554,26 @@ def reconcile_promotional_discounts(self):
 
     logger.info("[billing.task] reconcile_promotional_discounts complete: %s", counts)
     return counts
+
+
+@shared_task(
+    bind=True,
+    name='billing.retry_failed_webhooks',
+    acks_late=True,
+)
+def retry_failed_webhooks(self, limit: int = 100):
+    """
+    Slice 5B.4 — re-run eligible Mercado Pago WebhookDelivery rows:
+    FAILED past next_retry_at, PROCESSING with an expired lease, and RECEIVED
+    rows never claimed (see webhook_lifecycle.eligible_for_retry_qs).
+
+    Scheduled via CELERY_BEAT_SCHEDULE. Safe to run concurrently: each
+    delivery is claimed with select_for_update(skip_locked=True). No Celery
+    self-retry: the per-delivery backoff lives on the rows themselves.
+
+    Returns:
+        dict of counts per resulting status (+ 'picked', 'skipped').
+    """
+    from apps.billing.webhook_lifecycle import retry_due_deliveries
+
+    return retry_due_deliveries(limit=limit)

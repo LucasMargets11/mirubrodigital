@@ -11,6 +11,8 @@
  *  - ok    stock_quantity > stock_min      (or > LOW_THRESHOLD when stock_min == 0)
  */
 
+import { formatPosQuantity } from '../pos-quantity';
+
 const LOW_THRESHOLD = 5; // fallback when stock_min is zero
 
 export type StockStatus = 'ok' | 'low' | 'out';
@@ -49,7 +51,8 @@ export function StockBadge({
 }: StockBadgeProps) {
   const status = getStockStatus(stockQuantity, stockMin);
   const qty = parseFloat(stockQuantity);
-  const displayQty = isNaN(qty) ? 0 : Math.floor(qty);
+  // Venta fraccionada: sin truncar (8,5 m se ve «8,5», no «8»). Enteros como antes.
+  const displayQty = formatPosQuantity(isNaN(qty) ? 0 : qty);
 
   const config: Record<
     StockStatus,

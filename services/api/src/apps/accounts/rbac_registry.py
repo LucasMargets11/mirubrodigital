@@ -40,6 +40,16 @@ class CapabilityRegistry:
             self._by_module[capability.module] = set()
         self._by_module[capability.module].add(capability.code)
     
+    def alias(self, code: str, service: str) -> None:
+        """List an already registered capability under another service.
+
+        The capability keeps its original owner (`Capability.service`); the
+        alias only makes it editable/visible in that service (role editor).
+        """
+        if code not in self._capabilities:
+            raise KeyError(f'Unknown capability {code}')
+        self._by_service.setdefault(service, set()).add(code)
+
     def get(self, code: str) -> Capability | None:
         """Get capability by code."""
         return self._capabilities.get(code)
@@ -132,7 +142,28 @@ def _register_gestion_capabilities():
     register_capability(
         'manage_stock',
         'Gestionar Stock',
-        'Ajustar inventario, registrar entradas y salidas',
+        'Ajustar inventario, registrar salidas y mermas, importar inventario',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'receive_stock',
+        'Recibir mercadería',
+        'Registrar entradas físicas de stock (sin compras ni tesorería)',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'transfer_stock',
+        'Trasladar stock',
+        'Confirmar traslados entre ubicaciones',
+        'Stock',
+        'gestion'
+    )
+    register_capability(
+        'manage_stock_locations',
+        'Administrar ubicaciones',
+        'Crear, renombrar y desactivar ubicaciones de stock',
         'Stock',
         'gestion'
     )
@@ -239,6 +270,34 @@ def _register_gestion_capabilities():
         'manage_customers',
         'Gestionar Clientes',
         'Crear, editar y administrar clientes',
+        'Clientes',
+        'gestion'
+    )
+    register_capability(
+        'manage_customer_notes',
+        'Gestionar Notas Internas de Clientes',
+        'Crear, editar y eliminar notas internas en la ficha del cliente',
+        'Clientes',
+        'gestion'
+    )
+    register_capability(
+        'manage_customer_reminders',
+        'Gestionar Recordatorios de Clientes',
+        'Crear, editar, completar y cancelar recordatorios internos en la ficha del cliente',
+        'Clientes',
+        'gestion'
+    )
+    register_capability(
+        'manage_customer_contact_preferences',
+        'Gestionar Preferencias de Contacto de Clientes',
+        'Registrar canales permitidos, canal preferido, consentimiento y "no contactar" del cliente',
+        'Clientes',
+        'gestion'
+    )
+    register_capability(
+        'view_customer_reminder_notifications',
+        'Ver Avisos de Recordatorios de Clientes',
+        'Recibir en el panel las notificaciones de recordatorios de clientes vencidos (no incluye otras notificaciones del negocio)',
         'Clientes',
         'gestion'
     )
@@ -361,6 +420,13 @@ def _register_gestion_capabilities():
         'change_order_status',
         'Cambiar Estado de Pedidos',
         'Actualizar estado del pedido (pendiente, en proceso, completado)',
+        'Pedidos',
+        'gestion'
+    )
+    register_capability(
+        'deliver_orders',
+        'Entregar Pedidos',
+        'Marcar pedidos como entregados y descontar su stock',
         'Pedidos',
         'gestion'
     )
@@ -623,7 +689,64 @@ def _register_menu_qr_capabilities():
     )
 
 
+# ============================================================================
+# APPOINTMENTS (TURNOS) SERVICE CAPABILITIES
+# ============================================================================
+
+def _register_appointments_capabilities():
+    """Register Leads capabilities for Turnos (AGENT 02A).
+
+    Solo los permisos de Leads: el resto de APPOINTMENTS_PERMISSIONS todavía no
+    está en el registry (deuda previa, fuera de este slice).
+    """
+
+    register_capability(
+        'view_leads',
+        'Ver Leads',
+        'Consultar los leads recibidos del agente de WhatsApp y sus notas',
+        'Leads',
+        'appointments'
+    )
+    register_capability(
+        'manage_leads',
+        'Gestionar Leads',
+        'Cambiar estado y resultado, asignar, agregar notas y vincular cliente/turno a un lead',
+        'Leads',
+        'appointments'
+    )
+    register_capability(
+        'manage_agent_channels',
+        'Gestionar Canales del Agente',
+        'Ver, activar y desactivar los números de WhatsApp atendidos por el agente (solo Owner/Admin)',
+        'Leads',
+        'appointments'
+    )
+
+
+# ============================================================================
+# RECEPCIONISTA IA SERVICE CAPABILITIES (PROD-02C)
+# ============================================================================
+
+def _register_reception_capabilities():
+    """Recepcionista IA reuses the existing keys (Leads, Clientes core, usuarios,
+    configuración) as aliases, plus `view_ai_usage`. Never agenda permissions."""
+    from apps.accounts.rbac import RECEPTION_PERMISSIONS
+
+    register_capability(
+        'view_ai_usage',
+        'Ver Consumo de IA',
+        'Consultar las conversaciones con IA usadas en el período (solo Owner/Admin)',
+        'Leads',
+        'reception'
+    )
+    _registry.alias('view_ai_usage', 'appointments')
+    for code in sorted(RECEPTION_PERMISSIONS - {'view_ai_usage'}):
+        _registry.alias(code, 'reception')
+
+
 # Initialize registry on module load
 _register_gestion_capabilities()
 _register_restaurant_capabilities()
 _register_menu_qr_capabilities()
+_register_appointments_capabilities()
+_register_reception_capabilities()

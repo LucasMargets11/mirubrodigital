@@ -1,0 +1,12 @@
+# PROD-13B: secretos y estado del servidor, nunca versionados
+tls/
+recepcionista.env
+recepcionista-postgres.env
+compose.env
+.deploy.lock/
+.deployed
+# PROD-13E: configuración y claves públicas de backup del servidor
+backup.env
+backup-keys/
+# PROD-13F: configuración del monitor del servidor
+monitor.env

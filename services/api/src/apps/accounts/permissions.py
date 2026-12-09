@@ -220,13 +220,38 @@ class HasPermission(BasePermission):
 
 
 def request_has_permission(request: Request, permission_code: str) -> bool:
+    from .rbac import APPOINTMENTS_OWN_PERMISSIONS
+
     membership = resolve_request_membership(request)
     if membership is None:
+        return False
+    if membership.role == 'professional':
+        if permission_code not in APPOINTMENTS_OWN_PERMISSIONS:
+            return False
+        business = getattr(request, 'business', None) or membership.business
+        from apps.appointments.services.professional_quota import (
+            professional_login_enabled, request_professional,
+        )
+        return (
+            membership.status == Membership.Status.ACTIVE
+            and request_professional(request) is not None
+            and professional_login_enabled(business)
+        )
+    if permission_code in APPOINTMENTS_OWN_PERMISSIONS:
         return False
     context = resolve_business_context(request, membership)
     permission_map = getattr(request, '_permission_cache', None)
     if permission_map is None:
-        permission_map = permissions_for_service(context['service'], membership.role)
+        # Permisos efectivos: defaults del rol + RolePermissionOverride del
+        # Business de la membership (misma clave con la que escribe el editor
+        # de roles; en herencia HQ → sucursal es el HQ, no `request.business`).
+        # PROD-02C: Leads y agenda se evalúan en el servicio dueño de la
+        # capacidad (service_permissions), el resto en el servicio activo.
+        from apps.accounts.service_permissions import effective_permissions
+
+        permission_map = effective_permissions(
+            membership.business, membership.role, context['service'], base=permissions_for_service,
+        )
         request._permission_cache = permission_map
     return bool(permission_map.get(permission_code, False))
 
@@ -328,6 +353,39 @@ class HasEntitlement(BasePermission):
         from apps.billing.enforcement import enforcement_message
         from apps.billing.runtime import resolve_subscription
 
+        if isinstance(required_entitlement, str):
+            accepted = (required_entitlement,)
+        else:
+            accepted = tuple(required_entitlement)
+
+        # Multi-product businesses resolve Gestão and Turnos entitlements from
+        # their own subscriptions. This also covers shared Customer entitlements
+        # that intentionally accept either product.
+        from apps.business.entitlements import SERVICE_SCOPED_ENTITLEMENT_PREFIXES
+
+        entitlement_services = {
+            code.partition('.')[0]
+            for code in accepted
+            if code.partition('.')[0] in SERVICE_SCOPED_ENTITLEMENT_PREFIXES
+        }
+        if entitlement_services:
+            from apps.billing.enforcement import get_enforcement_decision
+
+            for service_type in entitlement_services:
+                service_subscription = resolve_subscription(
+                    business, service_type=service_type,
+                )
+                service_decision = get_enforcement_decision(service_subscription)
+                service_entitlements = {
+                    code for code in accepted
+                    if code.partition('.')[0] == service_type
+                }
+                if (
+                    service_decision.access_allowed
+                    and service_entitlements.intersection(service_subscription.entitlements)
+                ):
+                    return True
+
         # Reuse cached enforcement decision if available (avoids double DB query
         # when HasBusinessMembership already ran for this request).
         cached = getattr(request, '_billing_enforcement', None)
@@ -353,7 +411,10 @@ class HasEntitlement(BasePermission):
             return False
 
         # ── 2. Entitlement por plan: estado permite acceso pero plan no ───────
-        if required_entitlement not in resolved.entitlements:
+        # Una tupla/lista/set = alcanza con CUALQUIERA (p.ej. Clientes core:
+        # Gestión o Turnos, ver CUSTOMER_CORE_ENTITLEMENTS).
+        if not any(code in resolved.entitlements for code in accepted):
+            required_entitlement = accepted[0]
             upgrade_hint = get_upgrade_hint(required_entitlement)
             self.message = {
                 'code': 'plan_entitlement_required',

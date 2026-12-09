@@ -23,7 +23,7 @@ const SYNC_PARTIAL = 'Algunas ventas no pudieron sincronizarse';
 const RETRY_ERRORS_HINT =
   'Los errores reintentables volverán a Pendiente para sincronizarse de nuevo.';
 const CLEAR_HISTORY_HINT =
-  'Se eliminarán del panel las ventas sincronizadas y las ventas con error. Las pendientes no se borran.';
+  'Quita del panel solo las ventas ya registradas en el servidor. Las pendientes, con error o que requieren revisión se conservan.';
 
 export interface OfflineSyncStatusPanelProps {
   counts: OfflineSaleCounts;
@@ -152,7 +152,7 @@ export function OfflineSyncStatusPanel({
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            {isClearing ? 'Limpiando…' : 'Limpiar historial'}
+            {isClearing ? 'Limpiando…' : 'Limpiar sincronizadas'}
           </button>
         ) : null}
 

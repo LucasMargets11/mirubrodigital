@@ -15,6 +15,7 @@ export default async function GestionNuevaVentaPage() {
     const featureEnabled = session.features?.sales !== false;
     const canView = session.permissions?.view_sales ?? false;
     const canCreate = session.permissions?.create_sales ?? false;
+    const canManageCommercialSettings = session.permissions?.manage_commercial_settings ?? false;
 
     if (!featureEnabled) {
         return <AccessMessage title="Tu plan no incluye Ventas" description="Actualizá tu plan para habilitar ventas." />;
@@ -30,5 +31,5 @@ export default async function GestionNuevaVentaPage() {
         );
     }
 
-    return <NewSaleClient />;
+    return <NewSaleClient canManageCommercialSettings={canManageCommercialSettings} />;
 }

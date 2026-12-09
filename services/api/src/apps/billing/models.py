@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -74,6 +75,7 @@ class Module(models.Model):
         ('both', 'Both'),
         ('menu_qr', 'Menu QR'),
         ('qr_reviews', 'QR de Reseñas'),
+        ('appointments', 'Turnos'),
     ]
     CATEGORY_CHOICES = [
         ('operation', 'Operation'),
@@ -103,6 +105,7 @@ class Bundle(models.Model):
         ('restaurant', 'Restaurant'),
         ('menu_qr', 'Menu QR'),
         ('qr_reviews', 'QR de Reseñas'),
+        ('appointments', 'Turnos'),
     ]
     PRICING_MODE_CHOICES = [
         ('fixed_price', 'Fixed Price'),
@@ -204,12 +207,13 @@ class Subscription(models.Model):
 
 class PendingSubscriptionChange(models.Model):
     """
-    Tracks subscription changes awaiting payment or scheduled for later.
-    For Gestión Comercial plan changes, upgrades, and add-on modifications.
+    Tracks legacy subscription changes and V2 Turnos target snapshots.
+    Turnos changes are either paid immediately or scheduled for renewal.
     """
     STATUS_CHOICES = [
         ('pending_payment', 'Pending Payment'),
         ('scheduled', 'Scheduled'),  # Downgrades scheduled for next cycle
+        ('blocked', 'Blocked'),  # Scheduled change needs owner resolution
         ('processing', 'Processing'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
@@ -218,15 +222,27 @@ class PendingSubscriptionChange(models.Model):
     
     business = models.ForeignKey(Business, on_delete=models.CASCADE, related_name='pending_subscription_changes')
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    subscription_v2 = models.ForeignKey(
+        'SubscriptionV2', null=True, blank=True, on_delete=models.PROTECT,
+        related_name='pending_changes',
+    )
     
     # Target configuration
     target_plan_code = models.CharField(max_length=32)
+    target_usage_tier = models.CharField(
+        max_length=16, null=True, blank=True,
+        choices=[('ai_300', 'IA 300'), ('ai_1500', 'IA 1500'),
+                 ('ai_3000', 'IA 3000'), ('custom', 'Custom')],
+    )
     billing_cycle = models.CharField(max_length=16)  # monthly or yearly
-    config_snapshot = models.JSONField(default=dict, help_text="Full configuration: crm, invoicing, branches_extra_qty, seats_extra_qty")
+    config_snapshot = models.JSONField(
+        default=dict,
+        help_text="Legacy configuration or Turnos {addons: {code: 0|1}, quantities: {code: integer}}",
+    )
     
     # Pricing snapshot
     line_items = models.JSONField(default=list, help_text="List of line items with description, quantity, unit_price, total")
-    total_amount = models.IntegerField(help_text="Total amount in ARS pesos (integer)")
+    total_amount = models.IntegerField(null=True, blank=True, help_text="Total amount in ARS pesos (integer)")
     
     # Payment tracking
     requires_checkout = models.BooleanField(default=False)
@@ -241,6 +257,8 @@ class PendingSubscriptionChange(models.Model):
     
     # Scheduling
     scheduled_for = models.DateTimeField(null=True, blank=True, help_text="When to apply the change (downgrades)")
+    requires_resolution = models.BooleanField(default=False)
+    resolution_details = models.JSONField(default=dict, blank=True)
     applied_at = models.DateTimeField(null=True, blank=True)
     
     # Timestamps
@@ -252,6 +270,57 @@ class PendingSubscriptionChange(models.Model):
     
     def __str__(self):
         return f"{self.business.name} - {self.target_plan_code} ({self.status})"
+
+    def clean(self):
+        super().clean()
+        if self.subscription_v2_id is None:
+            if self.target_usage_tier is not None:
+                raise ValidationError({'target_usage_tier': 'A V2 owner is required.'})
+            if self.total_amount is None:
+                raise ValidationError({'total_amount': 'Legacy changes require an amount.'})
+            return
+        if self.business_id != self.subscription_v2.business_id:
+            raise ValidationError({'subscription_v2': 'Subscription must belong to this business.'})
+        if self.subscription_v2.service_type != 'appointments':
+            return
+        from apps.billing.appointments_plans import (
+            AUTOMATIONS, EXTRA_PROFESSIONAL, get_appointments_plan_config, validate_addon_quantity,
+        )
+        try:
+            get_appointments_plan_config(self.target_plan_code, self.target_usage_tier)
+        except ValidationError as exc:
+            raise ValidationError({
+                'target_usage_tier' if key == 'usage_tier' else 'target_plan_code': value
+                for key, value in exc.message_dict.items()
+            }) from exc
+        if self.billing_cycle not in ('monthly', 'yearly'):
+            raise ValidationError({'billing_cycle': 'Use monthly or yearly.'})
+        if (
+            not isinstance(self.config_snapshot, dict)
+            or set(self.config_snapshot) - {'addons', 'quantities'}
+        ):
+            raise ValidationError({'config_snapshot': 'Expected a configuration object.'})
+        for section, allowed in (('addons', {AUTOMATIONS}), ('quantities', {EXTRA_PROFESSIONAL})):
+            values = self.config_snapshot.get(section, {})
+            if not isinstance(values, dict) or set(values) - allowed:
+                raise ValidationError({'config_snapshot': f'Invalid Turnos {section}.'})
+            for code, quantity in values.items():
+                validate_addon_quantity(code, quantity)
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        update_fields = kwargs.get('update_fields')
+        commercial_fields = {
+            'subscription_v2', 'subscription_v2_id', 'business', 'business_id',
+            'target_plan_code', 'target_usage_tier', 'billing_cycle', 'config_snapshot',
+            'total_amount',
+        }
+        if update_fields and commercial_fields.intersection(update_fields) and not self._state.adding:
+            persisted = type(self).objects.get(pk=self.pk)
+            for field in update_fields:
+                setattr(persisted, field, getattr(self, field))
+            persisted.clean()
+        return super().save(*args, **kwargs)
 
 # ── Phase 2A: SubscriptionV2 ──────────────────────────────────────────────────
 #
@@ -273,6 +342,8 @@ class SubscriptionV2(models.Model):
         MENU_QR_VISUAL = 'menu_qr_visual', 'Menú QR Visual'
         MENU_QR_MARCA  = 'menu_qr_marca',  'Menú QR Marca'
         QR_REVIEWS    = 'qr_reviews',     'QR de Reseñas'
+        APPOINTMENTS  = 'appointments',   'Turnos'
+        RECEPTION     = 'reception',      'Recepcionista IA'
 
     class Provider(models.TextChoices):
         MERCADOPAGO = 'mercadopago', 'Mercado Pago'
@@ -303,6 +374,19 @@ class SubscriptionV2(models.Model):
     )
     service_type = models.CharField(max_length=32, choices=ServiceType.choices)
     plan_code    = models.CharField(max_length=64, help_text='e.g. gestion_pro_monthly')
+    usage_tier = models.CharField(
+        max_length=16, null=True, blank=True,
+        choices=[('ai_300', 'IA 300'), ('ai_1500', 'IA 1500'),
+                 ('ai_3000', 'IA 3000'), ('custom', 'Custom'),
+                 ('reception_300', 'Recepcionista 300'),
+                 ('reception_1500', 'Recepcionista 1500'),
+                 ('reception_3000', 'Recepcionista 3000'),
+                 ('reception_custom', 'Recepcionista Custom')],
+    )
+    billing_cycle = models.CharField(
+        max_length=16, blank=True, default='',
+        choices=[('monthly', 'Monthly'), ('yearly', 'Yearly')],
+    )
     provider     = models.CharField(
         max_length=20, choices=Provider.choices, default=Provider.MERCADOPAGO,
     )
@@ -319,6 +403,10 @@ class SubscriptionV2(models.Model):
     current_period_end   = models.DateTimeField(null=True, blank=True)
     # grace_until: deadline before PAST_DUE transitions to SUSPENDED
     grace_until          = models.DateTimeField(null=True, blank=True)
+    grace_started_at     = models.DateTimeField(null=True, blank=True)
+    suspended_at         = models.DateTimeField(null=True, blank=True)
+    usage_tier_effective_from = models.DateTimeField(null=True, blank=True)
+    last_renewal_payment_id = models.CharField(max_length=128, blank=True, default='')
     # retry_count: incremented per failed payment attempt. Triggers SUSPENDED at threshold.
     retry_count          = models.SmallIntegerField(default=0)
     cancel_at_period_end = models.BooleanField(
@@ -397,6 +485,38 @@ class SubscriptionV2(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover
         return f"SubV2 · {self.business_id} · {self.service_type} · {self.status}"
+
+    def has_legacy_null_usage_tier(self) -> bool:
+        """Only unchanged persisted NULL configurations get the transition exception."""
+        return (
+            not self._state.adding
+            and self.usage_tier is None
+            and type(self).objects.filter(
+                pk=self.pk, plan_code=self.plan_code,
+                service_type=self.service_type, usage_tier__isnull=True,
+            ).exists()
+        )
+
+    def clean(self):
+        super().clean()
+        from apps.billing.appointments_plans import validate_usage_tier
+        from apps.billing.runtime import _extract_plan_tier
+        validate_usage_tier(
+            _extract_plan_tier(self.plan_code), self.usage_tier,
+            allow_legacy_null=self.has_legacy_null_usage_tier(),
+        )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        update_fields = kwargs.get('update_fields')
+        commercial_fields = {'plan_code', 'usage_tier', 'service_type'}
+        if update_fields and commercial_fields.intersection(update_fields) and not self._state.adding:
+            persisted = type(self).objects.only('plan_code', 'usage_tier', 'service_type').get(pk=self.pk)
+            for field in ('plan_code', 'usage_tier', 'service_type'):
+                if field in update_fields:
+                    setattr(persisted, field, getattr(self, field))
+            persisted.clean()
+        return super().save(*args, **kwargs)
 
 
 # ── Phase 2A: BillingEvent ────────────────────────────────────────────────────
@@ -733,6 +853,63 @@ class MpCheckoutSession(models.Model):
         return f"MpCheckoutSession · {self.id} · {self.status}"
 
 
+class AppointmentsCheckout(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        LINKED = 'linked', 'Linked'
+        ACTIVE = 'active', 'Active'
+        FAILED = 'failed', 'Failed'
+        EXPIRED = 'expired', 'Expired'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey(
+        Business, on_delete=models.PROTECT, related_name='appointments_checkouts',
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+        related_name='appointments_checkouts',
+    )
+    subscription_v2 = models.ForeignKey(
+        SubscriptionV2, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='appointments_checkouts',
+    )
+    external_reference = models.CharField(max_length=128, unique=True)
+    provider_preapproval_plan_id = models.CharField(max_length=128, unique=True, null=True, blank=True)
+    provider_preapproval_id = models.CharField(max_length=128, unique=True, null=True, blank=True)
+    provider_checkout_url = models.URLField(max_length=500, blank=True)
+    provider_payment_id = models.CharField(max_length=128, unique=True, null=True, blank=True)
+    plan_code = models.CharField(max_length=64)
+    usage_tier = models.CharField(max_length=16, null=True, blank=True)
+    billing_cycle = models.CharField(max_length=16, choices=[('monthly', 'Monthly'), ('yearly', 'Yearly')])
+    automations = models.CharField(
+        max_length=16, choices=[('enabled', 'Enabled'), ('disabled', 'Disabled'), ('included', 'Included')],
+    )
+    extra_professional_quantity = models.PositiveIntegerField(default=0)
+    quote_snapshot = models.JSONField(default=dict)
+    metadata_json = models.JSONField(default=dict)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    failure_code = models.CharField(max_length=64, blank=True)
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    activated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['business'],
+                condition=Q(status__in=['pending', 'linked']),
+                name='uq_appointments_checkout_open_business',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['business', 'status'], name='appt_checkout_biz_status_idx'),
+        ]
+
+    def __str__(self) -> str:
+        return f"AppointmentsCheckout · {self.external_reference} · {self.status}"
+
+
 class WebhookDelivery(models.Model):
     """
     Immutable audit log of every inbound webhook call.
@@ -743,15 +920,21 @@ class WebhookDelivery(models.Model):
     Processing statuses
     -------------------
     received    : saved, not yet processed
+    processing  : claimed by a worker (lease; see webhook_lifecycle)
     duplicated  : already seen; business logic skipped
-    ignored     : topic not handled
-    processed   : business logic ran successfully
-    failed      : business logic crashed; error_message populated
-    dead_letter : repeated failures; requires manual intervention
+    ignored     : known event deliberately not processed (error_category says why)
+    processed   : business logic ran successfully (or was already applied)
+    failed      : transient failure; retried at next_retry_at
+    dead_letter : failed max attempts; requires manual intervention
+
+    Slice 5B.4: every inbound delivery goes through the same lifecycle —
+    see apps.billing.webhook_lifecycle. Replay never needs the original
+    request: routing hints (flow/ref) are persisted on the row.
     """
 
     class ProcessingStatus(models.TextChoices):
         RECEIVED    = 'received',    'Recibido'
+        PROCESSING  = 'processing',  'Procesando'
         DUPLICATED  = 'duplicated',  'Duplicado'
         IGNORED     = 'ignored',     'Ignorado'
         PROCESSED   = 'processed',   'Procesado'
@@ -778,9 +961,22 @@ class WebhookDelivery(models.Model):
     processed_at    = models.DateTimeField(null=True, blank=True)
     created_at      = models.DateTimeField(auto_now_add=True)
 
+    # ── Slice 5B.4: replay metadata + retry lifecycle ─────────────────────────
+    # Deterministic routing hints taken from the notification_url query string
+    # (set server-side at Preference creation — see 5B.2.2). Persisted so a
+    # retry reproduces exactly the same routing without the original request.
+    flow            = models.CharField(max_length=32, blank=True)
+    ref             = models.CharField(max_length=128, blank=True)
+    attempts        = models.PositiveIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    next_retry_at   = models.DateTimeField(null=True, blank=True)
+    # Short machine-readable reason for FAILED / DEAD_LETTER / IGNORED.
+    error_category  = models.CharField(max_length=64, blank=True)
+
     class Meta:
         indexes = [
             models.Index(fields=['topic', 'resource_id'],           name='wh_delivery_topic_res_idx'),
+            models.Index(fields=['processing_status', 'next_retry_at'], name='wh_delivery_stat_retry_idx'),
             models.Index(fields=['processing_status', 'received_at'], name='wh_delivery_stat_recv_idx'),
             models.Index(fields=['x_request_id'],                   name='wh_delivery_xreq_idx'),
             models.Index(fields=['payload_hash'],                   name='wh_delivery_hash_idx'),
@@ -1044,3 +1240,152 @@ class PromoCodeRedemption(models.Model):
             f"PromoRedemption · {self.promo_code.code} · "
             f"biz={self.business_id} · {self.status}"
         )
+
+
+# ── PROD-02E2B: Recepcionista Custom — per-subscription AI usage policy ────────
+#
+# `reception_custom` has no allowance in the catalog: its conversation
+# allowance comes from an individual policy bound to ONE SubscriptionV2
+# (service_type='reception', plan_code='reception', usage_tier='reception_custom').
+# Versioned rows: a change never edits `included_sessions`; it closes the
+# current version (`valid_until`) and opens a new one. Effective at instant t:
+# status='active' and valid_from <= t < valid_until (NULL = open-ended).
+# Exactly one version may be effective at t; zero or several fail closed.
+# The policy never grants access by itself: subscription lifecycle, Business
+# status, kill switch and AI source resolution keep applying (AND).
+# Writers: billing.services.reception_ai_policy only (subscription row lock).
+
+RECEPTION_CUSTOM_MAX_INCLUDED_SESSIONS = 1_000_000
+
+
+class ReceptionAIUsagePolicy(models.Model):
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Activa'
+        REVOKED = 'revoked', 'Revocada'
+        SUPERSEDED = 'superseded', 'Reemplazada antes de entrar en vigencia'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey(
+        Business, on_delete=models.PROTECT, related_name='reception_ai_usage_policies',
+    )
+    subscription = models.ForeignKey(
+        SubscriptionV2, on_delete=models.PROTECT, related_name='reception_ai_usage_policies',
+    )
+    included_sessions = models.PositiveIntegerField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
+    valid_from = models.DateTimeField()
+    valid_until = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                check=Q(included_sessions__gt=0)
+                & Q(included_sessions__lte=RECEPTION_CUSTOM_MAX_INCLUDED_SESSIONS),
+                name='reception_ai_policy_positive_finite',
+            ),
+            models.CheckConstraint(
+                check=Q(valid_until__isnull=True) | Q(valid_until__gt=models.F('valid_from')),
+                name='reception_ai_policy_valid_window',
+            ),
+            models.CheckConstraint(
+                check=(Q(status='revoked') & Q(revoked_at__isnull=False))
+                | (~Q(status='revoked') & Q(revoked_at__isnull=True)),
+                name='reception_ai_policy_revocation_stamp',
+            ),
+            # At most one open-ended active version per subscription; the
+            # service (under the subscription lock) serializes the rest of the
+            # non-overlap rule and the resolver fails closed on any overlap.
+            models.UniqueConstraint(
+                fields=['subscription'],
+                condition=Q(status='active', valid_until__isnull=True),
+                name='uq_reception_ai_policy_open_version',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['subscription', 'status', 'valid_from'], name='reception_ai_policy_lookup'),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"ReceptionAIUsagePolicy · {self.subscription_id} · {self.included_sessions} · {self.status}"
+
+    def clean(self):
+        super().clean()
+        sub = self.subscription
+        # Binding is validated at creation; closing/revoking an existing version
+        # must stay possible even if the subscription tier changed since.
+        if self._state.adding and (sub.service_type != 'reception' or sub.plan_code != 'reception'
+                                   or sub.usage_tier != 'reception_custom'):
+            raise ValidationError({'subscription': 'Only a Recepcionista Custom subscription has a custom policy.'})
+        if self.business_id != sub.business_id:
+            raise ValidationError({'business': 'The policy business must be the subscription business.'})
+        included = self.included_sessions
+        if type(included) is not int or not 0 < included <= RECEPTION_CUSTOM_MAX_INCLUDED_SESSIONS:
+            raise ValidationError({'included_sessions': 'A positive, finite integer allowance is required.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        if not self._state.adding:
+            persisted = type(self).objects.only(
+                'subscription_id', 'business_id', 'included_sessions', 'valid_from',
+            ).get(pk=self.pk)
+            if (persisted.subscription_id, persisted.business_id, persisted.included_sessions,
+                    persisted.valid_from) != (self.subscription_id, self.business_id,
+                                              self.included_sessions, self.valid_from):
+                raise ValidationError('A policy version is immutable; create a new version instead.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Policy versions are never deleted; revoke instead.')
+
+
+class ReceptionAIUsagePolicyChange(models.Model):
+    """Append-only audit of every policy mutation (same transaction as the change)."""
+
+    class Action(models.TextChoices):
+        CREATED = 'created', 'Creada'
+        INCREASED = 'increased', 'Cupo aumentado'
+        REDUCTION_SCHEDULED = 'reduction_scheduled', 'Reducción programada'
+        SCHEDULE_CANCELED = 'schedule_canceled', 'Cambio programado cancelado'
+        REVOKED = 'revoked', 'Revocada'
+        EXTENDED = 'extended', 'Vigencia extendida'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey(Business, on_delete=models.PROTECT, related_name='+')
+    subscription = models.ForeignKey(SubscriptionV2, on_delete=models.PROTECT, related_name='+')
+    policy = models.ForeignKey(ReceptionAIUsagePolicy, on_delete=models.PROTECT, related_name='changes')
+    action = models.CharField(max_length=20, choices=Action.choices)
+    previous_included_sessions = models.PositiveIntegerField(null=True, blank=True)
+    new_included_sessions = models.PositiveIntegerField(null=True, blank=True)
+    effective_at = models.DateTimeField()
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    reason = models.CharField(max_length=255)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['subscription', 'created_at'], name='reception_ai_policy_chg_idx'),
+        ]
+        constraints = [
+            models.CheckConstraint(check=~Q(reason=''), name='reception_ai_policy_chg_reason'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValidationError('Policy audit entries are append-only.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Policy audit entries are append-only.')

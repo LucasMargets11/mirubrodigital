@@ -34,15 +34,32 @@ from apps.accounts.admin_client_provisioning_service import (
     InvalidComplimentaryGrantReasonError,
     InvalidComplimentaryPeriodError,
     InvalidComplimentaryServiceTypeError,
+    InvalidComplimentaryUsageTierError,
     InvalidOwnerEmailError,
     MultipleOwnerAccountsError,
     UnauthorizedProvisioningActorError,
+    ExistingOwnerRequiresConfirmationError,
+    ExistingOwnerConfirmationInvalidError,
+    ComplimentaryAIUsagePeriodOverlapError,
+    ComplimentaryIncompatibleAIServiceError,
+    InvalidComplimentaryCustomAllowanceError,
+    OwnerAccountConflictError,
+    OwnerAccountNotEligibleError,
     provision_admin_client,
 )
 from apps.accounts.models import AccessAuditLog
 from apps.accounts.admin_internal_note import AdminInternalNote
+from apps.accounts.admin_client_service_addition import (
+    ClientNotFoundError,
+    ClientStatusNotEligibleError,
+    add_service_to_client,
+    extend_client_service,
+)
+from apps.billing.complimentary_access_service import ComplimentaryExtensionError
 from apps.accounts.platform_admin_clients_serializers import (
     AdminClientProvisioningInputSerializer,
+    AdminClientServiceAdditionInputSerializer,
+    AdminClientServiceExtensionInputSerializer,
 )
 from apps.accounts.platform_permissions import IsPlatformStaff, HasInternalRole
 from apps.accounts.platform_audit import log_platform_action
@@ -79,6 +96,30 @@ PROVISIONING_ERROR_RESPONSES = {
         status.HTTP_409_CONFLICT,
         'inactive_owner_account',
         'La cuenta existente del owner está inactiva.',
+        'owner_email',
+    ),
+    ExistingOwnerRequiresConfirmationError: (
+        status.HTTP_409_CONFLICT,
+        'existing_owner_requires_confirmation',
+        'Ya existe una cuenta con ese email. Confirmá que querés asociarla como propietaria del nuevo cliente.',
+        'owner_email',
+    ),
+    ExistingOwnerConfirmationInvalidError: (
+        status.HTTP_409_CONFLICT,
+        'existing_owner_confirmation_invalid',
+        'La confirmación ya no corresponde a la cuenta identificada. Volvé a confirmar.',
+        'owner_email',
+    ),
+    OwnerAccountNotEligibleError: (
+        status.HTTP_409_CONFLICT,
+        'owner_account_not_eligible',
+        'La cuenta existente con ese email no puede ser propietaria de un cliente nuevo.',
+        'owner_email',
+    ),
+    OwnerAccountConflictError: (
+        status.HTTP_409_CONFLICT,
+        'owner_account_conflict',
+        'Otra operación creó una cuenta con ese email al mismo tiempo. Reintentá el alta.',
         'owner_email',
     ),
     InvalidBusinessSlugError: (
@@ -147,6 +188,31 @@ PROVISIONING_ERROR_RESPONSES = {
         'El servicio solicitado no es válido.',
         'service_type',
     ),
+    InvalidComplimentaryUsageTierError: (
+        status.HTTP_400_BAD_REQUEST,
+        'invalid_complimentary_usage_tier',
+        'El nivel de uso no es válido para el plan elegido.',
+        'usage_tier',
+    ),
+    InvalidComplimentaryCustomAllowanceError: (
+        status.HTTP_400_BAD_REQUEST,
+        'invalid_custom_included_sessions',
+        'El cupo personalizado no es válido para el nivel de uso elegido.',
+        'custom_included_sessions',
+    ),
+    ComplimentaryIncompatibleAIServiceError: (
+        status.HTTP_409_CONFLICT,
+        'incompatible_ai_service',
+        'Recepcionista IA y Turnos IA no pueden estar activos en el mismo negocio.',
+        'service_type',
+    ),
+    ComplimentaryAIUsagePeriodOverlapError: (
+        status.HTTP_409_CONFLICT,
+        'ai_usage_period_overlap',
+        'El negocio tiene consumo de IA en un período vigente al inicio del beneficio; '
+        'elegí un inicio posterior al fin de ese período.',
+        'complimentary_start',
+    ),
     ComplimentaryGrantFailedError: (
         status.HTTP_422_UNPROCESSABLE_ENTITY,
         'complimentary_grant_failed',
@@ -156,12 +222,68 @@ PROVISIONING_ERROR_RESPONSES = {
 }
 
 
+# PROD-02F5: add-service shares the provisioning taxonomy plus two errors.
+SERVICE_ADDITION_ERROR_RESPONSES = {
+    **{
+        exc_class: spec for exc_class, spec in PROVISIONING_ERROR_RESPONSES.items()
+        if spec[3] not in ('owner_email', 'business_slug', 'business_name', 'country', 'currency')
+    },
+    ClientNotFoundError: (
+        status.HTTP_404_NOT_FOUND,
+        'client_not_found',
+        'Cliente no encontrado.',
+        None,
+    ),
+    ClientStatusNotEligibleError: (
+        status.HTTP_409_CONFLICT,
+        'client_status_not_eligible',
+        'El estado del negocio no permite agregar servicios.',
+        None,
+    ),
+}
+
+
+def _service_addition_error_response(exc) -> Response:
+    http_status, code, detail, field = SERVICE_ADDITION_ERROR_RESPONSES[type(exc)]
+    return Response({'code': code, 'detail': detail, 'field': field}, status=http_status)
+
+
+def _service_addition_success_response(result) -> dict:
+    business, subscription, policy = result.business, result.subscription, result.custom_policy
+    return {
+        'business': {
+            'id': business.id,
+            'status': business.status,
+            'service_type': business.service_type,
+            'default_service': business.default_service,
+        },
+        'subscription': {
+            'id': str(subscription.id),
+            'service_type': subscription.service_type,
+            'plan_code': subscription.plan_code,
+            'usage_tier': subscription.usage_tier,
+            'provider': subscription.provider,
+            'status': subscription.status,
+            'current_period_start': subscription.current_period_start.isoformat(),
+            'current_period_end': subscription.current_period_end.isoformat(),
+        },
+        'custom_policy': None if policy is None else {
+            'id': str(policy.id),
+            'included_sessions': policy.included_sessions,
+            'valid_from': policy.valid_from.isoformat(),
+            'valid_until': policy.valid_until.isoformat() if policy.valid_until else None,
+        },
+    }
+
+
 def _provisioning_error_response(exc) -> Response:
     http_status, code, detail, field = PROVISIONING_ERROR_RESPONSES[type(exc)]
-    return Response(
-        {'code': code, 'detail': detail, 'field': field},
-        status=http_status,
-    )
+    body = {'code': code, 'detail': detail, 'field': field}
+    # PROD-02F4: confirmation prompts carry only a bound opaque token and
+    # the email the admin typed — never other businesses, roles or profile.
+    if isinstance(exc, (ExistingOwnerRequiresConfirmationError, ExistingOwnerConfirmationInvalidError)):
+        body['confirmation'] = exc.confirmation_payload()
+    return Response(body, status=http_status)
 
 
 def _provisioning_success_response(result) -> dict:
@@ -413,6 +535,80 @@ class AdminClientListView(APIView):
             _provisioning_success_response(result),
             status=status.HTTP_201_CREATED,
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AdminClientServicesView (PROD-02F5)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class AdminClientServicesView(APIView):
+    """
+    POST /api/v1/platform-admin/clients/<business_id>/services/
+
+    Superadmin only (platform staff role — memberships are never an
+    authorization here). Adds one complimentary service to an existing HQ
+    Business; see accounts.admin_client_service_addition.
+    """
+    permission_classes = [IsAuthenticated, IsPlatformStaff, HasInternalRole]
+    allowed_internal_roles = ['superadmin']
+
+    def post(self, request: Request, business_id: int) -> Response:
+        serializer = AdminClientServiceAdditionInputSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            result = add_service_to_client(
+                business_id=business_id, granted_by=request.user, **serializer.validated_data,
+            )
+        except tuple(SERVICE_ADDITION_ERROR_RESPONSES) as exc:
+            return _service_addition_error_response(exc)
+        return Response(_service_addition_success_response(result), status=status.HTTP_201_CREATED)
+
+
+# PROD-09D1: extension error codes → HTTP status (domain codes, 1:1).
+EXTENSION_ERROR_STATUS = {
+    'invalid_reason': status.HTTP_400_BAD_REQUEST,
+    'invalid_end': status.HTTP_400_BAD_REQUEST,
+    'client_not_found': status.HTTP_404_NOT_FOUND,
+    'subscription_not_found': status.HTTP_404_NOT_FOUND,
+}
+EXTENSION_ERROR_FIELD = {'invalid_reason': 'reason', 'invalid_end': 'complimentary_end'}
+
+
+class AdminClientSubscriptionExtensionView(APIView):
+    """
+    POST /api/v1/platform-admin/clients/<business_id>/subscriptions/<subscription_id>/extension/
+
+    PROD-09D1. Superadmin only. Body ``{"complimentary_end", "reason"}``;
+    extends the current bonified Recepcionista grant (same subscription, plan,
+    tier, start and status). 200 with the subscription and, for
+    reception_custom, the extended policy version.
+    """
+    permission_classes = [IsAuthenticated, IsPlatformStaff, HasInternalRole]
+    allowed_internal_roles = ['superadmin']
+
+    def post(self, request: Request, business_id: int, subscription_id) -> Response:
+        serializer = AdminClientServiceExtensionInputSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            result = extend_client_service(
+                business_id=business_id, subscription_id=subscription_id,
+                extended_by=request.user, **serializer.validated_data,
+            )
+        except UnauthorizedProvisioningActorError as exc:
+            return _service_addition_error_response(exc)
+        except ComplimentaryExtensionError as exc:
+            return Response(
+                {'code': exc.code, 'detail': str(exc), 'field': EXTENSION_ERROR_FIELD.get(exc.code)},
+                status=EXTENSION_ERROR_STATUS.get(exc.code, status.HTTP_409_CONFLICT),
+            )
+        body = _service_addition_success_response(result)
+        body['extension'] = {
+            'previous_end': result.previous_end.isoformat(),
+            'new_end': result.subscription.current_period_end.isoformat(),
+        }
+        return Response(body, status=status.HTTP_200_OK)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

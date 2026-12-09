@@ -1,5 +1,6 @@
 import mercadopago
 from django.conf import settings
+from urllib.parse import quote
 import logging
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,7 @@ class MercadoPagoService:
     # ── Preapproval plans (subscription plan templates) ───────────────────────
 
     def create_preapproval_plan(self, reason: str, auto_recurring: dict, back_url: str,
-                                 external_reference: str = '') -> dict:
+                                 external_reference: str = '', metadata: dict | None = None) -> dict:
         """
         Creates a preapproval plan (subscription template) in MercadoPago.
         Returns the full MP response dict.
@@ -130,6 +131,8 @@ class MercadoPagoService:
         }
         if external_reference:
             plan_data["external_reference"] = external_reference
+        if metadata:
+            plan_data["metadata"] = metadata
 
         logger.info(
             "[MPService] create_preapproval_plan payload reason=%r payment_methods_allowed=%s",
@@ -521,8 +524,19 @@ class MercadoPagoService:
             "auto_return": "approved",
         }
         if base_public_url:
+            # flow=billing&ref=<external_reference> lets the webhook resolve the
+            # expected PendingSubscriptionChange from the local database BEFORE
+            # it fetches the payment — the fetch always uses the platform's own
+            # token (this method is only ever called for Business → MiRubro
+            # charges), but the hint lets the webhook confirm domain + record
+            # without a speculative "classification" fetch. It is a routing
+            # hint, not proof of payment: the webhook still requires the
+            # fetched payment's own external_reference to match `ref`. MP
+            # echoes the notification_url query string verbatim on every
+            # callback; it is never client-supplied.
+            webhook_base = f"{base_public_url.rstrip('/')}/api/v1/billing/mercadopago/webhook"
             preference_data["notification_url"] = (
-                f"{base_public_url.rstrip('/')}/api/v1/billing/mercadopago/webhook"
+                f"{webhook_base}?flow=billing&ref={quote(external_reference)}"
             )
         else:
             logger.warning(
@@ -557,4 +571,3 @@ class MercadoPagoService:
         except Exception as exc:
             logger.error("[MPService] get_payment error id=%s: %s", payment_id, exc)
             return None
-

@@ -1,0 +1,118 @@
+# PROD-13B — TLS interno entre Mi Rubro y el recepcionista.
+#
+# Los dos sitios :8443 no se publican: solo los alcanzan las redes privadas de
+# Docker. El :8480 (PROD-13C, webhook de Meta) se publica solo en 127.0.0.1.
+# Certificados de una CA interna con restricción de nombres
+# (*.mirubro.internal, gen-internal-tls.sh). Sin ACME, sin admin API, sin
+# redirecciones. Caddy fija X-Forwarded-Proto/For (no reenvía los del
+# cliente). El bot NO habilita `trust proxy` (PROD-13A.2).
+{
+	admin off
+	auto_https off
+	persist_config off
+	# PROD-13D: Caddy escribe el request (uri con query) en sus errores (p. ej.
+	# bot caído → 502). El GET de verificación de Meta lleva el verify token en
+	# la query: se reemplaza en todo log. Una query que no se puede
+	# interpretar se descarta entera
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace hub.verify_token REDACTED
+				}
+			}
+		}
+	}
+	servers :8443 {
+		protocols h1 h2
+	}
+	# PROD-13C: su único cliente es el nginx del host (por loopback), que ya
+	# acotó tiempos y tamaño y entrega el cuerpo completo de una vez
+	servers :8480 {
+		protocols h1
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 30s
+			idle 60s
+		}
+	}
+}
+
+# PROD-13C — Webhook público de Meta. Internet → nginx del host (TLS público,
+# límites, rate limit) → 127.0.0.1:8480 (publicado solo en loopback) → aquí →
+# bot. Segundo filtro: solo GET/POST exactos a /webhooks/whatsapp; health,
+# integración, dev y todo lo demás → 404. HTTP plano a propósito: el tramo
+# nginx → Caddy no sale del host. La firma de Meta (X-Hub-Signature-256 sobre
+# el cuerpo exacto) la valida el bot. X-Forwarded-* del cliente no se reenvían
+# (Caddy no confía en ningún proxy) y el bot no usa `trust proxy`.
+http://:8480 {
+	@webhook {
+		path /webhooks/whatsapp
+		method GET POST
+	}
+	handle @webhook {
+		# = client_max_body_size de nginx = límite JSON del parser del bot
+		request_body {
+			max_size 3MiB
+		}
+		reverse_proxy recepcionista:3000 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 25s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Bot → Mi Rubro: solo la API de integración del agente y la autorización de
+# uso de IA (el bot la pide antes de cada llamada al modelo cuando
+# AI_USAGE_METERING_ENABLED=true; sin esta ruta recibe 404 y nunca llama al
+# modelo), y solo desde la red privada del bot (recepcionista-link). La firma
+# HMAC la valida Mi Rubro.
+https://mirubro-api.mirubro.internal:8443 {
+	tls /etc/caddy/tls/mirubro-api.crt /etc/caddy/tls/mirubro-api.key {
+		protocols tls1.2 tls1.3
+	}
+	@allowed {
+		remote_ip 172.31.213.0/28
+		path /api/v1/integrations/agent/* /api/internal/appointments/ai-usage/authorize/
+	}
+	handle @allowed {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy {$MIRUBRO_API_UPSTREAM} {
+			header_up Host {$MIRUBRO_API_HOST_HEADER}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Mi Rubro → bot: solo takeover / release / mensajes humanos, y nunca desde la
+# red del bot. La firma HMAC (±300 s, request_id único) la valida el bot.
+https://recepcionista.mirubro.internal:8443 {
+	tls /etc/caddy/tls/recepcionista.crt /etc/caddy/tls/recepcionista.key {
+		protocols tls1.2 tls1.3
+	}
+	@allowed {
+		not remote_ip 172.31.213.0/28
+		path /integrations/mirubro/conversations/*
+	}
+	handle @allowed {
+		request_body {
+			max_size 256KB
+		}
+		reverse_proxy recepcionista:3000
+	}
+	handle {
+		respond 404
+	}
+}

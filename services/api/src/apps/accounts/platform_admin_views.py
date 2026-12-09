@@ -13,6 +13,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.accounts.admin_tokens import admin_session_timing
 from apps.accounts.models import AccessAuditLog
 from apps.accounts.platform_permissions import (
     IsPlatformStaff,
@@ -47,6 +48,7 @@ class AdminMeView(APIView):
             },
             'internal_role': profile.internal_role,
             'authorized_sections': sections,
+            'auth': admin_session_timing(request.auth),
         })
 
 

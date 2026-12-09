@@ -24,8 +24,19 @@ export type Product = {
     cost?: string;
     price: string;
     stock_min: string;
+    /** Físico en la ubicación principal. */
     stock_quantity?: string | null;
+    /** Bloque A: reservado por pedidos confirmados. */
+    reserved_quantity?: string | number | null;
+    /** Bloque A: físico − reservado (puede ser negativo). */
+    available_quantity?: string | number | null;
+    /** Bloque A: max(físico − reservado, 0), lo vendible. */
+    sellable_quantity?: string | number | null;
     is_active: boolean;
+    /** IMP-1: precio no aprobado todavía (importación). No se puede activar ni vender. */
+    price_pending?: boolean;
+    /** IMP-1: costo no aprobado todavía. Ausente sin manage_products. */
+    cost_pending?: boolean;
     created_at: string;
     updated_at: string;
 };
@@ -43,7 +54,14 @@ export type ProductSummary = {
 export type ProductStock = {
     id: number;
     product: ProductSummary;
+    /** Físico en la ubicación principal. `status` se calcula sobre este valor. */
     quantity: string;
+    /** Bloque A: reservado por pedidos confirmados. */
+    reserved_quantity?: string;
+    /** Bloque A: físico − reservado. Puede ser negativo (faltante de reserva). */
+    available_quantity?: string;
+    /** Bloque A: max(físico − reservado, 0), lo que Caja puede vender. */
+    sellable_quantity?: string;
     status: 'ok' | 'low' | 'out';
     updated_at: string;
 };
@@ -95,7 +113,7 @@ export type SaleInvoiceSummary = {
 
 export type SalePayment = {
     id: string;
-    method: 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account';
+    method: 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' | 'other';
     method_label?: string;
     amount: string;
     reference: string;
@@ -149,20 +167,31 @@ export type SalePayload = {
     cash_session_id?: string | null;
 };
 
+/**
+ * Bloque VAL — valorización FÍSICA (incluye lo reservado) a precio y costo
+ * actuales del catálogo. Importes en string con 2 decimales: cada saldo
+ * producto × ubicación se redondea a centavos y todo lo demás es suma de esos
+ * importes, así que fila, desglose y total cierran sin recalcular en el
+ * navegador. Los campos de costo solo llegan con `manage_products`.
+ */
 export type InventoryValuationItem = {
     product_id: string;
     name: string;
     sku: string | null;
     is_active: boolean;
+    /** Físico del alcance (negocio o ubicación). */
     qty: string;
     price: string;
     sale_value: string;
     stock_min: string;
     status: 'ok' | 'low' | 'out';
+    negative_stock: boolean;
+    missing_price: boolean;
     cost?: string;
     cost_value?: string;
     potential_profit?: string;
-    margin_pct?: string;
+    margin_pct?: string | null;
+    missing_cost?: boolean;
 };
 
 export type InventoryValuationTotals = {
@@ -172,8 +201,37 @@ export type InventoryValuationTotals = {
     items_count: number;
 };
 
+export type InventoryValuationScope = {
+    type: 'business' | 'location';
+    location_id: string | null;
+    location_name: string | null;
+    active_locations_count: number;
+};
+
+export type InventoryValuationLocationTotal = {
+    location_id: string;
+    location_name: string;
+    is_primary: boolean;
+    total_sale_value: string;
+    total_cost_value: string | null;
+    total_potential_profit: string | null;
+};
+
+export type InventoryValuationAnomalies = {
+    negative_items_count: number;
+    negative_sale_value: string;
+    negative_cost_value: string | null;
+    missing_cost_items_count: number | null;
+    missing_price_items_count: number;
+    inactive_with_stock_count: number;
+};
+
 export type InventoryValuationResponse = {
+    scope: InventoryValuationScope;
     totals: InventoryValuationTotals;
+    by_location: InventoryValuationLocationTotal[];
+    anomalies: InventoryValuationAnomalies;
+    pagination: { count: number; limit: number; offset: number };
     items: InventoryValuationItem[];
 };
 
@@ -181,8 +239,13 @@ export type InventoryValuationFilters = {
     search?: string;
     status?: string;
     sort?: 'profit_desc' | 'sale_value_desc' | 'qty_desc' | 'name_asc';
-    onlyInStock?: boolean;
+    /** Oculta los productos en cero del alcance; conserva los negativos. */
+    hideZero?: boolean;
     active?: 'true' | 'false' | 'all';
+    /** Vacío = todo el negocio. */
+    locationId?: string;
+    limit?: number;
+    offset?: number;
 };
 
 export type InventorySummaryStats = {
@@ -228,6 +291,19 @@ export type CommercialSettings = {
     enable_sales_notes: boolean;
     enable_receipts: boolean;
 };
+
+/**
+ * Reglas que el servidor aplica al crear una venta. GET
+ * /api/v1/commercial/sale-rules/ las expone en lectura a quien puede vender
+ * (`create_sales`), sin el resto de la configuración comercial.
+ */
+export type SaleRules = Pick<
+    CommercialSettings,
+    | 'require_customer_for_sales'
+    | 'block_sales_if_no_open_cash_session'
+    | 'allow_sell_without_stock'
+    | 'allow_negative_price_or_discount'
+>;
 
 // Quotes (Presupuestos)
 export type QuoteStatus = 'draft' | 'sent' | 'accepted' | 'rejected' | 'expired' | 'converted';
@@ -426,12 +502,15 @@ export type BusinessBranding = {
     logo_square: string | null;
     logo_square_url: string | null;
     accent_color: string;
+    /** Slice 6D: WhatsApp público (normalizado `+<E.164>` por el backend). */
+    whatsapp_phone?: string;
     created_at: string;
     updated_at: string;
 };
 
 export type BusinessBrandingPayload = {
     accent_color?: string;
+    whatsapp_phone?: string;
 };
 
 export type DocumentType = 'invoice' | 'quote' | 'receipt' | 'credit_note' | 'debit_note' | 'delivery_note';

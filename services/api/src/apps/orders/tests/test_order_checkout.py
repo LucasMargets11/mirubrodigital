@@ -10,6 +10,7 @@ from apps.business.models import Business, BusinessPlan, CommercialSettings, Sub
 from apps.cash.models import CashSession, Payment
 from apps.catalog.models import Product
 from apps.inventory.models import ProductStock
+from apps.inventory.services import ensure_stock_record
 from apps.orders.models import Order, OrderItem
 from apps.sales.models import Sale
 
@@ -42,7 +43,9 @@ class OrderCheckoutFlowTests(APITestCase):
       price=price,
       stock_min=Decimal('2'),
     )
-    ProductStock.objects.create(business=business, product=product, quantity=stock)
+    stock_record = ensure_stock_record(business, product)
+    stock_record.quantity = stock
+    stock_record.save(update_fields=['quantity', 'updated_at'])
     return product
 
   def _create_order(self, business: Business, product: Product, *, quantity: Decimal = Decimal('1')) -> Order:
@@ -190,3 +193,31 @@ class OrderCheckoutFlowTests(APITestCase):
     )
 
     self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+
+  def test_pay_order_with_current_account_is_rejected_before_any_write(self):
+    # CAJA-1: sin venta previa; la orden se cobraría creando su venta. Con
+    # «Cuenta corriente» se rechaza antes: ni venta, ni pagos, ni stock.
+    business = self._create_business('Cuenta Corriente')
+    product = self._create_product(business)
+    order = self._create_order(business, product)
+    self._authenticate(business)
+    session = self._open_cash_session(business)
+    stock_before = ProductStock.objects.get(product=product).quantity
+
+    response = self.client.post(
+      reverse('orders:order-pay', args=[order.id]),
+      {
+        'cash_session_id': str(session.id),
+        'payments': [{'method': Payment.Method.ACCOUNT, 'amount': '150.00'}],
+      },
+      format='json',
+    )
+
+    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+    self.assertEqual(response.data['code'], 'PAYMENT_METHOD_UNAVAILABLE')
+    order.refresh_from_db()
+    self.assertIsNone(order.sale_id)
+    self.assertNotEqual(order.status, Order.Status.PAID)
+    self.assertFalse(Sale.objects.filter(business=business).exists())
+    self.assertFalse(Payment.objects.filter(business=business).exists())
+    self.assertEqual(ProductStock.objects.get(product=product).quantity, stock_before)

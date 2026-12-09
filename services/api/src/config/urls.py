@@ -7,6 +7,9 @@ from apps.accounts.employee_views import EmployeeLoginView, EmployeeChangePinVie
 from apps.menu.views import MenuQRCodeView, PublicMenuBySlugView
 from apps.resto.views import RestaurantTablesMapStateView, RestaurantTablesSnapshotView
 from common.health import health_check
+from apps.appointments.ai_usage_views import AgentAIUsageAuthorizeView, AgentAIUsageHealthView
+from apps.billing.ai_usage_summary_views import AIUsageSummaryView
+from apps.leads.receptionist_config_views import ReceptionistConfigView
 
 urlpatterns = [
   path('django-admin/', admin.site.urls),
@@ -27,11 +30,27 @@ urlpatterns = [
   path('api/v1/sales/', include('apps.sales.urls')),
   path('api/v1/reports/', include('apps.reports.urls')),
   path('api/v1/menu/', include('apps.menu.urls')),
+  # Merchant-side Mercado Pago OAuth (Slice 5A extraction from apps.menu) — mounted
+  # under the same 'menu/mercadopago/' prefix as before so existing frontend calls
+  # and the registered MP redirect URI keep working unchanged.
+  path('api/v1/menu/mercadopago/', include('apps.merchant_payments.urls')),
   path('api/v1/public/menu/<slug:slug>/', PublicMenuBySlugView.as_view(), name='public-menu'),
   path('api/v1/menu-qr/<int:business_id>/', MenuQRCodeView.as_view(), name='menu-qr'),
   path('api/v1/reviews/', include('apps.reviews.urls')),
+  path('api/v1/appointments/', include('apps.appointments.urls')),
+  path('api/internal/appointments/ai-usage/authorize/', AgentAIUsageAuthorizeView.as_view(), name='agent-ai-usage-authorize'),
+  path('api/internal/appointments/ai-usage/health/', AgentAIUsageHealthView.as_view(), name='agent-ai-usage-health'),
+  path('api/v1/notifications/', include('apps.notifications.urls')),
+  # AGENT 02B: ingesta máquina-a-máquina (HMAC).
+  path('api/v1/integrations/agent/', include('apps.leads.integration_urls')),
+  # LEADS 04A: API humana del CRM de Leads (sesión + RBAC view/manage_leads).
+  path('api/v1/leads/', include('apps.leads.urls')),
   path('api/v1/resto/', include('apps.resto.urls')),
   path('api/v1/billing/', include('apps.billing.urls')),
+  # PROD-02E3A: consumo comercial de IA del comercio (Recepcionista IA o Turnos IA), solo lectura.
+  path('api/v1/ai-usage/', AIUsageSummaryView.as_view(), name='ai-usage-summary'),
+  # PROD-03B: configuración de Recepcionista IA del comercio (owner/admin).
+  path('api/v1/receptionist-config/', ReceptionistConfigView.as_view(), name='receptionist-config'),
   path('api/v1/treasury/', include('apps.treasury.urls')),
   path('api/v1/tax-backup/', include('apps.tax_backup.urls')),
   path('api/v1/blog/', include('apps.blog.urls')),

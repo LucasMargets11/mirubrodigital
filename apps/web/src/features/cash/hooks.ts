@@ -5,18 +5,23 @@ import {
   collectPendingSales,
   createMovement,
   createPayment,
+  createRegister,
+  deactivateRegister,
   getCashSummary,
   getCurrentSession,
   getRegisters,
   listMovements,
   listPayments,
   openSession,
+  reactivateRegister,
+  renameRegister,
 } from './api';
 import type {
   CashMovementFilters,
   CashMovementPayload,
   CashPaymentFilters,
   CashPaymentPayload,
+  CashRegister,
   CloseCashSessionPayload,
   OpenCashSessionPayload,
 } from './types';
@@ -98,7 +103,9 @@ export function useCloseCashSession() {
   return useMutation({
     mutationFn: ({ sessionId, payload }: { sessionId: string; payload: CloseCashSessionPayload }) =>
       closeSession(sessionId, payload),
-    onSuccess: () => {
+    // CAJA-1: también tras un rechazo (p. ej. 409 «pendientes cambiaron»), para
+    // que la pantalla muestre las pendientes actuales antes de volver a decidir.
+    onSettled: () => {
       invalidateCashData(queryClient);
     },
   });
@@ -132,4 +139,36 @@ export function useCollectPendingSales() {
       invalidateCashData(queryClient);
     },
   });
+}
+
+/**
+ * Alta, renombrado y (des)activación de cajas (A13). Refresca cajas, sesiones
+ * (muestran el nombre) y reportes; la apertura del POS relee sus cajas al abrir
+ * el modal.
+ */
+function useRegisterMutation<TVars>(mutationFn: (vars: TVars) => Promise<CashRegister>) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: cashBaseKey });
+      queryClient.invalidateQueries({ queryKey: ['reports'] });
+    },
+  });
+}
+
+export function useCreateCashRegister() {
+  return useRegisterMutation((name: string) => createRegister(name));
+}
+
+export function useRenameCashRegister() {
+  return useRegisterMutation(({ id, name }: { id: string; name: string }) => renameRegister(id, name));
+}
+
+export function useDeactivateCashRegister() {
+  return useRegisterMutation((id: string) => deactivateRegister(id));
+}
+
+export function useReactivateCashRegister() {
+  return useRegisterMutation((id: string) => reactivateRegister(id));
 }

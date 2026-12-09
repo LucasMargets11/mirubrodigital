@@ -11,6 +11,7 @@ Routes
   POST /api/v1/pos/cash/current/close/       → close current session
   POST /api/v1/pos/cash/current/movements/   → register a cash movement
   GET  /api/v1/pos/cash/current/sales/       → list recent sales in current session
+  GET  /api/v1/pos/cash/registers/           → physical registers the employee can open
 
 Capabilities required
 ---------------------
@@ -23,7 +24,8 @@ from __future__ import annotations
 
 import logging
 
-from django.db.models import Count
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Exists, OuterRef
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -34,6 +36,7 @@ from apps.accounts.operative_permissions import resolve_pos_capabilities
 from apps.accounts.permissions import EmployeeIsAuthenticated, PinChangeNotRequired
 
 from .models import CashSession
+from .pos_serializers import PosCashRegisterOptionSerializer, authorized_pos_registers
 from .pos_serializers import (
     PosCashCloseSerializer,
     PosCashMovementCreateSerializer,
@@ -142,7 +145,19 @@ class PosCashOpenView(APIView):
             context={'employee': employee, 'business': business},
         )
         serializer.is_valid(raise_exception=True)
-        session: CashSession = serializer.save()
+        try:
+            with transaction.atomic():
+                session: CashSession = serializer.save()
+        except IntegrityError:
+            # Carrera con otra apertura de la misma caja (una sesión abierta por
+            # caja, `cash_session_unique_open_register`): mismo mensaje que la
+            # validación previa.
+            register = serializer.context.get('register')
+            name = register.name if register is not None else ''
+            return Response(
+                {'register_id': [f'La caja «{name}» ya está en uso por otra sesión abierta.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         _audit(
             action='CASH_SESSION_OPENED',
@@ -287,7 +302,7 @@ class PosCashMovementView(APIView):
     {
         "movement_type": "in" | "out",
         "category": "expense" | "withdraw" | "deposit" | "other",
-        "method": "cash" | "debit" | "credit" | "transfer" | "wallet" | "account",
+        "method": "cash" | "debit" | "credit" | "transfer" | "wallet" | "account" | "other",
         "amount": "100.00",
         "note": "Cambio de turno"
     }
@@ -416,3 +431,31 @@ class PosCashCurrentSalesView(APIView):
             'sales': PosCashSessionSaleSerializer(sales_qs, many=True).data,
             'session_id': str(session.pk),
         })
+
+
+class PosCashRegistersView(APIView):
+    """
+    GET /api/v1/pos/cash/registers/
+
+    Cajas físicas activas del negocio en las que se puede abrir sesión, con
+    `in_use` si ya tienen una sesión abierta. La apertura usa la misma lista
+    (`authorized_pos_registers`) para validar la elección.
+
+    Required capability: can_open_cash
+    """
+    authentication_classes = [EmployeeTokenAuthentication]
+    permission_classes = [EmployeeIsAuthenticated, PinChangeNotRequired]
+
+    def get(self, request) -> Response:
+        employee = request.employee
+        business = request.business
+        if not _check_capability(employee, 'can_open_cash'):
+            return Response(
+                {'detail': 'No tenés permiso para abrir caja.', 'code': 'capability_required'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        open_session = CashSession.objects.filter(
+            register_id=OuterRef('pk'), status=CashSession.Status.OPEN,
+        )
+        registers = authorized_pos_registers(business).annotate(in_use=Exists(open_session))
+        return Response({'registers': PosCashRegisterOptionSerializer(registers, many=True).data})

@@ -4,7 +4,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 
@@ -213,6 +213,7 @@ class Membership(models.Model):
     ('salon', 'Salon / Toma pedidos'),
     ('analyst', 'Analyst'),
     ('contador', 'Contador'),
+    ('professional', 'Professional'),
   ]
 
   user = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='memberships', on_delete=models.CASCADE)
@@ -265,6 +266,18 @@ class Membership(models.Model):
       models.Index(fields=['user',     'status'], name='membership_user_status_idx'),
     ]
 
+  def save(self, *args, **kwargs):
+    if not self._state.adding or self.role == 'owner' or not self.business_id:
+      return super().save(*args, **kwargs)
+
+    from apps.business.models import Business
+
+    with transaction.atomic():
+      business = Business.objects.only('parent_id').get(pk=self.business_id)
+      hq_id = business.parent_id or business.pk
+      Business.objects.select_for_update().only('pk').get(pk=hq_id)
+      return super().save(*args, **kwargs)
+
   def __str__(self) -> str:
     return f"{self.user} → {self.business} ({self.role})"
 
@@ -277,6 +290,15 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 def check_seat_limit(sender, instance, raw=False, **kwargs):
     if raw or instance.pk: 
         return
+
+    # Professional Memberships still consume user seats; only their plan eligibility differs.
+    if instance.role == 'professional':
+        from apps.appointments.services.professional_quota import professional_login_enabled
+
+        if not professional_login_enabled(instance.business):
+            raise DjangoValidationError(
+                'El acceso profesional requiere una suscripción activa de Turnos Pro o IA.'
+            )
 
     # Owner membership never consumes a seat — skip entirely.
     if instance.role == 'owner':
@@ -422,6 +444,14 @@ class AccessAuditLog(models.Model):
         # ── Admin Backoffice Phase 2 ──────────────────────────────────────
         ('ADMIN_CLIENT_VIEWED',        'Admin Client Viewed'),
         ('ADMIN_QR_REVIEWS_CONFIG_UPDATED', 'Admin QR Reviews Config Updated'),
+        # ── Recepcionista IA (PROD-03B): admin o comercio, ver details.source ──
+        ('RECEPTIONIST_CONFIG_CREATED', 'Receptionist Config Created'),
+        ('RECEPTIONIST_CONFIG_UPDATED', 'Receptionist Config Updated'),
+        # ── Autorizaciones WhatsApp (PROD-04B): solo metadatos, nunca el token ──
+        ('WHATSAPP_AUTHORIZATION_CREATED', 'WhatsApp Authorization Created'),
+        ('WHATSAPP_AUTHORIZATION_LINKED',  'WhatsApp Authorization Linked To Channel'),
+        ('WHATSAPP_AUTHORIZATION_ROTATED', 'WhatsApp Authorization Rotated'),
+        ('WHATSAPP_AUTHORIZATION_REVOKED', 'WhatsApp Authorization Revoked (local)'),
         ('ADMIN_SUBSCRIPTION_VIEWED',  'Admin Subscription Viewed'),
         ('ADMIN_SUBSCRIPTION_CANCELED', 'Admin Subscription Canceled'),
         ('ADMIN_COMPLIMENTARY_ACCESS_GRANTED', 'Admin Complimentary Access Granted'),
@@ -697,4 +727,3 @@ def _create_account_profile(sender, instance, created: bool, **kwargs):
 from apps.accounts.admin_internal_note import AdminInternalNote  # noqa: E402, F401
 from apps.accounts.admin_notification import AdminNotification    # noqa: E402, F401
 from apps.accounts.support_ticket import SupportTicket, TicketMessage  # noqa: E402, F401
-

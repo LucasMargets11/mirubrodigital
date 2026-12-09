@@ -1,0 +1,13 @@
+# PROD-13F — EQUIPO EXTERNO: copia diaria (backup.sh pull, modelo pull con
+# staging + verificación de firma). El servidor nunca escribe acá.
+# Ajustar usuario, origen ssh, destino y ancla de firma (runbook 13F §4.2).
+[Unit]
+Description=Mi Rubro Recepcionista: copia externa diaria (PROD-13F)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mirubro-backup
+ExecStart=/usr/bin/bash /opt/mirubro-backup/backup.sh pull backup-pull@servidor:/var/backups/mirubro-recepcionista /srv/mirubro-backups --signer-pub /opt/mirubro-backup/signer.pub
+TimeoutStartSec=3h

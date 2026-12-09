@@ -17,6 +17,7 @@ from apps.business.models import (
 )
 from apps.business.serializers import (
 	CommercialSettingsSerializer, 
+	SaleRulesSerializer,
 	BranchSerializer, 
 	BranchCreateSerializer,
 	BusinessBillingProfileSerializer,
@@ -70,6 +71,24 @@ class CommercialSettingsView(APIView):
 		serializer.is_valid(raise_exception=True)
 		serializer.save()
 		return Response(serializer.data)
+
+
+class SaleRulesView(APIView):
+	"""
+	GET /api/v1/commercial/sale-rules/: solo las reglas comerciales que aplica
+	la creación de la venta, para quien puede vender (`create_sales`).
+
+	No reemplaza a /commercial/settings/ (administración, con
+	`manage_commercial_settings`) ni la autoriza: solo lectura, sin otros
+	campos de la configuración. El servidor sigue validando la venta.
+	"""
+	permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission]
+	required_permission = 'create_sales'
+	http_method_names = ['get', 'head', 'options']
+
+	def get(self, request):
+		settings = CommercialSettings.objects.for_business(request.business)
+		return Response(SaleRulesSerializer(settings).data)
 
 
 class BranchViewSet(viewsets.ModelViewSet):

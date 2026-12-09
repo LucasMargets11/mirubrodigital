@@ -1,0 +1,87 @@
+# Despliegue por imágenes construidas fuera del host (infra/build-images.sh).
+#
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml ...
+#
+# Variables (en el entorno o en infra/.env):
+#   MIRUBRO_API_IMAGE  imagen de API para api, celery-worker, celery-beat y migrate
+#                      (p. ej. mirubro-api:<sha12>), cargada antes con `docker load`
+#   MIRUBRO_WEB_IMAGE  imagen web construida con los NEXT_PUBLIC_* del entorno
+#
+# Diferencias con el compose base:
+#   - Sin `build:`: nada se compila en el host y nunca se descarga (pull_policy: never).
+#   - Una sola imagen de API para api, worker y beat.
+#   - Sin bind mounts de código ni de generated/: pricing.json va dentro de la imagen.
+#     «Sin montajes» se refiere SOLO a código y generated/. El almacenamiento de datos
+#     sí se monta, en volúmenes con nombre fijo:
+#       mirubro_media        /app/media (MEDIA_ROOT) en api, celery-worker y migrate.
+#                            Facturas, tesorería, tax_backup y QR de propinas se guardan
+#                            siempre en disco (las imágenes públicas van a S3 si hay
+#                            bucket). El worker lee lo que sube la API: el volumen es
+#                            compartido. Sin él, los archivos quedan en la capa del
+#                            contenedor y se pierden al recrearlo.
+#       mirubro_beat_state   estado de Celery beat (--schedule).
+#       mirubro_redis_data   /data de Redis (el compose base deja un volumen anónimo).
+#     PostgreSQL sigue en el volumen del compose base (infra_postgres_data).
+#     Antes del primer uso hay que COPIAR los datos existentes a estos volúmenes
+#     (docs/deploy/BUILD_IMAGENES_FUERA_DEL_HOST.md, «Almacenamiento»): un volumen
+#     nuevo empieza vacío.
+#   - La API arranca solo gunicorn: un arranque o reinicio NO migra.
+#   - Las migraciones van en el servicio `migrate` (perfil «migrate», un solo uso).
+#     Cuándo y cómo se ejecuta lo define el runbook del corte, que está PENDIENTE
+#     (docs/deploy/BUILD_IMAGENES_FUERA_DEL_HOST.md): exige mantenimiento, todos los
+#     escritores detenidos (API incluida) y respaldo verificado antes de migrar.
+services:
+  api:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    command: ["gunicorn", "--bind=0.0.0.0:8000", "--workers=4", "--timeout=120", "--access-logfile=-", "--error-logfile=-", "config.wsgi:application"]
+    volumes:
+      - media:/app/media
+
+  celery-worker:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    volumes:
+      - media:/app/media
+
+  celery-beat:
+    build: !reset null
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    command: ["celery", "-A", "config", "beat", "-l", "info", "--pidfile=/tmp/celerybeat.pid", "--schedule=/app/var/beat/celerybeat-schedule"]
+    volumes:
+      - beat_state:/app/var/beat
+
+  redis:
+    volumes:
+      - redis_data:/data
+
+  web:
+    build: !reset null
+    image: ${MIRUBRO_WEB_IMAGE:?MIRUBRO_WEB_IMAGE (p. ej. mirubro-web:<sha12>)}
+    pull_policy: never
+
+  migrate:
+    image: ${MIRUBRO_API_IMAGE:?MIRUBRO_API_IMAGE (p. ej. mirubro-api:<sha12>)}
+    pull_policy: never
+    profiles: ["migrate"]
+    restart: "no"
+    # Modo «migrate» de docker-entrypoint.sh: migrate (metering apagado) + checks de base; sale.
+    command: ["migrate"]
+    env_file:
+      - ../services/api/.env
+    volumes:
+      - media:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  media:
+    name: mirubro_media
+  beat_state:
+    name: mirubro_beat_state
+  redis_data:
+    name: mirubro_redis_data

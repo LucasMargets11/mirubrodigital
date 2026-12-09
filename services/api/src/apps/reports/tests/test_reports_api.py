@@ -15,6 +15,7 @@ from apps.cash.models import CashMovement, CashRegister, CashSession, Payment
 from apps.cash.services import compute_session_totals
 from apps.catalog.models import Product
 from apps.inventory.models import ProductStock
+from apps.inventory.services import ensure_stock_record
 from apps.sales.models import Sale, SaleItem
 
 
@@ -95,7 +96,10 @@ class ReportsAPITests(APITestCase):
     return sale
 
   def _create_session(self, business: Business) -> CashSession:
-    register = CashRegister.objects.create(business=business, name='Caja Test')
+    # cash_register_unique_name_per_business: cada sesión de prueba usa su
+    # propia caja con nombre distinto dentro del negocio.
+    index = CashRegister.objects.filter(business=business).count() + 1
+    register = CashRegister.objects.create(business=business, name=f'Caja Test {index}')
     session = CashSession.objects.create(
       business=business,
       register=register,
@@ -132,7 +136,9 @@ class ReportsAPITests(APITestCase):
       cost=Decimal('40.00'),
       stock_min=stock_min,
     )
-    ProductStock.objects.create(business=target_business, product=product, quantity=stock)
+    stock_record = ensure_stock_record(target_business, product)
+    stock_record.quantity = stock
+    stock_record.save(update_fields=['quantity', 'updated_at'])
     return product
 
   def test_summary_returns_expected_fields(self):

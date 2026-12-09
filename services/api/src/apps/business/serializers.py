@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from .models import CommercialSettings, Business, BusinessBillingProfile, BusinessBranding
+from .whatsapp import normalize_whatsapp_phone
 
 
 class BranchSerializer(serializers.ModelSerializer):
@@ -40,6 +41,26 @@ class CommercialSettingsSerializer(serializers.ModelSerializer):
     if value < 0:
       raise serializers.ValidationError('El umbral debe ser mayor o igual a cero.')
     return value
+
+
+# Reglas que el servidor aplica al crear una venta (SaleCreateSerializer):
+# cliente obligatorio, caja abierta, venta sin stock y precio o descuento
+# negativo. Mismos nombres y tipos que CommercialSettingsSerializer y que el
+# bloque `commercial_settings` del snapshot POS offline.
+SALE_RULE_FIELDS = (
+  'require_customer_for_sales',
+  'block_sales_if_no_open_cash_session',
+  'allow_sell_without_stock',
+  'allow_negative_price_or_discount',
+)
+
+
+class SaleRulesSerializer(CommercialSettingsSerializer):
+  """Lectura de las reglas de venta para quien vende. Nunca escribe."""
+
+  class Meta(CommercialSettingsSerializer.Meta):
+    fields = list(SALE_RULE_FIELDS)
+    read_only_fields = list(SALE_RULE_FIELDS)
 
 
 class BusinessBillingProfileSerializer(serializers.ModelSerializer):
@@ -90,9 +111,22 @@ class BusinessBrandingSerializer(serializers.ModelSerializer):
       'logo_square',
       'logo_square_url',
       'accent_color',
+      'whatsapp_phone',
       'updated_at',
     ]
     read_only_fields = ['updated_at', 'logo_horizontal', 'logo_square']
+
+  def validate_whatsapp_phone(self, value):
+    value = (value or '').strip()
+    if not value:
+      return ''
+    business = getattr(self.instance, 'business', None)
+    digits = normalize_whatsapp_phone(value, country=getattr(business, 'country', 'AR'))
+    if digits is None:
+      raise serializers.ValidationError(
+        'Ingresá un número de WhatsApp válido, con código de área y sin 0 ni 15 (ej: +54 9 11 1234-5678).'
+      )
+    return f'+{digits}'
   
   def get_logo_horizontal_url(self, obj):
     if obj.logo_horizontal:

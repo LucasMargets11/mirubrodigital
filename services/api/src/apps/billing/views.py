@@ -1,7 +1,8 @@
+from apps.billing.services.ai_commercial_rules import AICommercialConflict
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 from rest_framework.decorators import action
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -13,6 +14,7 @@ import logging
 import uuid
 
 from apps.accounts.access import resolve_request_membership
+from apps.accounts.access import BUSINESS_COOKIE_NAME
 from apps.accounts.permissions import HasBusinessMembership, RequiresEmailVerified
 from apps.business.models import Business
 from apps.accounts.models import Membership
@@ -29,7 +31,10 @@ from .serializers import (
 )
 from .services import PricingService
 from .mp_service import MercadoPagoService
-from .canonical_pricing import get_products_catalog
+from .canonical_pricing import (
+    get_products_catalog, get_appointments_catalog, get_inactive_product_verticals,
+    is_plan_product_active,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -168,6 +173,8 @@ class BillingViewSet(viewsets.ViewSet):
     billing_enforcement_bypass = True
 
     def get_permissions(self):
+        if self.action == 'appointments_catalog':
+            return [IsAdminUser()]
         if self.action in ['modules', 'bundles', 'promotions', 'quote', 'products']:
             return [AllowAny()]
         if self.action == 'subscribe':
@@ -179,7 +186,9 @@ class BillingViewSet(viewsets.ViewSet):
     @action(detail=False, methods=['get'])
     def modules(self, request):
         vertical = request.query_params.get('vertical')
-        qs = Module.objects.filter(is_active=True)
+        qs = Module.objects.filter(is_active=True).exclude(
+            vertical__in=get_inactive_product_verticals(),
+        )
         if vertical:
             qs = qs.filter(vertical__in=[vertical, 'both'])
         serializer = ModuleSerializer(qs, many=True)
@@ -191,13 +200,20 @@ class BillingViewSet(viewsets.ViewSet):
         # checkout=true: exclude custom/contact-only plans (no fixed price).
         # Used by the onboarding funnel; public pricing pages omit this param.
         checkout = request.query_params.get('checkout', '').lower() == 'true'
-        qs = Bundle.objects.filter(is_active=True).order_by('sort_order', 'id')
+        qs = Bundle.objects.filter(is_active=True).exclude(
+            vertical__in=get_inactive_product_verticals(),
+        ).order_by('sort_order', 'id')
         if vertical:
             qs = qs.filter(vertical=vertical)
         if checkout:
             qs = qs.filter(fixed_price_monthly__isnull=False)
         serializer = BundleSerializer(qs, many=True)
         return Response(serializer.data)
+
+    @action(detail=False, methods=['get'])
+    def appointments_catalog(self, request):
+        """Internal S2 inspection only; does not publish or activate offers."""
+        return Response(get_appointments_catalog())
 
     @action(detail=False, methods=['get'])
     def products(self, request):
@@ -369,13 +385,19 @@ class StartSubscriptionView(APIView):
 
     Signup path (new users)
     -----------------------
-    Creates user + business + legacy Subscription records for backward compat,
+    Creates user + business + SubscriptionIntent (no legacy Subscription),
     then delegates to checkout_session_service for the MP plan creation.
 
     Returning user path
     -------------------
-    If the email is already registered, we look up the user's open checkout
-    session for the requested plan and return it.  No new user/business created.
+    If the email is already registered, the password must authenticate that
+    account (401 with a generic message otherwise, including accounts without
+    a usable password such as Google-only). Then the user's open checkout
+    session for the same business + plan is reused, or a new one is created.
+    No new user/business created.
+
+    Status codes: 201 when a checkout session is created, 200 when an open
+    session is reused (same checkout_session_id and init_point).
 
     Response
     --------
@@ -404,11 +426,27 @@ class StartSubscriptionView(APIView):
         if not all([email, password, business_name, plan_code]):
             return Response({'error': 'Missing required fields'}, status=400)
 
+        if not is_plan_product_active(plan_code):
+            return Response({'error': 'Product is not available for purchase'}, status=400)
+
         frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:3000')
 
         # ── Case 1: returning user with an existing open session ──────────────
         existing_user = User.objects.filter(email=email).first()
         if existing_user:
+            # The caller must prove ownership of the account before any checkout
+            # is created or reused for it. Accounts without a usable password
+            # (e.g. Google-only) never authenticate here. Same generic 401 for
+            # every failure, returned before any read of plan data or any write.
+            from django.contrib.auth import authenticate
+            authenticated = authenticate(request=request, username=email, password=password)
+            if authenticated is None or authenticated.pk != existing_user.pk:
+                logger.info(
+                    "[StartSubscriptionView] Returning user path rejected: invalid credentials user=%s",
+                    existing_user.pk,
+                )
+                return Response({'error': 'Credenciales inválidas.'}, status=401)
+
             try:
                 plan = Plan.objects.get(code=plan_code, plan_status='active')
             except Plan.DoesNotExist:
@@ -418,7 +456,7 @@ class StartSubscriptionView(APIView):
             try:
                 result = start_checkout(
                     user=existing_user,
-                    tenant=_get_first_tenant(existing_user),
+                    tenant=_get_returning_user_tenant(existing_user),
                     plan_code=plan_code,
                     frontend_url=frontend_url,
                 )
@@ -426,7 +464,9 @@ class StartSubscriptionView(APIView):
                     "[StartSubscriptionView] Returning user path user=%s plan=%s reused=%s session=%s",
                     existing_user.pk, plan_code, result.get('reused'), result.get('checkout_session_id'),
                 )
-                return Response(result, status=200)
+                # 200 when the open session for this (user, business, plan) was
+                # reused; 201 when a new checkout session was created.
+                return Response(result, status=200 if result.get('reused') else 201)
             except ValueError as e:
                 return Response({'error': str(e)}, status=400)
             except Exception as e:
@@ -449,6 +489,10 @@ class StartSubscriptionView(APIView):
             service = 'gestion'
         if service not in allowed_services:
             return Response({'error': 'Invalid service'}, status=400)
+        if service == 'reception':
+            # PROD-02B: Recepcionista IA has no public sale; a Business is never
+            # born as `reception` from the public signup.
+            return Response({'error': 'Product is not available for purchase'}, status=400)
 
         try:
             with transaction.atomic():
@@ -501,11 +545,34 @@ class StartSubscriptionView(APIView):
                 "[StartSubscriptionView] New user signup user=%s business=%s plan=%s session=%s",
                 user.pk, business.pk, plan_code, result.get('checkout_session_id'),
             )
-            return Response(result, status=201)
+            return Response(result, status=200 if result.get('reused') else 201)
 
         except Exception as e:
             logger.exception("[StartSubscriptionView] Signup failed: %s", e)
             return Response({'error': str(e)}, status=500)
+
+
+def _get_returning_user_tenant(user):
+    """
+    Business a returning user's checkout belongs to.
+
+    Users created by this signup path have no Membership until activation
+    (subscription_activator creates it), so fall back to the business created
+    by their own most recent SubscriptionIntent. Without this, a retry resolved
+    tenant=None and could not find the open session of the original signup,
+    creating a second session and a second MP plan.
+    """
+    tenant = _get_first_tenant(user)
+    if tenant is None:
+        intent = (
+            SubscriptionIntent.objects
+            .filter(user=user)
+            .select_related('tenant')
+            .order_by('-pk')
+            .first()
+        )
+        tenant = intent.tenant if intent else None
+    return tenant
 
 
 def _get_first_tenant(user):
@@ -539,8 +606,12 @@ class CheckoutSessionStatusView(APIView):
                 "amount": ...
             } | null
         }
+
+    Access: only the user who owns the session. Anonymous → 401; any other
+    user (same business, staff included) or unknown UUID → 404, so the
+    endpoint never reveals whether a session exists.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, session_id):
         from .models import BillingInvoiceEvent, MpCheckoutSession
@@ -550,7 +621,7 @@ class CheckoutSessionStatusView(APIView):
                 MpCheckoutSession.objects
                 .select_related('plan', 'tenant')
                 .prefetch_related('subscriptions')
-                .get(id=session_id)
+                .get(id=session_id, user=request.user)
             )
         except MpCheckoutSession.DoesNotExist:
             return Response({'error': 'Not found'}, status=404)
@@ -699,20 +770,317 @@ class IntentStatusView(APIView):
         except SubscriptionIntent.DoesNotExist:
              return Response({'error': 'Not found'}, status=404)
 
+def _appointments_quote_request(data):
+    return {
+        'plan_code': data.get('plan_code'),
+        'billing_cycle': data.get('billing_cycle'),
+        'usage_tier': data.get('usage_tier'),
+        'automations': data.get('automations'),
+        'automations_quantity': data.get('automations_quantity'),
+        'extra_professionals': data.get('extra_professionals', 0),
+    }
+
+
+def _appointments_public_quote_request(data):
+    from django.core.exceptions import ValidationError
+
+    allowed_fields = {
+        'plan_code',
+        'billing_cycle',
+        'usage_tier',
+        'automations',
+        'extra_professionals',
+    }
+    if not isinstance(data, dict):
+        raise ValidationError({'detail': 'Expected a JSON object.'})
+
+    unexpected_fields = set(data) - allowed_fields
+    if unexpected_fields:
+        raise ValidationError({
+            field: 'This field is not accepted.'
+            for field in sorted(unexpected_fields)
+        })
+
+    missing_fields = {'plan_code', 'billing_cycle'} - set(data)
+    if missing_fields:
+        raise ValidationError({
+            field: 'This field is required.'
+            for field in sorted(missing_fields)
+        })
+
+    for field in ('plan_code', 'billing_cycle'):
+        if not isinstance(data[field], str):
+            raise ValidationError({field: 'Must be a string.'})
+    if 'usage_tier' in data and data['usage_tier'] is not None and not isinstance(data['usage_tier'], str):
+        raise ValidationError({'usage_tier': 'Must be a string.'})
+
+    return {
+        field: data[field]
+        for field in allowed_fields
+        if field in data
+    } | {'extra_professionals': data.get('extra_professionals', 0)}
+
+
+def _appointments_owner_business(request):
+    memberships = list(
+        Membership.objects.select_related('business').filter(
+            user=request.user,
+            status=Membership.Status.ACTIVE,
+        )
+    )
+    if not memberships:
+        return None, Response({
+            'code': 'business_membership_required',
+            'detail': 'An active business membership is required.',
+        }, status=status.HTTP_403_FORBIDDEN)
+
+    business_context = (
+        request.META.get('HTTP_X_BUSINESS_ID')
+        or request.COOKIES.get(BUSINESS_COOKIE_NAME)
+    )
+    if business_context:
+        membership = next(
+            (item for item in memberships if str(item.business_id) == str(business_context)),
+            None,
+        )
+        if membership is None:
+            return None, Response({
+                'code': 'business_membership_required',
+                'detail': 'No active membership exists for the selected business.',
+            }, status=status.HTTP_403_FORBIDDEN)
+    elif len(memberships) == 1:
+        membership = memberships[0]
+    else:
+        return None, Response({
+            'code': 'business_context_ambiguous',
+            'detail': 'Select an active business context before requesting a Turnos quote.',
+        }, status=status.HTTP_403_FORBIDDEN)
+
+    if membership.role != 'owner':
+        return None, Response({
+            'code': 'owner_required',
+            'detail': 'Only a business owner can access Turnos billing.',
+        }, status=status.HTTP_403_FORBIDDEN)
+    return membership.business, None
+
+
+class AppointmentsQuoteView(APIView):
+    """Staff-only Turnos quote endpoint while the product remains unpublished."""
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        from django.core.exceptions import ValidationError
+        from .services.appointments_checkout import ManualContractRequired, quote_appointments
+
+        try:
+            quote = quote_appointments(**_appointments_quote_request(request.data))
+        except ManualContractRequired:
+            return Response({
+                'status': 'contact_sales',
+                'code': 'manual_contract_required',
+            }, status=status.HTTP_409_CONFLICT)
+        except ValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(quote)
+
+
+class PublicAppointmentsQuoteView(APIView):
+    """Owner-scoped Turnos quote using canonical server-side pricing."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from django.core.exceptions import ValidationError
+        from .services.appointments_checkout import ManualContractRequired, quote_appointments
+
+        business, error = _appointments_owner_business(request)
+        if error:
+            return error
+
+        try:
+            quote_request = _appointments_public_quote_request(request.data)
+            quote = quote_appointments(**quote_request)
+        except ManualContractRequired:
+            return Response({
+                'status': 'contact_sales',
+                'code': 'manual_contract_required',
+            }, status=status.HTTP_409_CONFLICT)
+        except ValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(quote)
+
+
+class PublicAppointmentsCheckoutView(APIView):
+    """Owner-scoped Turnos checkout; unavailable until the product is active."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from django.core.exceptions import ValidationError
+        from .services.appointments_checkout import (
+            ManualContractRequired,
+            create_appointments_checkout,
+            quote_appointments,
+        )
+
+        business, error = _appointments_owner_business(request)
+        if error:
+            return error
+
+        try:
+            quote_request = _appointments_public_quote_request(request.data)
+            quote_appointments(**quote_request)
+        except ManualContractRequired:
+            return Response({
+                'status': 'contact_sales',
+                'code': 'manual_contract_required',
+            }, status=status.HTTP_409_CONFLICT)
+        except ValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+
+        plan_code = quote_request['plan_code']
+        if not is_plan_product_active(plan_code):
+            return Response({
+                'status': 'unavailable',
+                'code': 'product_not_active',
+                'detail': 'La contratación online de Turnos todavía no está disponible.',
+            }, status=status.HTTP_409_CONFLICT)
+
+        try:
+            result = create_appointments_checkout(
+                user=request.user,
+                business=business,
+                **quote_request,
+            )
+        except ManualContractRequired:
+            return Response({
+                'status': 'contact_sales',
+                'code': 'manual_contract_required',
+            }, status=status.HTTP_409_CONFLICT)
+        except ValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        except AICommercialConflict as exc:
+            # PROD-02F5.1: Recepcionista ⟂ Turnos IA (or a running AI usage period).
+            return Response({'code': exc.code, 'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        except ValueError as exc:
+            return Response({
+                'code': 'checkout_unavailable',
+                'detail': str(exc),
+            }, status=status.HTTP_409_CONFLICT)
+        return Response(result, status=status.HTTP_200_OK if result['reused'] else status.HTTP_201_CREATED)
+
+
+class PublicAppointmentsCheckoutStatusView(APIView):
+    """Return only the authenticated owner's public Turnos checkout state."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, checkout_id):
+        from .models import AppointmentsCheckout, SubscriptionV2
+        from .canonical_pricing import is_plan_product_active
+        from .services.appointments_checkout import expire_stale_appointments_checkouts
+
+        business, error = _appointments_owner_business(request)
+        if error:
+            return error
+
+        expire_stale_appointments_checkouts(business=business)
+        checkout = AppointmentsCheckout.objects.filter(
+            business=business,
+        ).select_related('subscription_v2').filter(pk=checkout_id).first()
+        if checkout is None:
+            return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        has_active_subscription = SubscriptionV2.objects.filter(
+            business=business,
+            service_type=SubscriptionV2.ServiceType.APPOINTMENTS,
+            is_active=True,
+        ).exists()
+        return Response({
+            'checkout_id': str(checkout.pk),
+            'status': checkout.status,
+            'plan_code': checkout.plan_code,
+            'usage_tier': checkout.usage_tier,
+            'billing_cycle': checkout.billing_cycle,
+            'subscription_status': (
+                checkout.subscription_v2.status if checkout.subscription_v2_id else None
+            ),
+            'can_retry': (
+                checkout.status in (
+                    AppointmentsCheckout.Status.FAILED,
+                    AppointmentsCheckout.Status.EXPIRED,
+                )
+                and is_plan_product_active(checkout.plan_code)
+                and not has_active_subscription
+                and checkout.failure_code != 'multiple_authorized_payments'
+            ),
+            'failure_code': checkout.failure_code or None,
+        })
+
+
+class AppointmentsCheckoutView(APIView):
+    """Staff-only internal provisioning of a paid canonical Turnos checkout."""
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        from django.core.exceptions import ValidationError
+        from .services.appointments_checkout import (
+            ManualContractRequired,
+            create_appointments_checkout,
+        )
+
+        business_id = request.data.get('business_id')
+        if not business_id:
+            return Response({'detail': 'business_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            business = Business.objects.get(pk=business_id)
+        except (Business.DoesNotExist, ValueError, TypeError):
+            return Response({'detail': 'Business not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            result = create_appointments_checkout(
+                user=request.user,
+                business=business,
+                internal_provisioning=True,
+                **_appointments_quote_request(request.data),
+            )
+        except ManualContractRequired:
+            return Response({
+                'status': 'contact_sales',
+                'code': 'manual_contract_required',
+            }, status=status.HTTP_409_CONFLICT)
+        except ValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
+            return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        except AICommercialConflict as exc:
+            # PROD-02F5.1: Recepcionista ⟂ Turnos IA (or a running AI usage period).
+            return Response({'code': exc.code, 'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response(result, status=status.HTTP_200_OK if result['reused'] else status.HTTP_201_CREATED)
+
+
 class MercadoPagoWebhookView(APIView):
     """
     POST /billing/mercadopago/webhook
 
-    Phase 3 robust webhook handler.
-
     Every inbound call is persisted as a WebhookDelivery BEFORE any business
-    logic runs.  Duplicate detection uses x-request-id + payload hash.
+    logic runs. Duplicate detection uses x-request-id + payload hash.
     Signature is verified via HMAC-SHA256 (MP_WEBHOOK_SECRET env var).
 
-    Routing by topic:
-      - subscription_preapproval      → webhook_processor handles (Phase 3)
-      - subscription_authorized_payment → webhook_processor handles (Phase 3)
-      - payment                        → legacy process_payment_event (plan changes, addons, tips)
+    Slice 5B.4 — all topics (subscription_preapproval,
+    subscription_authorized_payment AND payment) go through the same
+    delivery lifecycle (apps.billing.webhook_lifecycle): one inline attempt
+    here, then automatic retries with backoff (Celery Beat
+    `billing.retry_failed_webhooks`) up to DEAD_LETTER.
+
+    HTTP semantics towards Mercado Pago:
+      - delivery could NOT be persisted          → 503 (MP retries)
+      - invalid signature                         → 400 (unchanged)
+      - duplicate                                 → 200
+      - persisted (whatever the inline attempt's
+        outcome, including a transient failure)   → 200 — MiRubro owns the retry.
 
     Activation rule (STRICT):
       Tenants are NEVER activated from:
@@ -725,227 +1093,66 @@ class MercadoPagoWebhookView(APIView):
 
     def post(self, request):
         from .webhook_processor import receive_webhook, dispatch_webhook
+        from .webhook_lifecycle import sanitize_error
         from .models import WebhookDelivery
 
-        topic     = request.data.get('type', '')
-        data_id   = str(request.data.get('data', {}).get('id', ''))
-
         # ── Step 1: Persist delivery and verify signature ─────────────────────
-        delivery, sig_valid = receive_webhook(request)
+        # Must run before any other `request.data` access on this request: DRF
+        # parses `.data` by reading the raw stream directly (without caching
+        # `.body`) the first time it's touched, so a later `.body` access
+        # (inside receive_webhook) raises RawPostDataException.
+        try:
+            delivery, sig_valid = receive_webhook(request)
+        except Exception as exc:
+            # Nothing durable exists for this notification: never ack it.
+            logger.error(
+                "[MPWebhook] delivery could not be persisted — responding 503 so MP retries: %s",
+                sanitize_error(f'{type(exc).__name__}: {exc}'),
+            )
+            return Response({'detail': 'Temporarily unavailable'}, status=503)
 
         # Respond 200 immediately for duplicates (idempotent).
         if delivery.processing_status == WebhookDelivery.ProcessingStatus.DUPLICATED:
             return Response(status=200)
 
-        # Reject bad signatures only when MP_WEBHOOK_SECRET is configured.
         if not sig_valid:
             return Response({'detail': 'Invalid signature'}, status=400)
 
         logger.info(
-            "[MPWebhook] delivery=%s topic=%s resource_id=%s x_request_id=%s",
-            delivery.id, topic, delivery.resource_id, delivery.x_request_id,
+            "[MPWebhook] delivery=%s topic=%s resource_id=%s flow=%s x_request_id=%s",
+            delivery.id, delivery.topic, delivery.resource_id, delivery.flow or '-',
+            delivery.x_request_id,
         )
 
-        # ── Step 2: Phase 3 topics (subscription_preapproval / authorized_payment)
-        if topic in ('subscription_preapproval', 'subscription_authorized_payment'):
-            dispatch_webhook(delivery)
-            # Also write legacy BillingEvent for backward compat.
-            self._write_legacy_billing_event(request, data_id, topic)
-            return Response(status=200)
-
-        # ── Step 3: Legacy topics (payment / tips / addon payments) ───────────
-        # These still go through the legacy handlers, which also create BillingEvent.
-        _be = self._write_legacy_billing_event(request, data_id, topic)
-
-        if topic == 'payment':
-            self.process_payment_event(data_id, billing_event=_be)
-        else:
-            delivery.processing_status = WebhookDelivery.ProcessingStatus.IGNORED
-            delivery.processed_at = timezone.now()
-            delivery.save(update_fields=['processing_status', 'processed_at'])
-            logger.info("[MPWebhook] Unhandled topic=%s delivery=%s", topic, delivery.id)
-
+        # ── Step 2: one inline processing attempt ─────────────────────────────
+        # Never raises; a transient failure leaves the delivery FAILED with a
+        # next_retry_at, so acknowledging with 200 is correct.
+        dispatch_webhook(delivery)
         return Response(status=200)
 
-    # ── Legacy helpers (kept for payment / tip / addon flows) ─────────────────
+    # ── Backward-compatible wrappers (logic lives in payment_webhook.py) ──────
 
-    def _write_legacy_billing_event(self, request, data_id, topic):
-        """Write the legacy BillingEvent + PaymentEvent for backward compat."""
-        event_id = request.headers.get('x-request-id') or data_id
-        if not event_id:
-            return None
+    def process_payment_event(self, payment_id, billing_event=None, query_params=None):
+        """Direct (non-lifecycle) entry kept for existing callers/tests."""
+        from .payment_webhook import process_payment_event
+        from .webhook_lifecycle import WebhookTransientError, sanitize_error
 
-        # Legacy PaymentEvent.
-        if not PaymentEvent.objects.filter(event_id=str(event_id)).exists():
-            try:
-                PaymentEvent.objects.create(
-                    provider='mercadopago',
-                    event_id=str(event_id),
-                    resource_id=str(data_id) if data_id else '',
-                    payload_json=request.data,
-                )
-            except Exception:
-                pass
-
-        # Phase 2A BillingEvent.
-        _event_type = (
-            BillingEvent.EventType.PREAPPROVAL_UPDATED
-            if topic == 'subscription_preapproval'
-            else BillingEvent.EventType.UNKNOWN
-        )
+        query_params = query_params or {}
         try:
-            _be, _ = BillingEvent.objects.get_or_create(
-                provider_event_id=str(event_id),
-                defaults={
-                    'provider': BillingEvent.Provider.MERCADOPAGO,
-                    'event_type': _event_type,
-                    'payload': request.data,
-                    'status': BillingEvent.ProcessingStatus.RECEIVED,
-                    'received_at': timezone.now(),
-                },
+            return process_payment_event(
+                payment_id, flow=query_params.get('flow'), ref=query_params.get('ref'),
+                billing_event=billing_event,
             )
-            return _be
-        except Exception as exc:
-            logger.warning("[MPWebhook] BillingEvent persist failed: %s", exc)
+        except WebhookTransientError as exc:
+            logger.warning(
+                "[MPWebhook] payment_id=%s transient failure (%s): %s",
+                payment_id, exc.category, sanitize_error(exc),
+            )
             return None
-
-    def process_payment_event(self, payment_id, billing_event=None):
-        """Process one-time payments (for subscription changes and addon purchases)."""
-        if not payment_id:
-            return
-
-        from apps.billing.models import PendingSubscriptionChange
-        from apps.billing.services.commercial.apply import apply_subscription_change, apply_addon_activation
-        from apps.billing.reviews_views import apply_reviews_plan_upgrade
-
-        mp_service = MercadoPagoService()
-
-        try:
-            payment_data = mp_service.get_payment(payment_id)
-            if not payment_data:
-                return
-
-            external_reference = payment_data.get('external_reference')
-            payment_status = payment_data.get('status')
-
-            if not external_reference:
-                return
-
-            is_subscription_change = external_reference.startswith('subscription_change_')
-            is_addon_purchase       = external_reference.startswith('addon_purchase_')
-            is_reviews_upgrade      = external_reference.startswith('reviews_upgrade_')
-            is_tip                  = external_reference.startswith('TIP-')
-
-            if is_tip:
-                self.process_tip_payment(external_reference, payment_status, payment_id)
-                return
-
-            if not (is_subscription_change or is_addon_purchase or is_reviews_upgrade):
-                return
-
-            pending_change_id = external_reference.split('_')[-1]
-            try:
-                pending_change = PendingSubscriptionChange.objects.get(id=pending_change_id)
-            except PendingSubscriptionChange.DoesNotExist:
-                logger.warning("[MPWebhook] PendingSubscriptionChange %s not found", pending_change_id)
-                return
-
-            pending_change.mp_payment_id = str(payment_id)
-
-            if payment_status == 'approved':
-                # Idempotency: skip if this upgrade was already completed.
-                # MercadoPago can deliver the same webhook notification more than once.
-                if is_reviews_upgrade and pending_change.status == 'completed':
-                    logger.info(
-                        "[MPWebhook] Skipping already-completed reviews_upgrade %s",
-                        pending_change.id,
-                    )
-                    return
-                pending_change.status = 'processing'
-                pending_change.save()
-                try:
-                    if is_addon_purchase:
-                        addon_codes = [k for k, v in pending_change.config_snapshot.items() if v is True]
-                        if addon_codes:
-                            apply_addon_activation(
-                                business=pending_change.business,
-                                addon_code=addon_codes[0],
-                            )
-                        else:
-                            raise ValueError("No addon code found in config_snapshot")
-                    elif is_reviews_upgrade:
-                        apply_reviews_plan_upgrade(
-                            business=pending_change.business,
-                            target_plan_code=pending_change.target_plan_code,
-                        )
-                    else:
-                        apply_subscription_change(
-                            business=pending_change.business,
-                            target_plan_code=pending_change.target_plan_code,
-                            billing_cycle=pending_change.billing_cycle,
-                            config=pending_change.config_snapshot,
-                        )
-                    pending_change.status = 'completed'
-                    pending_change.applied_at = timezone.now()
-                    pending_change.save()
-                    try:
-                        biz = pending_change.business
-                        svc = 'qr_reviews' if is_reviews_upgrade else biz.default_service
-                        v2 = _resolve_subscriptionv2(biz, svc)
-                        _create_payment_attempt(v2, billing_event, payment_data, payment_id)
-                        if v2:
-                            _update_billing_event(billing_event, sub_v2=v2,
-                                                  new_status=BillingEvent.ProcessingStatus.PROCESSED)
-                    except Exception as exc:
-                        logger.warning("[process_payment_event] PaymentAttempt update failed: %s", exc)
-                except Exception as e:
-                    pending_change.status = 'failed'
-                    pending_change.save()
-                    _update_billing_event(billing_event, new_status=BillingEvent.ProcessingStatus.ERROR,
-                                          error_message=str(e))
-                    logger.error("[MPWebhook] Error applying change %s: %s", pending_change_id, e)
-
-            elif payment_status in ['rejected', 'cancelled']:
-                pending_change.status = 'failed'
-                pending_change.save()
-                try:
-                    biz = pending_change.business
-                    v2 = _resolve_subscriptionv2(biz, biz.default_service)
-                    _create_payment_attempt(v2, billing_event, payment_data, payment_id)
-                    _update_billing_event(billing_event, sub_v2=v2,
-                                          new_status=BillingEvent.ProcessingStatus.PROCESSED)
-                except Exception as exc:
-                    logger.warning("[process_payment_event] PaymentAttempt (rejected) failed: %s", exc)
-            else:
-                pending_change.save()
-
-        except Exception as e:
-            logger.error("[MPWebhook] Error processing payment event %s: %s", payment_id, e)
 
     def process_tip_payment(self, external_reference: str, payment_status: str, payment_id):
-        """Idempotently update a TipTransaction from an MP payment webhook."""
-        from apps.menu.models import TipTransaction
-        try:
-            tip = TipTransaction.objects.get(external_reference=external_reference)
-        except TipTransaction.DoesNotExist:
-            logger.warning("[TipWebhook] TipTransaction not found for ref %s", external_reference)
-            return
-
-        status_map = {
-            'approved': 'approved', 'authorized': 'approved',
-            'rejected': 'rejected', 'cancelled': 'cancelled',
-            'pending': 'pending',   'in_process': 'pending',
-        }
-        new_status = status_map.get(payment_status, tip.status)
-        update_fields = ['updated_at']
-        if tip.status != new_status:
-            tip.status = new_status
-            update_fields.append('status')
-        if payment_id and not tip.mp_payment_id:
-            tip.mp_payment_id = str(payment_id)
-            update_fields.append('mp_payment_id')
-        tip.save(update_fields=update_fields)
-        logger.info("[TipWebhook] %s → %s (mp_payment_id=%s)", external_reference, new_status, payment_id)
+        from .payment_webhook import process_tip_payment
+        process_tip_payment(external_reference, payment_status, payment_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1172,4 +1379,3 @@ def _resolve_business_for_request(request) -> 'Business | None':
         .first()
     )
     return first.business if first else None
-

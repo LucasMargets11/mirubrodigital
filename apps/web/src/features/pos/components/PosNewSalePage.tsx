@@ -64,6 +64,18 @@ import {
   OFFLINE_PAYMENT_LABELS,
 } from '@/features/pos/offline/offline-sale-build';
 import type { OfflinePaymentMethodCode } from '@/features/pos/offline/offline-sales-types';
+import {
+  addQuantities,
+  canDecreaseQuantity,
+  canIncreaseQuantity,
+  cartSubtotalCents,
+  centsToApi,
+  centsToMoney,
+  formatPosQuantity,
+  moneyToCents,
+  percentOfCents,
+  quantityToApi,
+} from '@/features/pos/pos-quantity';
 
 type SaleFlowMode = 'quick-sale' | 'kitchen-order';
 
@@ -90,6 +102,11 @@ export function PosNewSalePage() {
   // of the online catalog. Confirmed sales are queued locally (PR-OFF-04).
   const offlineCatalog = usePosOfflineCatalog();
   const isOffline = offlineCatalog.isOffline;
+  // Bloque A: configuración «vender sin stock» del snapshot offline. Online,
+  // ProductCatalogPanel prefiere la que informa el catálogo del POS; offline
+  // se usa esta. Ver posCanAddProduct. El servidor decide igual bajo lock.
+  const allowSellWithoutStock =
+    offlineCatalog.snapshot?.commercial_settings?.allow_sell_without_stock ?? null;
 
   // Safe return to the terminal (PR-OFF-09, refined in PR-OFF-11). We always
   // use an SPA `router.replace('/pos/terminal')`: the terminal route is
@@ -110,6 +127,18 @@ export function PosNewSalePage() {
   // ── Cart state ────────────────────────────────────────────────────────────
 
   const [cart, setCart] = useState<CartItem[]>([]);
+  /** Renglones con una edición de cantidad sin confirmar (bloquean el cobro). */
+  const [editingRows, setEditingRows] = useState<ReadonlySet<string>>(() => new Set());
+  const hasPendingQtyEdit = editingRows.size > 0;
+  const handleRowEditingChange = useCallback((productId: string, editing: boolean) => {
+    setEditingRows((prev) => {
+      if (prev.has(productId) === editing) return prev;
+      const next = new Set(prev);
+      if (editing) next.add(productId);
+      else next.delete(productId);
+      return next;
+    });
+  }, []);
   const [saleMode, setSaleMode] = useState<SaleFlowMode>('quick-sale');
 
   // ── Customer state ────────────────────────────────────────────────────────
@@ -151,27 +180,31 @@ export function PosNewSalePage() {
 
   // ── Derived values ────────────────────────────────────────────────────────
 
-  const subtotal = useMemo(
-    () => cart.reduce((sum, item) => sum + parseFloat(item.product.price) * item.quantity, 0),
-    [cart],
-  );
+  // Venta fraccionada: importes en centavos con la regla del servidor (renglón a 0,01
+  // ROUND_HALF_UP, subtotal = suma de renglones). Así el total mostrado, el
+  // pago enviado y el total que calcula el servidor coinciden también con
+  // cantidades fraccionadas y precios con centavos.
+  const subtotalCents = useMemo(() => cartSubtotalCents(cart), [cart]);
+  const subtotal = centsToMoney(subtotalCents);
 
   const itemCount = useMemo(
-    () => cart.reduce((sum, item) => sum + item.quantity, 0),
+    () => cart.reduce((sum, item) => addQuantities(sum, item.quantity), 0),
     [cart],
   );
 
-  const discountAmount = useMemo(() => {
+  const discountCents = useMemo(() => {
     if (!discountEnabled || !discountValue) return 0;
     const v = parseFloat(discountValue);
     if (isNaN(v) || v <= 0) return 0;
     if (discountType === 'percent') {
-      return Math.min(subtotal * (v / 100), subtotal);
+      return Math.min(percentOfCents(subtotalCents, v), subtotalCents);
     }
-    return Math.min(v, subtotal);
-  }, [discountEnabled, discountType, discountValue, subtotal]);
+    return Math.min(moneyToCents(v), subtotalCents);
+  }, [discountEnabled, discountType, discountValue, subtotalCents]);
+  const discountAmount = centsToMoney(discountCents);
 
-  const total = useMemo(() => Math.max(0, subtotal - discountAmount), [subtotal, discountAmount]);
+  const totalCents = Math.max(0, subtotalCents - discountCents);
+  const total = centsToMoney(totalCents);
   const isQuickSaleEnabled = operationSettings.pos_quick_sale_enabled;
   const isKitchenOrderEnabled = operationSettings.kitchen_enabled && operationSettings.counter_orders_enabled;
   // PR-OFF-08: "Pedido con cocina" is never available offline. The offline MVP
@@ -213,7 +246,8 @@ export function PosNewSalePage() {
   }, [availableModes, operationSettings.default_pos_mode, preferredMode, saleMode]);
 
   const effectiveDiscountAmount = saleMode === 'quick-sale' ? discountAmount : 0;
-  const effectiveTotal = saleMode === 'quick-sale' ? total : subtotal;
+  const effectiveTotalCents = saleMode === 'quick-sale' ? totalCents : subtotalCents;
+  const effectiveTotal = centsToMoney(effectiveTotalCents);
 
   // Keep the single auto-amount payment line in sync with the sale total.
   // Triggers on every total change; only writes if there is exactly one line
@@ -224,11 +258,11 @@ export function PosNewSalePage() {
       if (prev.length !== 1) return prev;
       const line = prev[0]!;
       if (!line.isAutoAmount) return prev;
-      const next = effectiveTotal > 0 ? effectiveTotal.toFixed(2) : '';
+      const next = effectiveTotalCents > 0 ? centsToApi(effectiveTotalCents) : '';
       if (line.amount === next) return prev;
       return [{ ...line, amount: next }];
     });
-  }, [effectiveTotal, saleMode]);
+  }, [effectiveTotalCents, saleMode]);
 
   const cashReceivedNum = parseFloat(cashReceived);
   const hasCashLine = paymentLines.some((l) => l.method === 'efectivo');
@@ -258,13 +292,15 @@ export function PosNewSalePage() {
 
   // ── Payment lines validation ──────────────────────────────────────────────
 
-  const totalPaid = paymentLines.reduce((sum, l) => sum + (parseFloat(l.amount) || 0), 0);
-  const paymentsExact = Math.abs(effectiveTotal - totalPaid) < 0.01 && effectiveTotal > 0;
+  const totalPaidCents = paymentLines.reduce((sum, l) => sum + moneyToCents(parseFloat(l.amount) || 0), 0);
+  const paymentsExact = totalPaidCents === effectiveTotalCents && effectiveTotalCents > 0;
 
   // ── Confirm button disabled state ─────────────────────────────────────────
 
   const confirmDisabled = useMemo(() => {
     if (cart.length === 0) return true;
+    // Venta fraccionada: una cantidad en edición (válida o no) no se cobra hasta confirmarla.
+    if (hasPendingQtyEdit) return true;
     if (!hasOperationModeAvailable) return true;
     if (effectiveTotal <= 0) return true;
     if (saleMode === 'kitchen-order') {
@@ -281,6 +317,7 @@ export function PosNewSalePage() {
     return false;
   }, [
     cart,
+    hasPendingQtyEdit,
     effectiveTotal,
     saleMode,
     customerType,
@@ -325,7 +362,8 @@ export function PosNewSalePage() {
   // PR-OFF-07: block offline confirmation on snapshot expiry / pending-limit too.
   const offlineBlockReason = isOffline ? offlineGuard.blockReason : null;
   const offlineConfirmDisabled =
-    isOffline && (!offlineValidation.ok || isCapturingOffline || offlineBlockReason !== null);
+    isOffline &&
+    (hasPendingQtyEdit || !offlineValidation.ok || isCapturingOffline || offlineBlockReason !== null);
 
   const isPending =
     saleMode === 'quick-sale'
@@ -349,6 +387,7 @@ export function PosNewSalePage() {
 
   function resetDraftState() {
     setCart([]);
+    setEditingRows(new Set());
     setCustomerType('consumer');
     setCustomer(null);
     setDiscountEnabled(false);
@@ -408,17 +447,16 @@ export function PosNewSalePage() {
       const existing = prev.find((i) => i.product.id === product.id);
       const next = existing
         ? prev.map((i) =>
-            i.product.id === product.id ? { ...i, quantity: i.quantity + 1 } : i,
+            i.product.id === product.id && canIncreaseQuantity(i.quantity)
+              ? { ...i, quantity: addQuantities(i.quantity, 1) }
+              : i,
           )
         : [...prev, { product, quantity: 1 }];
 
       const newQty = next.find((i) => i.product.id === product.id)?.quantity ?? 1;
-      const newTotal = next.reduce(
-        (sum, item) => sum + parseFloat(item.product.price) * item.quantity,
-        0,
-      );
+      const newTotal = centsToMoney(cartSubtotalCents(next));
       setAnnouncement(
-        `${product.name} agregado. Cantidad: ${newQty}. Total: ${formatCurrency(String(newTotal))}`,
+        `${product.name} agregado. Cantidad: ${formatPosQuantity(newQty)}. Total: ${formatCurrency(newTotal)}`,
       );
       return next;
     });
@@ -436,17 +474,17 @@ export function PosNewSalePage() {
     });
   }, []);
 
+  // Venta fraccionada: «+»/«−» mueven de a 1 conservando la fracción (1,5 → 2,5 / 0,5).
+  // «−» nunca deja 0 ni negativo ni quita el renglón (eso es solo con ✕).
   const changeQty = useCallback((productId: string, delta: number) => {
-    setCart((prev) => {
-      const updated = prev
-        .map((i) =>
-          i.product.id === productId
-            ? { ...i, quantity: Math.max(0, i.quantity + delta) }
-            : i,
-        )
-        .filter((i) => i.quantity > 0);
-      return updated;
-    });
+    setCart((prev) =>
+      prev.map((i) => {
+        if (i.product.id !== productId) return i;
+        if (delta < 0 && !canDecreaseQuantity(i.quantity)) return i;
+        if (delta > 0 && !canIncreaseQuantity(i.quantity)) return i;
+        return { ...i, quantity: addQuantities(i.quantity, delta) };
+      }),
+    );
   }, []);
 
   const setQty = useCallback((productId: string, qty: number) => {
@@ -605,15 +643,16 @@ export function PosNewSalePage() {
       const result = await createSaleMutation.mutateAsync({
         items: cart.map((item) => ({
           product_id: item.product.id,
-          quantity: item.quantity,
+          // Texto exacto ("1.5"): la misma cantidad que se ve y que descuenta el stock.
+          quantity: quantityToApi(item.quantity),
         })),
         payments: paymentLines.map((line) => ({
           method: toApiPaymentLineMethod(line.method),
-          amount: parseFloat(line.amount).toFixed(2),
+          amount: centsToApi(moneyToCents(parseFloat(line.amount))),
           reference: line.reference || undefined,
         })),
         customer_id: customerType === 'registered' ? (customer?.id ?? null) : null,
-        discount: discountAmount > 0 ? discountAmount : undefined,
+        discount: discountCents > 0 ? centsToApi(discountCents) : undefined,
         notes:
           paymentLines.some((l) => l.method === 'mercadopago')
             ? 'Mercado Pago'
@@ -721,6 +760,7 @@ export function PosNewSalePage() {
               searchQuery={searchQuery}
               selectedCategoryId={activeCategoryId}
               onCategorySelect={handleCategorySelect}
+              allowSellWithoutStock={allowSellWithoutStock}
             />
           ) : (
             <ProductCatalogPanel
@@ -729,6 +769,7 @@ export function PosNewSalePage() {
               searchQuery={searchQuery}
               selectedCategoryId={activeCategoryId}
               onCategorySelect={handleCategorySelect}
+              allowSellWithoutStock={allowSellWithoutStock}
             />
           )}
 
@@ -741,7 +782,7 @@ export function PosNewSalePage() {
               Productos en la venta
               {itemCount > 0 && (
                 <span className="ml-2 rounded-full bg-slate-200 px-2 py-0.5 text-slate-600">
-                  {itemCount}
+                  {formatPosQuantity(itemCount)}
                 </span>
               )}
             </h2>
@@ -750,6 +791,7 @@ export function PosNewSalePage() {
               onChangeQty={changeQty}
               onSetQty={setQty}
               onRemove={removeFromCart}
+              onEditingChange={handleRowEditingChange}
               subtotal={subtotal}
               itemCount={itemCount}
               disabled={isPending}
@@ -1012,7 +1054,9 @@ export function PosNewSalePage() {
                     : 'Enviando…'
               }
               helperText={
-                isOffline
+                hasPendingQtyEdit
+                  ? 'Confirmá la cantidad con Enter (o corregila) antes de cobrar.'
+                  : isOffline
                   ? offlineHelperText
                   : saleMode === 'kitchen-order'
                     ? 'Este pedido no registra pago ni descuenta stock en esta etapa.'

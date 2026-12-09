@@ -99,6 +99,11 @@ def activate_subscription_from_invoice(
     )
 
     with transaction.atomic():
+        # PROD-02F5.1: lock order Business → SubscriptionV2, shared with every
+        # commercial write path (grants, checkout, lifecycle).
+        from apps.business.models import Business
+
+        Business.objects.select_for_update().get(pk=subscription.business_id)
         # Re-fetch with an exclusive row lock so concurrent webhook deliveries
         # for the same subscription are serialised here.  The pre-flight
         # checks above are an optimistic fast-path; this is the authoritative
@@ -130,6 +135,22 @@ def activate_subscription_from_invoice(
             )
             return False
 
+        # PROD-02F5.1: never activate an AI source that breaks the commercial
+        # AI rule, whatever path brought the payment (webhook, reconciliation,
+        # Turnos finalization). Usage continuity only gates a FIRST
+        # activation; recoveries of the same subscription are not re-checked
+        # for usage. The payment records stay untouched for manual review.
+        block = ai_activation_block(subscription, invoice_event=invoice_event)
+        if block is not None:
+            logger.error(
+                "[activator] AI activation blocked code=%s subscription=%s business=%s "
+                "conflicting_subscription=%s invoice_event=%s provider_authorized_payment_id=%s",
+                block.code, subscription.pk, subscription.business_id,
+                block.conflicting_subscription_id, invoice_event.pk,
+                invoice_event.provider_authorized_payment_id,
+            )
+            return False
+
         prev_sub_status = subscription.status
         prev_is_active  = subscription.is_active
 
@@ -137,8 +158,17 @@ def activate_subscription_from_invoice(
         subscription.status    = SubscriptionV2.Status.ACTIVE
         subscription.is_active = True
         subscription.current_period_start = invoice_event.paid_at or timezone.now()
+        if (
+            subscription.service_type == SubscriptionV2.ServiceType.APPOINTMENTS
+            and subscription.billing_cycle in ('monthly', 'yearly')
+        ):
+            from .services.appointments_checkout import appointments_period_end
+
+            subscription.current_period_end = appointments_period_end(
+                subscription.current_period_start, subscription.billing_cycle,
+            )
         subscription.save(update_fields=[
-            'status', 'is_active', 'current_period_start', 'updated_at',
+            'status', 'is_active', 'current_period_start', 'current_period_end', 'updated_at',
         ])
 
         # ── 2. Activate the tenant Business ──────────────────────────────────
@@ -169,6 +199,22 @@ def activate_subscription_from_invoice(
     return True
 
 
+def ai_activation_block(subscription: SubscriptionV2, *, invoice_event=None, lock: bool = True):
+    """The AI commercial conflict that blocks activating *subscription*, or None."""
+    from .services.ai_commercial_rules import find_ai_commercial_conflict
+
+    paid_at = getattr(invoice_event, 'paid_at', None) or timezone.now()
+    return find_ai_commercial_conflict(
+        business_id=subscription.business_id,
+        service_type=subscription.service_type,
+        plan_code=subscription.plan_code,
+        starts_at=paid_at,
+        exclude_subscription_id=subscription.pk,
+        check_usage=subscription.status == SubscriptionV2.Status.CHECKOUT_PENDING,
+        lock=lock,
+    )
+
+
 def record_failed_payment(
     *,
     invoice_event: BillingInvoiceEvent,
@@ -193,9 +239,17 @@ def record_failed_payment(
 
     if subscription.status == SubscriptionV2.Status.ACTIVE:
         # Renewal failure — downgrade to past_due.
-        subscription.status     = SubscriptionV2.Status.PAST_DUE
-        subscription.retry_count = (subscription.retry_count or 0) + 1
-        subscription.save(update_fields=['status', 'retry_count', 'updated_at'])
+        if subscription.service_type == SubscriptionV2.ServiceType.APPOINTMENTS:
+            from .services.appointments_lifecycle import record_appointments_payment_failure
+
+            transitioned = record_appointments_payment_failure(subscription=subscription)
+            subscription.refresh_from_db()
+            if not transitioned:
+                return
+        else:
+            subscription.status     = SubscriptionV2.Status.PAST_DUE
+            subscription.retry_count = (subscription.retry_count or 0) + 1
+            subscription.save(update_fields=['status', 'retry_count', 'updated_at'])
 
         # Mirror on Business so frontend routing stays consistent.
         _set_tenant_past_due(subscription)

@@ -20,6 +20,7 @@ coverage.xml
 *.log
 .git
 .gitignore
+.env
 .pytest_cache/
 .mypy_cache/
 .DS_Store
@@ -32,3 +33,17 @@ staticfiles/
 *.swp
 *.swo
 *~
+
+# Residuos de subidas antiguas y estado local de Celery beat (no son código)
+/business/
+/celerybeat-schedule
+
+# Configuración local y sus respaldos: nunca entran en la imagen, en ningún nivel del contexto.
+# (Las imágenes de 4c7ebfe traían /app/.env y respaldos .env.backup* por construirse desde el
+# árbol de trabajo.) Sin excepciones: el build no usa .env.example.
+**/.env
+**/.env.*
+**/.env-*
+**/.env~
+**/*.env
+**/*.env.*

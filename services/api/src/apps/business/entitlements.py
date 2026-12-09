@@ -12,6 +12,22 @@ from typing import Set
 logger = logging.getLogger(__name__)
 
 POS_OFFLINE_CONTINGENCY_ENTITLEMENT = 'gestion.restaurant_pos_offline_contingency'
+# Leads del agente de WhatsApp (AGENT 02A). Registrado pero NO otorgado por
+# ningún plan ni add-on: la asignación comercial (add-on/complimentary) queda
+# pendiente. Gateará el panel de Leads; la ingesta del agente no se gatea por
+# entitlement (canal activo + estado del Business).
+APPOINTMENTS_LEADS_ENTITLEMENT = 'appointments.leads'
+APPOINTMENTS_AUTOMATIONS_ENTITLEMENT = 'appointments.automations'
+# Recepcionista IA (PROD-02B): servicio propio `reception`, independiente de
+# Turnos. Sus entitlements se resuelven siempre desde su propia suscripción
+# (prefijo `reception.` → service_type `reception`).
+RECEPTION_LEADS_ENTITLEMENT = 'reception.leads'
+RECEPTION_AI_ENTITLEMENT = 'reception.ai'
+RECEPTION_CUSTOMERS_ENTITLEMENT = 'reception.customers'
+
+# Servicios cuyos entitlements se resuelven contra su propia suscripción aunque
+# el Business tenga otro servicio principal.
+SERVICE_SCOPED_ENTITLEMENT_PREFIXES = frozenset({'appointments', 'gestion', 'reception'})
 
 
 # Entitlements por plan — 4 planes oficiales + aliases legacy
@@ -132,6 +148,39 @@ PLAN_ENTITLEMENTS['qr_reviews_pro'] = {
 }
 
 
+# Turnos — `appointments_base` conserva los entitlements legacy. Los planes
+# canónicos separan el core, Pro e IA sin conceder módulos de Gestión.
+PLAN_ENTITLEMENTS['appointments_base'] = {
+    'appointments.customers',
+    APPOINTMENTS_LEADS_ENTITLEMENT,
+}
+PLAN_ENTITLEMENTS['appointments'] = {
+    'appointments.customers',
+}
+PLAN_ENTITLEMENTS['appointments_pro'] = {
+    'appointments.customers',
+}
+PLAN_ENTITLEMENTS['appointments_ai'] = {
+    'appointments.customers',
+    APPOINTMENTS_LEADS_ENTITLEMENT,
+    APPOINTMENTS_AUTOMATIONS_ENTITLEMENT,
+}
+
+# Recepcionista IA (PROD-02B). Sin Gestión ni agenda: Leads, IA y Clientes core.
+PLAN_ENTITLEMENTS['reception'] = {
+    RECEPTION_LEADS_ENTITLEMENT,
+    RECEPTION_AI_ENTITLEMENT,
+    RECEPTION_CUSTOMERS_ENTITLEMENT,
+}
+
+# Clientes core (`customers.Customer`) es una entidad compartida: alcanza con
+# CUALQUIERA de estos entitlements (Gestión con módulo Clientes, Turnos o,
+# desde PROD-02D, Recepcionista IA). Las secciones comerciales (ventas,
+# presupuestos) siguen exigiendo `gestion.customers` y las de agenda Turnos
+# operativo + `view_appointments`: este entitlement no habilita ninguna de ellas.
+CUSTOMER_CORE_ENTITLEMENTS = ('gestion.customers', 'appointments.customers', RECEPTION_CUSTOMERS_ENTITLEMENT)
+
+
 # Entitlements agregados por add-ons
 ADDON_ENTITLEMENTS = {
     'invoices_module': {'gestion.invoices'},
@@ -160,6 +209,11 @@ ENTITLEMENT_UPGRADE_HINTS = {
     'gestion.restaurant_pos_offline_contingency': 'BUSINESS',
     'gestion.print_signage': 'PRO',
     'qr_reviews.print_posters': 'Reseñas PRO',
+    APPOINTMENTS_LEADS_ENTITLEMENT: 'Turnos IA',
+    APPOINTMENTS_AUTOMATIONS_ENTITLEMENT: 'Automatizaciones o Turnos IA',
+    RECEPTION_LEADS_ENTITLEMENT: 'Recepcionista IA',
+    RECEPTION_AI_ENTITLEMENT: 'Recepcionista IA',
+    RECEPTION_CUSTOMERS_ENTITLEMENT: 'Recepcionista IA',
 }
 
 
@@ -184,6 +238,8 @@ def get_effective_entitlements(subscription) -> Set[str]:
         Set de códigos de entitlements efectivos
     """
     entitlements = get_plan_entitlements(subscription.plan)
+    if subscription.plan in ('appointments', 'appointments_pro', 'appointments_ai'):
+        return entitlements
     
     # Agregar entitlements de add-ons activos
     try:
@@ -217,10 +273,19 @@ def has_entitlement(business, entitlement_code: str) -> bool:
         True si el business tiene el entitlement activo, False en caso contrario
     """
     try:
+        if entitlement_code == APPOINTMENTS_AUTOMATIONS_ENTITLEMENT:
+            from apps.billing.services.appointments import can_use_appointments_automations
+
+            return can_use_appointments_automations(business)
+
         from apps.billing.runtime import resolve_subscription
         from apps.billing.enforcement import get_enforcement_decision
 
-        resolved = resolve_subscription(business)
+        service_type = entitlement_code.partition('.')[0]
+        if service_type in SERVICE_SCOPED_ENTITLEMENT_PREFIXES:
+            resolved = resolve_subscription(business, service_type=service_type)
+        else:
+            resolved = resolve_subscription(business)
         decision = get_enforcement_decision(resolved)
 
         if not decision.access_allowed:
@@ -256,6 +321,11 @@ def has_pos_offline_contingency_access(business) -> bool:
     enabled under the existing V2/legacy subscription resolution flow.
     """
     return has_entitlement(business, POS_OFFLINE_CONTINGENCY_ENTITLEMENT)
+
+
+def has_appointments_leads_access(business) -> bool:
+    """Domain helper para el futuro gating del panel de Leads (AGENT 02A)."""
+    return has_entitlement(business, APPOINTMENTS_LEADS_ENTITLEMENT)
 
 
 def get_upgrade_hint(entitlement_code: str) -> str:

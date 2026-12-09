@@ -29,13 +29,17 @@ services:
     build:
       context: ../services/api
       target: runtime
+      # generated/pricing.json is baked into the image (see services/api/Dockerfile).
+      additional_contexts:
+        generated: ../generated
     container_name: mirubro-api
     restart: unless-stopped
-    command: sh -c "python manage.py migrate && exec gunicorn --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile - --error-logfile - config.wsgi:application"
+    # Migrations go through docker-entrypoint.sh (metering-safe migrate + post-checks).
+    # For coordinated cutovers run `docker compose run --rm --no-deps api migrate` first;
+    # this start-time migrate is then a no-op.
+    command: sh -c "sh docker-entrypoint.sh migrate && exec gunicorn --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile - --error-logfile - config.wsgi:application"
     env_file:
       - ../services/api/.env
-    volumes:
-      - ../generated:/app/generated:ro
     ports:
       - '127.0.0.1:8000:8000'
     depends_on:
@@ -80,13 +84,14 @@ services:
     build:
       context: ../services/api
       target: runtime
+      # generated/pricing.json is baked into the image (see services/api/Dockerfile).
+      additional_contexts:
+        generated: ../generated
     container_name: mirubro-celery-worker
     restart: unless-stopped
     command: celery -A config worker -l info -Q celery --concurrency=2
     env_file:
       - ../services/api/.env
-    volumes:
-      - ../generated:/app/generated:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -97,13 +102,14 @@ services:
     build:
       context: ../services/api
       target: runtime
+      # generated/pricing.json is baked into the image (see services/api/Dockerfile).
+      additional_contexts:
+        generated: ../generated
     container_name: mirubro-celery-beat
     restart: unless-stopped
     command: celery -A config beat -l info --pidfile=/tmp/celerybeat.pid
     env_file:
       - ../services/api/.env
-    volumes:
-      - ../generated:/app/generated:ro
     depends_on:
       postgres:
         condition: service_healthy

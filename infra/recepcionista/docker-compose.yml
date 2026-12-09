@@ -1,0 +1,232 @@
+# PROD-13B — Recepcionista (bot NestJS) junto a Mi Rubro, en el mismo host.
+#
+# Proyecto compose propio ("mirubro-recepcionista"), separado del de Mi Rubro
+# (infra/docker-compose.yml): su ciclo de despliegue (stop-first, una sola
+# réplica) no toca a Mi Rubro, y Mi Rubro sigue arrancando aunque este
+# proyecto no exista. Desplegar SIEMPRE con deploy.sh (runbook:
+# docs/deploy/PROD13B_INTEGRACION_RECEPCIONISTA.md).
+#
+#   recepcionista-postgres  instancia PostgreSQL propia (ver runbook §2)
+#   recepcionista-migrate   prisma migrate deploy, una ejecución, sale 0
+#   recepcionista           el bot (única instancia, BOT_ENABLED=false)
+#   recepcionista-tls       terminador TLS interno (CA privada, sin puertos)
+#   recepcionista-egress    única salida a Internet: Meta y OpenAI por SNI (13D)
+#
+# Ningún servicio publica puertos hacia afuera. Única excepción (PROD-13C):
+# recepcionista-tls publica el webhook de Meta en 127.0.0.1:8480 para el nginx
+# del host (runbook docs/deploy/PROD13C_WEBHOOK_PUBLICO_RECEPCIONISTA.md).
+#
+# Variables (export o --env-file, nunca versionadas con valores reales):
+#   RECEPCIONISTA_TAG       sha12 de ops/prod-image/build.sh (obligatoria)
+#   MIRUBRO_NETWORK         red compose de Mi Rubro (default infra_default)
+#   MIRUBRO_API_HOST_HEADER Host con el que el TLS interno llama a la API de
+#                           Mi Rubro; debe estar en DJANGO_ALLOWED_HOSTS
+#   RECEPCIONISTA_BOT_ENABLED  default false (no cambiar en este slice)
+#   RECEPCIONISTA_WEBHOOK_PORT puerto de loopback del webhook (default 8480)
+name: mirubro-recepcionista
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: '5' }
+
+services:
+  recepcionista-postgres:
+    # Misma familia de imagen que el PostgreSQL de Mi Rubro, fijada por
+    # versión y digest
+    image: postgres:16.15-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+    container_name: mirubro-recepcionista-postgres
+    restart: unless-stopped
+    env_file: [./recepcionista-postgres.env]
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=30
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - password_encryption=scram-sha-256
+    volumes:
+      - recepcionista_postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    shm_size: 128m
+    stop_grace_period: 60s
+    networks: [recepcionista-db]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: '0.50', memory: 256M }
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: '5' }
+
+  recepcionista-migrate:
+    image: agenterecep-migrate:${RECEPCIONISTA_TAG:?RECEPCIONISTA_TAG (sha12 de build.sh)}
+    pull_policy: never
+    restart: 'no'
+    env_file: [./recepcionista.env]
+    environment:
+      NODE_ENV: production
+    tmpfs: [/tmp]
+    networks: [recepcionista-db]
+    depends_on:
+      recepcionista-postgres: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+    <<: *hardening
+
+  recepcionista:
+    image: agenterecep:${RECEPCIONISTA_TAG:?RECEPCIONISTA_TAG (sha12 de build.sh)}
+    pull_policy: never
+    # Nombre fijo = una sola instancia: Docker rechaza un segundo contenedor con
+    # este nombre y compose rechaza --scale > 1 (el debouncer y los
+    # temporizadores viven en memoria: dos réplicas responderían dos veces)
+    container_name: mirubro-recepcionista
+    labels:
+      com.mirubro.recepcionista.role: bot
+    restart: unless-stopped
+    env_file: [./recepcionista.env]
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      BOT_ENABLED: ${RECEPCIONISTA_BOT_ENABLED:-false}
+      # La CA interna (solo el certificado público) para llamar a Mi Rubro por
+      # https; la validación TLS sigue siendo estricta
+      NODE_EXTRA_CA_CERTS: /etc/mirubro-internal-ca/ca.crt
+    volumes:
+      - ./tls/ca.crt:/etc/mirubro-internal-ca/ca.crt:ro
+    tmpfs: [/tmp]
+    # SIGTERM → drenaje (SHUTDOWN_TIMEOUT_MS ≤ 30 s) → exit 0; el margen evita SIGKILL
+    stop_signal: SIGTERM
+    stop_grace_period: 40s
+    # PROD-13D: ninguna red con salida. Meta y OpenAI solo por el egress
+    networks:
+      recepcionista-db: {}
+      recepcionista-link: {}
+      recepcionista-egress-gw: {}
+    depends_on:
+      recepcionista-postgres: { condition: service_healthy }
+      recepcionista-migrate: { condition: service_completed_successfully }
+      recepcionista-tls: { condition: service_healthy }
+      recepcionista-egress: { condition: service_healthy }
+    deploy:
+      replicas: 1
+      resources:
+        limits: { cpus: '1.0', memory: 512M, pids: 256 }
+    <<: *hardening
+
+  recepcionista-tls:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: mirubro-recepcionista-tls
+    # Sin root: corre con el uid/gid dueño de tls/*.key (modo 600, quien corrió
+    # gen-internal-tls.sh); 8443 no necesita privilegios
+    user: '${RECEPCIONISTA_TLS_UID:-1000}:${RECEPCIONISTA_TLS_GID:-1000}'
+    restart: unless-stopped
+    environment:
+      MIRUBRO_API_HOST_HEADER: ${MIRUBRO_API_HOST_HEADER:?Host de la API de Mi Rubro (DJANGO_ALLOWED_HOSTS)}
+      MIRUBRO_API_UPSTREAM: ${MIRUBRO_API_UPSTREAM:-api:8000}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./tls/recepcionista.crt:/etc/caddy/tls/recepcionista.crt:ro
+      - ./tls/recepcionista.key:/etc/caddy/tls/recepcionista.key:ro
+      - ./tls/mirubro-api.crt:/etc/caddy/tls/mirubro-api.crt:ro
+      - ./tls/mirubro-api.key:/etc/caddy/tls/mirubro-api.key:ro
+    # /data: Caddy guarda ahí instance.uuid, last_clean.json y locks/ (limpieza
+    # de su almacenamiento TLS; sin ACME no hay certificados). Debe ser del
+    # mismo uid/gid con que corre (si no: «mkdir /data/caddy: permission
+    # denied»), solo para él (0700) y chico. /config no se escribe
+    # (persist_config off)
+    tmpfs:
+      - /data:uid=${RECEPCIONISTA_TLS_UID:-1000},gid=${RECEPCIONISTA_TLS_GID:-1000},mode=0700,size=1m
+      - /config
+    # PROD-13C: solo el webhook de Meta, solo en loopback (host_ip fijo, no
+    # configurable): lo alcanza el nginx del host, nunca Internet ni la LAN.
+    # Docker publica a través de la red "mirubro" (las internas no permiten)
+    ports:
+      - target: 8480
+        host_ip: 127.0.0.1
+        published: '${RECEPCIONISTA_WEBHOOK_PORT:-8480}'
+        protocol: tcp
+    networks:
+      recepcionista-link:
+        aliases: [mirubro-api.mirubro.internal]
+      mirubro:
+        aliases: [recepcionista.mirubro.internal]
+    healthcheck:
+      test: ['CMD', 'nc', '-z', '127.0.0.1', '8443']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 64M }
+    <<: *hardening
+
+  recepcionista-egress:
+    # PROD-13D: única salida a Internet del proyecto. Passthrough TCP por SNI
+    # (mecanismo de PROD-10E4B): solo graph.facebook.com y api.openai.com,
+    # sin terminar TLS (no tiene claves ni ve el contenido). Cualquier otro
+    # nombre o conexión sin SNI se corta. Ver egress/nginx.conf
+    image: nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    container_name: mirubro-recepcionista-egress
+    restart: unless-stopped
+    user: '101:101'
+    # Sin los scripts de /docker-entrypoint.d (escriben conf.d; aquí solo stream)
+    entrypoint: ['nginx', '-g', 'daemon off;']
+    volumes:
+      - ./egress/nginx.conf:/etc/nginx/nginx.conf:ro
+    tmpfs: [/tmp, /var/cache/nginx]
+    networks:
+      # El bot resuelve estos nombres a este contenedor
+      recepcionista-egress-gw:
+        aliases: [graph.facebook.com, api.openai.com]
+      recepcionista-egress: {}
+    healthcheck:
+      test: ['CMD-SHELL', 'kill -0 "$$(cat /tmp/nginx.pid)"']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 32M, pids: 32 }
+    <<: *hardening
+
+networks:
+  # Bot ↔ su PostgreSQL. Sin salida a Internet ni acceso desde Mi Rubro
+  recepcionista-db:
+    internal: true
+  # Bot ↔ TLS interno. Subred fija: el Caddyfile la usa para separar los dos
+  # sentidos de la integración
+  recepcionista-link:
+    internal: true
+    ipam:
+      config: [{ subnet: 172.31.213.0/28 }]
+  # PROD-13D: bot ↔ egress. Sin salida: el bot no tiene ninguna red con
+  # Internet; graph.facebook.com / api.openai.com son alias del egress aquí
+  recepcionista-egress-gw:
+    internal: true
+  # Salida a Internet: SOLO el contenedor egress
+  recepcionista-egress: {}
+  # Red existente de Mi Rubro: solo el TLS interno se une (el bot no)
+  mirubro:
+    name: ${MIRUBRO_NETWORK:-infra_default}
+    external: true
+
+volumes:
+  recepcionista_postgres_data:
+    name: mirubro-recepcionista_postgres_data

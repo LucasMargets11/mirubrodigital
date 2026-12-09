@@ -39,6 +39,7 @@ from apps.business.models import CommercialSettings
 from apps.cash.models import CashSession
 from apps.catalog.models import Product, ProductCategory
 from apps.inventory.models import ProductStock
+from apps.inventory.services import pos_location_stock_builder
 from apps.resto.models import RestaurantOperationSettings
 
 logger = logging.getLogger(__name__)
@@ -51,13 +52,17 @@ BOOTSTRAP_VERSION = 1
 # refuse to keep operating offline. Hardcoded for the MVP.
 OFFLINE_EXPIRES_IN_HOURS = 24
 
-# Static POS payment methods. Mirrors sales.Sale.PaymentMethod choices. The
-# system has no per-business configurable payment-method model yet, so this is
-# the canonical list compatible with the current POS sale endpoint.
+# Static POS payment methods for offline sales. Bloque TJ: the codes are the
+# canonical `cash.Payment.Method` values accepted by the `payments` lines of
+# POST /api/v1/pos/sales/ (they used to mirror Sale.PaymentMethod, whose `card`
+# is not a valid payment line and made every offline card sale fail with 400).
+# No per-business configurable payment-method model exists yet. Billetera and
+# cuenta corriente are intentionally not offered offline.
 POS_PAYMENT_METHODS = [
     {'code': 'cash', 'label': 'Efectivo'},
     {'code': 'transfer', 'label': 'Transferencia'},
-    {'code': 'card', 'label': 'Tarjeta'},
+    {'code': 'debit', 'label': 'Débito'},
+    {'code': 'credit', 'label': 'Crédito'},
     {'code': 'other', 'label': 'Otro'},
 ]
 
@@ -67,6 +72,15 @@ def _decimal_str(value: Decimal | int | float | None) -> str:
     if value is None:
         return '0'
     return str(value)
+
+
+def _sellable_str(stock: tuple | None) -> str:
+    """max(físico − reservado, 0) con el formato de _decimal_str."""
+    if stock is None:
+        return _decimal_str(None)
+    quantity, reserved = stock
+    available = Decimal(quantity or 0) - Decimal(reserved or 0)
+    return _decimal_str(available if available > 0 else Decimal('0.00'))
 
 
 class PosOfflineBootstrapView(APIView):
@@ -213,12 +227,25 @@ class PosOfflineBootstrapView(APIView):
 
     def _products_block(self, business) -> list[dict]:
         # Single stock query → {product_id: quantity} to avoid N+1.
+        # current_stock conserva el físico; available_stock (bloque A) es lo
+        # vendible = max(físico − reservado, 0). Es solo una guía para el
+        # dispositivo: la venta sincronizada se valida en el servidor contra
+        # el saldo bloqueado, no contra este snapshot.
         stock_map = {
-            row['product_id']: row['quantity']
+            row['product_id']: (row['quantity'], row['reserved_quantity'])
             for row in ProductStock.objects
-            .filter(business=business)
-            .values('product_id', 'quantity')
+            .filter(
+                business=business,
+                product__business=business,
+                location__business=business,
+                location__is_primary=True,
+                location__is_active=True,
+            )
+            .values('product_id', 'quantity', 'reserved_quantity')
         }
+
+        # Bloque F: físico en las otras ubicaciones activas (None = una sola).
+        location_stock = pos_location_stock_builder(business)
 
         products = (
             Product.objects
@@ -238,7 +265,9 @@ class PosOfflineBootstrapView(APIView):
                 'category_id': str(row['category_id']) if row['category_id'] else None,
                 'price': _decimal_str(row['price']),
                 'stock_min': _decimal_str(row['stock_min']),
-                'current_stock': _decimal_str(stock_map.get(row['id'])),
+                'current_stock': _decimal_str(stock_map.get(row['id'], (None, None))[0]),
+                'available_stock': _sellable_str(stock_map.get(row['id'])),
+                'location_stock': location_stock(row['id']) if location_stock else None,
                 'is_active': row['is_active'],
             }
             for row in products

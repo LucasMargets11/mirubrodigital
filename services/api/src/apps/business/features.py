@@ -40,7 +40,24 @@ FEATURE_KEYS: Iterable[str] = (
   # QR de Reseñas — standalone product flags
   'qr_reviews_core',   # Core access flag for QR de Reseñas standalone product
   'print_signage',      # Carteles y Etiquetas imprimibles (PRO only)
+  # Turnos — standalone product flag
+  'appointments_core',  # Core access flag for Turnos standalone product
+  'appointments_automations',
+  'leads',              # Bandeja de Leads (derivado de `appointments.leads`, ver ENTITLEMENT_FEATURE_FLAGS)
+  # Recepcionista IA — standalone product flag (PROD-02B)
+  'reception_core',
+  # Leads capability + effective Turnos access (PROD-02C, computed in context)
+  'agenda_integration',
 )
+
+# Flags de UI que NO se declaran por plan: se derivan del entitlement del plan
+# (`entitlements.PLAN_ENTITLEMENTS` sigue siendo la única fuente de verdad) y
+# solo lo exponen en la sesión (`/me` → `features`) para el gating de
+# navegación/páginas. El backend sigue exigiendo `HasEntitlement`.
+ENTITLEMENT_FEATURE_FLAGS: Dict[str, str] = {
+  'appointments_automations': 'appointments.automations',
+  'leads': 'appointments.leads',  # LEADS 05A
+}
 
 PLAN_FEATURES: Dict[str, Iterable[str]] = {
   # 4 planes oficiales Gestión Comercial
@@ -156,6 +173,28 @@ PLAN_FEATURES: Dict[str, Iterable[str]] = {
     'qr_reviews_core',
     'print_signage',      # Carteles imprimibles — PRO only
   ),
+  # ── Turnos standalone ────────────────────────────────────────────────────
+  'appointments_base': (
+    'appointments_core',   # Main product access flag
+    'customers',           # Clientes core compartido (Turnos CUSTOMER 02); sin ventas/presupuestos
+  ),
+  'appointments': (
+    'appointments_core',
+    'customers',
+  ),
+  'appointments_pro': (
+    'appointments_core',
+    'customers',
+  ),
+  'appointments_ai': (
+    'appointments_core',
+    'customers',
+  ),
+  # ── Recepcionista IA standalone (PROD-02B) ──────────────────────────────
+  # Only the product flag: Leads/Clientes UI gating arrives with PROD-02C.
+  'reception': (
+    'reception_core',
+  ),
 }
 
 
@@ -169,6 +208,10 @@ def feature_flags_for_plan(plan: str) -> Dict[str, bool]:
     flags[key] = True
   for key in PLAN_FEATURES[normalized_plan]:
     flags[key] = True
+  from apps.business.entitlements import get_plan_entitlements
+  plan_entitlements = get_plan_entitlements(normalized_plan)
+  for key, entitlement in ENTITLEMENT_FEATURE_FLAGS.items():
+    flags[key] = entitlement in plan_entitlements
   return flags
 
 
@@ -182,6 +225,10 @@ def feature_flags_for_subscription(subscription) -> Dict[str, bool]:
   
   plan = subscription.plan
   flags = feature_flags_for_plan(plan)
+  if plan in ('appointments_base', 'appointments', 'appointments_pro', 'appointments_ai'):
+    from apps.billing.services.appointments import can_use_appointments_automations
+
+    flags['appointments_automations'] = can_use_appointments_automations(subscription.business)
   
   # Gestión Comercial PRO: habilitar multi_branch si tiene addon de sucursales extras
   if plan == 'pro' and subscription.effective_max_branches > 1:
@@ -223,11 +270,46 @@ def feature_flags_for_v2_subscription(sub_v2, business) -> Dict[str, bool]:
   Legacy is used only as a bridge, not as a primary source.
   """
   import logging as _logging
-  from apps.billing.runtime import _extract_plan_tier
+  from apps.billing.runtime import _extract_plan_tier, is_appointments_plan_code
 
   _logger = _logging.getLogger(__name__)
+  if (
+    sub_v2.service_type == 'appointments'
+    and not is_appointments_plan_code(sub_v2.plan_code)
+  ):
+    return {key: key in BASE_ALWAYS_ON for key in FEATURE_KEYS}
+
+  from apps.billing.runtime import RECEPTION_SERVICE, is_reception_plan_code
+  if sub_v2.service_type == RECEPTION_SERVICE or is_reception_plan_code(sub_v2.plan_code):
+    # Never fall through to feature_flags_for_plan(): an unknown plan there
+    # normalizes to Gestión Starter.
+    from django.core.exceptions import ValidationError
+    from apps.billing.reception_plans import resolve_reception_subscription_config
+    try:
+      config = resolve_reception_subscription_config(sub_v2)
+    except ValidationError as exc:
+      _logger.error("Invalid Recepcionista configuration subscription_v2=%s: %s", sub_v2.pk, exc)
+      return {key: key in BASE_ALWAYS_ON for key in FEATURE_KEYS}
+    return feature_flags_for_plan(config.plan_code)
+
   plan_tier = _extract_plan_tier(sub_v2.plan_code)
   flags = feature_flags_for_plan(plan_tier)
+
+  from apps.billing.appointments_plans import PLAN_CODES
+  if plan_tier in PLAN_CODES:
+    from django.core.exceptions import ValidationError
+    from apps.billing.services.appointments import get_appointments_subscription_entitlements
+    try:
+      entitlements = get_appointments_subscription_entitlements(sub_v2)
+    except ValidationError as exc:
+      _logger.error("Invalid Turnos configuration subscription_v2=%s: %s", sub_v2.pk, exc)
+      return {key: key in BASE_ALWAYS_ON for key in FEATURE_KEYS}
+    for key, entitlement in ENTITLEMENT_FEATURE_FLAGS.items():
+      flags[key] = entitlement in entitlements
+    from apps.billing.services.appointments import can_use_appointments_automations
+
+    flags['appointments_automations'] = can_use_appointments_automations(business)
+    return flags
 
   # Bridge: enrich from legacy subscription addons when available
   try:

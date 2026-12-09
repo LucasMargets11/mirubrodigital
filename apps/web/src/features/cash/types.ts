@@ -4,6 +4,8 @@ export type CashRegister = {
   id: string;
   name: string;
   is_active: boolean;
+  /** Solo en GET /cash/registers/ (A13): tiene una sesión abierta. */
+  in_use?: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -18,8 +20,12 @@ export type CashSessionTotals = {
   payments_total: string;
   payments_by_method: Record<string, string>;
   cash_payments_total: string;
+  // Todos los movimientos manuales, cualquier medio (registro).
   movements_in_total: string;
   movements_out_total: string;
+  // Parte en efectivo: la única que entra en cash_expected_total.
+  movements_cash_in_total: string;
+  movements_cash_out_total: string;
   cash_expected_total: string;
   sales_count: number;
   pending_sales_count: number;
@@ -57,9 +63,12 @@ export type CloseCashSessionPayload = {
   closing_cash_counted: number;
   note?: string;
   collect_pending_sales?: boolean;
+  /** CAJA-1: obligatorios con `collect_pending_sales`; lo que el usuario confirmó recibir. */
+  confirmed_pending_count?: number;
+  confirmed_pending_total?: string;
 };
 
-export type CashPaymentMethod = 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account';
+export type CashPaymentMethod = 'cash' | 'debit' | 'credit' | 'transfer' | 'wallet' | 'account' | 'other';
 
 export type CashPayment = {
   id: string;
@@ -79,6 +88,8 @@ export type CashPaymentPayload = {
   method: CashPaymentMethod;
   amount: number;
   reference?: string;
+  /** T2b: clave de idempotencia por cobro; un reintento devuelve el mismo pago. */
+  client_payment_id?: string;
 };
 
 export type CashPaymentFilters = {

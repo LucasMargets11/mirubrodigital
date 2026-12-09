@@ -504,4 +504,306 @@ describe('NuevoClienteForm', () => {
     expect(cancelLink).toHaveAttribute('href', '/admin/clientes');
     expect(provisionMock).not.toHaveBeenCalled();
   });
+
+  describe('Turnos IA (usage tiers)', () => {
+    const TURNOS_OPTIONS = {
+      services: [
+        {
+          value: 'appointments',
+          label: 'Turnos',
+          plans: [
+            { code: 'appointments', name: 'Turnos' },
+            {
+              code: 'appointments_ai',
+              name: 'Turnos IA Recepcionista',
+              usage_tiers: [
+                { code: 'ai_300', name: 'IA 300' },
+                { code: 'ai_1500', name: 'IA 1.500' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    async function fillTurnos(planCode: string) {
+      fireEvent.change(screen.getByLabelText('Nombre del negocio'), { target: { value: 'Clínica Piloto' } });
+      fireEvent.change(screen.getByLabelText('Slug'), { target: { value: 'clinica-piloto' } });
+      fireEvent.change(screen.getByLabelText('Email del owner'), { target: { value: 'owner@clinica.test' } });
+      fireEvent.change(screen.getByLabelText('Servicio'), { target: { value: 'appointments' } });
+      await waitFor(() => expect(screen.getByLabelText('Plan')).not.toBeDisabled());
+      fireEvent.change(screen.getByLabelText('Plan'), { target: { value: planCode } });
+      fireEvent.change(screen.getByLabelText('Inicio de la bonificación'), { target: { value: '2026-11-17' } });
+      fireEvent.change(screen.getByLabelText('Fin de la bonificación'), { target: { value: '2027-05-17' } });
+      fireEvent.change(screen.getByLabelText('Motivo de la bonificación'), { target: { value: 'Piloto Turnos IA' } });
+    }
+
+    it('shows the usage tier select only for a plan with tiers, and requires it', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: TURNOS_OPTIONS });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillTurnos('appointments');
+      expect(screen.queryByLabelText('Nivel de uso')).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('Plan'), { target: { value: 'appointments_ai' } });
+      const tierSelect = screen.getByLabelText('Nivel de uso');
+      expect(within(tierSelect).getByText('IA 300')).toBeInTheDocument();
+      expect(within(tierSelect).queryByText(/business|custom/i)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      expect(await screen.findByText('Seleccioná el nivel de uso.')).toBeInTheDocument();
+      expect(provisionMock).not.toHaveBeenCalled();
+    });
+
+    it('sends usage_tier with Turnos IA and omits it for Turnos', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: TURNOS_OPTIONS });
+      provisionMock.mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillTurnos('appointments_ai');
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'ai_300' } });
+
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(1));
+      expect(provisionMock.mock.calls[0][0]).toMatchObject({
+        service_type: 'appointments', plan_code: 'appointments_ai', usage_tier: 'ai_300',
+      });
+    });
+
+    it('clears the tier when switching to a plan without tiers (Turnos)', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: TURNOS_OPTIONS });
+      provisionMock.mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillTurnos('appointments_ai');
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'ai_300' } });
+      fireEvent.change(screen.getByLabelText('Plan'), { target: { value: 'appointments' } });
+
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(1));
+      expect(provisionMock.mock.calls[0][0]).not.toHaveProperty('usage_tier');
+    });
+  });
+
+  describe('Recepcionista Custom (PROD-02F3)', () => {
+    const RECEPTION_OPTIONS = {
+      services: [
+        {
+          value: 'reception',
+          label: 'Recepcionista IA',
+          plans: [
+            {
+              code: 'reception',
+              name: 'Recepcionista IA',
+              usage_tiers: [
+                { code: 'reception_300', name: 'Recepcionista 300' },
+                { code: 'reception_custom', name: 'Recepcionista Business', custom_allowance: { min: 1, max: 1000000 } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const CUSTOM_LABEL = 'Cupo personalizado (conversaciones por mes)';
+
+    async function fillReception(tier: string) {
+      fireEvent.change(screen.getByLabelText('Nombre del negocio'), { target: { value: 'Clínica Custom' } });
+      fireEvent.change(screen.getByLabelText('Slug'), { target: { value: 'clinica-custom' } });
+      fireEvent.change(screen.getByLabelText('Email del owner'), { target: { value: 'owner@clinica.test' } });
+      fireEvent.change(screen.getByLabelText('Servicio'), { target: { value: 'reception' } });
+      await waitFor(() => expect(screen.getByLabelText('Plan')).not.toBeDisabled());
+      fireEvent.change(screen.getByLabelText('Plan'), { target: { value: 'reception' } });
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: tier } });
+      fireEvent.change(screen.getByLabelText('Inicio de la bonificación'), { target: { value: '2026-11-26' } });
+      fireEvent.change(screen.getByLabelText('Fin de la bonificación'), { target: { value: '2027-05-26' } });
+      fireEvent.change(screen.getByLabelText('Motivo de la bonificación'), { target: { value: 'Acuerdo Custom' } });
+    }
+
+    it('shows the custom allowance only for the custom tier and sends it as a number', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: RECEPTION_OPTIONS });
+      provisionMock.mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillReception('reception_300');
+      expect(screen.queryByLabelText(CUSTOM_LABEL)).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'reception_custom' } });
+      fireEvent.change(screen.getByLabelText(CUSTOM_LABEL), { target: { value: '750' } });
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(1));
+      expect(provisionMock.mock.calls[0][0]).toMatchObject({
+        service_type: 'reception', plan_code: 'reception', usage_tier: 'reception_custom',
+        custom_included_sessions: 750,
+      });
+    });
+
+    it('requires a valid integer allowance and never submits without it', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: RECEPTION_OPTIONS });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillReception('reception_custom');
+      for (const value of ['', '0', '1.5', '1000001']) {
+        fireEvent.change(screen.getByLabelText(CUSTOM_LABEL), { target: { value } });
+        fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+        expect(await screen.findByText(/Ingresá un número entero entre 1 y/)).toBeInTheDocument();
+      }
+      expect(provisionMock).not.toHaveBeenCalled();
+    });
+
+    it('clears the allowance when the tier changes and omits it for fixed tiers', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: RECEPTION_OPTIONS });
+      provisionMock.mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillReception('reception_custom');
+      fireEvent.change(screen.getByLabelText(CUSTOM_LABEL), { target: { value: '750' } });
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'reception_300' } });
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'reception_custom' } });
+      expect((screen.getByLabelText(CUSTOM_LABEL) as HTMLInputElement).value).toBe('');
+
+      fireEvent.change(screen.getByLabelText('Nivel de uso'), { target: { value: 'reception_300' } });
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(1));
+      expect(provisionMock.mock.calls[0][0]).not.toHaveProperty('custom_included_sessions');
+    });
+
+    it('shows a backend allowance error on the custom field', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: RECEPTION_OPTIONS });
+      provisionMock.mockResolvedValueOnce({
+        status: 'domain_error',
+        httpStatus: 400,
+        error: {
+          code: 'invalid_custom_included_sessions',
+          detail: 'El cupo personalizado no es válido para el nivel de uso elegido.',
+          field: 'custom_included_sessions',
+        },
+      } as any);
+      await renderForm();
+      await screen.findByLabelText('Servicio');
+      await fillReception('reception_custom');
+      fireEvent.change(screen.getByLabelText(CUSTOM_LABEL), { target: { value: '750' } });
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      expect(await screen.findByText('El cupo personalizado no es válido para el nivel de uso elegido.')).toBeInTheDocument();
+    });
+  });
+  describe('Existing owner confirmation (PROD-02F4)', () => {
+    const PROMPT = {
+      status: 'domain_error' as const,
+      httpStatus: 409,
+      error: {
+        code: 'existing_owner_requires_confirmation',
+        detail: 'Ya existe una cuenta con ese email.',
+        field: 'owner_email',
+        confirmation: { token: 'tok-1', owner_email: 'owner@empresa.com', expires_in_seconds: 900 },
+      },
+    };
+    const CONFIRM_LABEL = /asociar cuenta existente y crear cliente/i;
+
+    it('asks for an explicit confirmation instead of a field error and creates nothing by itself', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock.mockResolvedValueOnce(PROMPT);
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+
+      const panel = await screen.findByRole('group', { name: 'Ya existe una cuenta con este email' });
+      expect(within(panel).getByText('owner@empresa.com')).toBeInTheDocument();
+      expect(within(panel).getByText(/conserva su contraseña, su perfil y sus accesos actuales/i)).toBeInTheDocument();
+      expect(screen.queryByText('Ya existe una cuenta con ese email.')).not.toBeInTheDocument();
+      expect(provisionMock).toHaveBeenCalledTimes(1);
+      expect(provisionMock.mock.calls[0][0]).not.toHaveProperty('attach_existing_owner');
+      expect(provisionMock.mock.calls[0][0]).not.toHaveProperty('owner_confirmation_token');
+    });
+
+    it('resubmits the same data with attach_existing_owner and the bound token on confirm', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock
+        .mockResolvedValueOnce(PROMPT)
+        .mockResolvedValueOnce({ status: 'ok', data: { ...SUCCESS_RESULT, owner: { id: 1, email: 'owner@empresa.com', created: false } } });
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM_LABEL }));
+
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(2));
+      const [first, second] = provisionMock.mock.calls.map((call) => call[0]);
+      expect(second).toEqual({ ...first, attach_existing_owner: true, owner_confirmation_token: 'tok-1' });
+      expect(await screen.findByRole('heading', { name: 'Cliente creado correctamente' })).toBeInTheDocument();
+      expect(screen.getByText(/se asoció una cuenta existente/i)).toBeInTheDocument();
+    });
+
+    it('drops the confirmation as soon as the email changes', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock.mockResolvedValueOnce(PROMPT).mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await screen.findByRole('button', { name: CONFIRM_LABEL });
+
+      fireEvent.change(screen.getByLabelText('Email del owner'), { target: { value: 'otro@empresa.com' } });
+      expect(screen.queryByRole('button', { name: CONFIRM_LABEL })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(2));
+      expect(provisionMock.mock.calls[1][0].owner_email).toBe('otro@empresa.com');
+      expect(provisionMock.mock.calls[1][0]).not.toHaveProperty('attach_existing_owner');
+      expect(provisionMock.mock.calls[1][0]).not.toHaveProperty('owner_confirmation_token');
+    });
+
+    it('"Usar otro email" dismisses the prompt and focuses the email field', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock.mockResolvedValueOnce(PROMPT);
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      fireEvent.click(await screen.findByRole('button', { name: /usar otro email/i }));
+
+      expect(screen.queryByRole('button', { name: CONFIRM_LABEL })).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Email del owner')).toHaveFocus();
+    });
+
+    it('asks again with the renewed token when the identified account changed', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock
+        .mockResolvedValueOnce(PROMPT)
+        .mockResolvedValueOnce({
+          ...PROMPT,
+          error: {
+            ...PROMPT.error,
+            code: 'existing_owner_confirmation_invalid',
+            confirmation: { ...PROMPT.error.confirmation, token: 'tok-2' },
+          },
+        })
+        .mockResolvedValueOnce({ status: 'ok', data: SUCCESS_RESULT });
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM_LABEL }));
+
+      expect(await screen.findByText(/la cuenta identificada cambió/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: CONFIRM_LABEL }));
+      await waitFor(() => expect(provisionMock).toHaveBeenCalledTimes(3));
+      expect(provisionMock.mock.calls[1][0].owner_confirmation_token).toBe('tok-1');
+      expect(provisionMock.mock.calls[2][0].owner_confirmation_token).toBe('tok-2');
+    });
+
+    it('shows a non-eligible account on the email field without offering a confirmation', async () => {
+      getOptionsMock.mockResolvedValueOnce({ status: 'ok', data: OPTIONS_FIXTURE });
+      provisionMock.mockResolvedValueOnce({
+        status: 'domain_error',
+        httpStatus: 409,
+        error: {
+          code: 'owner_account_not_eligible',
+          detail: 'La cuenta existente con ese email no puede ser propietaria de un cliente nuevo.',
+          field: 'owner_email',
+        },
+      });
+      await renderForm();
+      await fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: /crear cliente/i }));
+
+      expect(await screen.findByText(/no puede ser propietaria de un cliente nuevo/i)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: CONFIRM_LABEL })).not.toBeInTheDocument();
+    });
+  });
 });

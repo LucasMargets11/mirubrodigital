@@ -16,14 +16,20 @@ from __future__ import annotations
 
 import uuid as uuid_module
 
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q
 from rest_framework import serializers as drf_serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.authentication import EmployeeTokenAuthentication
 from apps.accounts.permissions import EmployeeIsAuthenticated, PinChangeNotRequired
-from apps.inventory.services import ensure_stock_record
+from apps.business.models import CommercialSettings
+from apps.inventory.services import (
+    available_stock_quantity,
+    pos_location_stock_builder,
+    primary_stock_queryset,
+    stock_availability_fields,
+)
 
 from .models import Product, ProductCategory
 
@@ -35,15 +41,44 @@ class PosProductSerializer(drf_serializers.Serializer):
     name = drf_serializers.CharField()
     sku = drf_serializers.CharField()
     price = drf_serializers.DecimalField(max_digits=12, decimal_places=2)
+    # Físico en la ubicación principal (sin cambios de significado ni formato).
     stock_quantity = drf_serializers.SerializerMethodField()
+    # Aditivos (bloque A): reservado por pedidos, disponible = físico −
+    # reservado (puede ser negativo) y vendible = max(disponible, 0), que es
+    # lo que muestra Caja.
+    reserved_quantity = drf_serializers.SerializerMethodField()
+    available_quantity = drf_serializers.SerializerMethodField()
+    sellable_quantity = drf_serializers.SerializerMethodField()
     stock_min = drf_serializers.DecimalField(max_digits=12, decimal_places=2)
     category_id = drf_serializers.SerializerMethodField()
     is_active = drf_serializers.BooleanField()
+    # Bloque F: null = una sola ubicación activa (vista compacta). Con varias:
+    # {sale_location_name, others: [{location_id, location_name,
+    # physical_quantity}]}; las otras ubicaciones van con su físico, como
+    # información (no se venden desde Caja).
+    location_stock = drf_serializers.SerializerMethodField()
+
+    def get_location_stock(self, obj: Product):
+        builder = self.context.get('location_stock_builder')
+        return builder(obj.pk) if builder else None
+
+    @staticmethod
+    def _primary_stock(obj: Product):
+        stock_records = getattr(obj, '_primary_stock_records', [])
+        return stock_records[0] if stock_records else None
 
     def get_stock_quantity(self, obj: Product) -> str:
-        business = self.context.get('business') or obj.business
-        stock = ensure_stock_record(business, obj)
-        return str(stock.quantity)
+        stock = self._primary_stock(obj)
+        return str(stock.quantity if stock else 0)
+
+    def get_reserved_quantity(self, obj: Product) -> str:
+        return stock_availability_fields(self._primary_stock(obj))['reserved_quantity']
+
+    def get_available_quantity(self, obj: Product) -> str:
+        return stock_availability_fields(self._primary_stock(obj))['available_quantity']
+
+    def get_sellable_quantity(self, obj: Product) -> str:
+        return stock_availability_fields(self._primary_stock(obj))['sellable_quantity']
 
     def get_category_id(self, obj: Product) -> str | None:
         return str(obj.category_id) if obj.category_id else None
@@ -66,7 +101,8 @@ class PosCatalogProductsView(APIView):
     Optional query params:
         search=<str>        — filter by name or SKU (min 2 chars)
         category_id=<uuid>  — filter by category (exact match)
-        in_stock_only=true  — exclude products with stock_quantity <= 0
+        in_stock_only=true  — exclude products with nothing sellable in the
+                              primary location (quantity − reserved <= 0)
         limit=<int>         — max results (default 100, hard-cap 200)
 
     Response 200
@@ -92,6 +128,13 @@ class PosCatalogProductsView(APIView):
             Product.objects
             .filter(business=business, is_active=True)
             .select_related('category')
+            .prefetch_related(
+                Prefetch(
+                    'stock_levels',
+                    queryset=primary_stock_queryset(business),
+                    to_attr='_primary_stock_records',
+                )
+            )
             .order_by('name')
         )
 
@@ -109,17 +152,34 @@ class PosCatalogProductsView(APIView):
 
         products = list(qs[:limit])
 
-        # Apply in_stock_only after fetching so we can use ensure_stock_record.
-        # This trades a DB hit per product; acceptable for POS catalog sizes.
+        # in_stock_only es un filtro de vista que activa Caja (por defecto
+        # apagado): deja solo lo vendible en la ubicación principal
+        # (físico − reservado > 0). No consulta allow_sell_without_stock: un
+        # negocio que vende sin stock deja el filtro apagado y ve todo el
+        # catálogo; la venta igual se decide en el servidor bajo lock.
         if in_stock_only:
             products = [
                 p for p in products
-                if float(ensure_stock_record(business, p).quantity) > 0
+                if getattr(p, '_primary_stock_records', [])
+                and available_stock_quantity(getattr(p, '_primary_stock_records')[0]) > 0
             ]
 
-        data = PosProductSerializer(products, many=True, context={'business': business}).data
+        location_stock_builder = pos_location_stock_builder(business, [p.pk for p in products])
+        data = PosProductSerializer(
+            products, many=True,
+            context={'business': business, 'location_stock_builder': location_stock_builder},
+        ).data
 
-        return Response({'results': data, 'count': len(data)})
+        # Aditivo: Caja necesita saber si el negocio vende sin stock para
+        # decidir si deja agregar productos sin unidades vendibles, aunque el
+        # dispositivo no tenga snapshot offline descargado.
+        allow_sell_without_stock = CommercialSettings.objects.for_business(business).allow_sell_without_stock
+
+        return Response({
+            'results': data,
+            'count': len(data),
+            'allow_sell_without_stock': allow_sell_without_stock,
+        })
 
 
 class PosCatalogCategoriesView(APIView):

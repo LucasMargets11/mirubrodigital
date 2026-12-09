@@ -8,7 +8,7 @@ import { formatCurrency, formatNumber } from '@/lib/format';
 import { useReportsSales } from '@/features/reports/hooks';
 import { todayDateString, dateOffsetFromToday } from '@/lib/dates';
 
-import { ReportsFilters, type ReportsFiltersValue } from '@/modules/reports/components/filters';
+import { ReportsFilters, operatorQueryParams, type ReportsFiltersValue } from '@/modules/reports/components/filters';
 import { ReportsPagination } from '@/modules/reports/components/pagination';
 
 const defaultRange = getDefaultRange();
@@ -34,8 +34,7 @@ export function ReportsSalesClient() {
             to: filters.to,
             status: filters.status,
             payment_method: filters.paymentMethod,
-            method: filters.method,
-            user_id: filters.userId,
+            ...operatorQueryParams(filters.operator),
             register_id: filters.registerId,
             q: search || undefined,
             limit,
@@ -79,9 +78,9 @@ export function ReportsSalesClient() {
                 onChange={setFilters}
                 showStatus
                 showPaymentMethod
-                showMethod
                 showRegister
                 showUser
+                operatorLabel="Registró la venta"
             />
 
             <section className="rounded-3xl border border-slate-200 bg-white/80 p-4 shadow-sm">

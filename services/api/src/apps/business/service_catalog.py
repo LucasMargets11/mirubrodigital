@@ -42,6 +42,22 @@ SERVICE_CATALOG: Iterable[ServiceDefinition] = (
     features=['qr_reviews_core'],
     min_plan=BusinessPlan.QR_REVIEWS,
   ),
+  ServiceDefinition(
+    slug='appointments',
+    name='Turnos',
+    description='Gestioná tu agenda y recibí reservas online.',
+    features=['appointments_core'],
+    min_plan=BusinessPlan.APPOINTMENTS_BASE,
+  ),
+  # PROD-02B: without this entry a Recepcionista-only Business would resolve
+  # no enabled service and fall back to 'gestion' as its active service.
+  ServiceDefinition(
+    slug='reception',
+    name='Recepcionista IA',
+    description='Atención por WhatsApp con IA, leads y derivación a tu equipo.',
+    features=['reception_core'],
+    min_plan='reception',
+  ),
 )
 
 
@@ -64,6 +80,8 @@ PLAN_ORDER = {
   BusinessPlan.MENU_QR_MARCA: 2,
   # QR de Reseñas
   BusinessPlan.QR_REVIEWS: 0,
+  # Turnos
+  BusinessPlan.APPOINTMENTS_BASE: 0,
 }
 
 
