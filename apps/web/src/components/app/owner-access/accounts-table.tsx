@@ -70,7 +70,7 @@ export function AccountsTable({ accounts, onRefresh }: AccountsTableProps) {
                             <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Último ingreso
                             </th>
-                            <th className="px-3 py-3 text-right text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="sticky right-0 border-l border-slate-200 bg-slate-50 px-3 py-3 text-right text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Acciones
                             </th>
                         </tr>
@@ -137,7 +137,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
     const isSuspended = account.membership_status === 'suspended';
 
     return (
-        <tr className={`hover:bg-slate-50 ${isSuspended ? 'opacity-60' : ''}`}>
+        <tr className={`hover:bg-slate-50 ${isSuspended ? '[&>td:not(:last-child)]:opacity-60' : ''}`}>
             <td className="px-3 py-4">
                 <div className="flex flex-col">
                     <div className="text-sm font-medium text-slate-900">{account.full_name}</div>
@@ -225,8 +225,9 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     </span>
                 )}
             </td>
-            <td className="px-3 py-4">
-                <div className="ml-auto flex max-w-[12rem] flex-wrap items-center justify-end gap-1">
+            {/* Fija a la derecha: a 1024 px la tabla no entra y las acciones quedaban fuera de vista. */}
+            <td className="sticky right-0 border-l border-slate-200 bg-white px-3 py-4">
+                <div className="ml-auto grid w-max grid-cols-2 gap-1">
                     {canCustomize(account) && (
                         <>
                             <button

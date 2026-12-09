@@ -355,14 +355,17 @@ describe('AccountsTable: acciones por persona', () => {
         );
     });
 
-    it('acciones: el contenedor permite desplazarse y las acciones pasan a varias líneas', async () => {
+    it('acciones: columna fija a la derecha de un contenedor desplazable (el ancho real se verificó en el navegador)', async () => {
         const { AccountsTable } = await import('@/components/app/owner-access/accounts-table');
-        const { container } = render(<AccountsTable accounts={[USER]} />);
+        const { container } = render(<AccountsTable accounts={[{ ...USER, membership_status: 'suspended' }]} />);
         const table = container.querySelector('table')!;
         expect(table.parentElement!.className).toContain('overflow-x-auto');
         expect(table.parentElement!.className).not.toContain('overflow-hidden');
-        const actions = within(table).getByRole('button', { name: 'Permisos' }).parentElement!;
-        expect(actions.className).toContain('flex-wrap');
+        const cell = within(table).getByRole('button', { name: 'Permisos' }).closest('td')!;
+        expect(cell.className).toContain('sticky');
+        expect(cell.className).toContain('bg-white');
+        // La opacidad de una fila suspendida no alcanza a la columna fija.
+        expect(cell.closest('tr')!.className).not.toMatch(/(^|\s)opacity-60/);
     });
 });
 
