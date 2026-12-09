@@ -350,7 +350,7 @@ describe('AccountsTable: acciones por persona', () => {
         expect(within(rows[1]).queryByText('Sin registro')).not.toBeInTheDocument();
         expect(rows[1].textContent).toContain(
             new Date('2026-12-09T16:14:00Z').toLocaleString('es-AR', {
-                day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+                day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
             }),
         );
     });

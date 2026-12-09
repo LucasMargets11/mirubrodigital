@@ -126,10 +126,11 @@ function AccountRow({ account, onAction }: AccountRowProps) {
     const lastLogin = account.last_login
         ? new Date(account.last_login).toLocaleString('es-AR', {
             day: '2-digit',
-            month: 'short',
+            month: '2-digit',
             year: 'numeric',
             hour: '2-digit',
             minute: '2-digit',
+            hour12: false,
         })
         : null;
 
@@ -215,7 +216,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     </span>
                 )}
             </td>
-            <td className="px-3 py-4 text-sm text-slate-600">
+            <td className="whitespace-nowrap px-3 py-4 text-sm text-slate-600">
                 {lastLogin ?? (
                     <span
                         className="text-slate-400"
