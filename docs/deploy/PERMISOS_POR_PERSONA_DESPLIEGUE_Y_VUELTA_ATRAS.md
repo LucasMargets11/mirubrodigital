@@ -19,6 +19,19 @@ NEWL="docker compose -p $PROYECTO --project-directory $REL/infra \
   -f $REL/infra/docker-compose.limits.yml"
 ```
 
+Archivos requeridos y su huella (sha256 del contenido, fin de línea LF). Antes de desplegar se
+compara cada uno con el instalado en `$REL/infra` (`sha256sum`); si alguno difiere, no se sigue.
+
+| Archivo | Origen | sha256 |
+|---|---|---|
+| `docker-compose.yml` | repositorio (sin cambios desde `4c9716f`) | `93e38f1f64b63f2c19a2214a124de3e9f290db1757a850f0c756def4f6f7bbeb` |
+| `docker-compose.images.yml` | repositorio (sin cambios desde `4c9716f`) | `53c1c8a8cbaf0e83f1e235d6946258d4f02e0616914e57980c330bbe04a837e3` |
+| `docker-compose.limits.yml` | paquete del corte `4c9716f` (Fase K); **no está en el repositorio** | `f47680b1fb56e1c777c1804bcb68b0235a8cbed80c7e16cfacb7c21776a0947b` (1359 bytes) |
+
+Techos de `docker-compose.limits.yml` (`mem_limit` = `memswap_limit`, sin swap por contenedor):
+api 1g · celery-worker 512m · celery-beat 256m · web 256m · postgres 512m · redis 256m ·
+migrate 768m. No cambia procesos (gunicorn 4 workers, celery concurrency 2).
+
 - Con el overlay de imágenes, la API arranca **solo gunicorn**: un arranque o reinicio **no
   migra**. No se usa `RUN_MIGRATIONS`.
 - Las migraciones van **únicamente** en el servicio `migrate` (perfil `migrate`, un solo uso,
