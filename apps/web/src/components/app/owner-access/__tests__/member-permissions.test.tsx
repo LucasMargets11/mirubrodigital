@@ -331,6 +331,39 @@ describe('AccountsTable: acciones por persona', () => {
         expect(within(rows[1]).queryByRole('button', { name: 'Permisos' })).not.toBeInTheDocument();
         expect(within(rows[2]).queryByRole('button', { name: 'Permisos' })).not.toBeInTheDocument();
     });
+
+    it('«Último ingreso»: sin dato muestra «Sin registro», nunca «Nunca»', async () => {
+        const { AccountsTable } = await import('@/components/app/owner-access/accounts-table');
+        render(
+            <AccountsTable
+                accounts={[
+                    { ...USER, last_login: null },
+                    { ...USER, id: 8, last_login: '2026-12-09T16:14:00Z' },
+                ]}
+            />,
+        );
+        expect(screen.getByRole('columnheader', { name: 'Último ingreso' })).toBeInTheDocument();
+        expect(screen.queryByText('Nunca')).not.toBeInTheDocument();
+        const rows = screen.getAllByRole('row').slice(1);
+        const empty = within(rows[0]).getByText('Sin registro');
+        expect(empty).toHaveAttribute('title', expect.stringMatching(/se registran desde esta versión/));
+        expect(within(rows[1]).queryByText('Sin registro')).not.toBeInTheDocument();
+        expect(rows[1].textContent).toContain(
+            new Date('2026-12-09T16:14:00Z').toLocaleString('es-AR', {
+                day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+            }),
+        );
+    });
+
+    it('acciones: el contenedor permite desplazarse y las acciones pasan a varias líneas', async () => {
+        const { AccountsTable } = await import('@/components/app/owner-access/accounts-table');
+        const { container } = render(<AccountsTable accounts={[USER]} />);
+        const table = container.querySelector('table')!;
+        expect(table.parentElement!.className).toContain('overflow-x-auto');
+        expect(table.parentElement!.className).not.toContain('overflow-hidden');
+        const actions = within(table).getByRole('button', { name: 'Permisos' }).parentElement!;
+        expect(actions.className).toContain('flex-wrap');
+    });
 });
 
 // ── Alta suspendida ─────────────────────────────────────────────────────────

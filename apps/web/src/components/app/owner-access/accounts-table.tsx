@@ -48,29 +48,29 @@ export function AccountsTable({ accounts, onRefresh }: AccountsTableProps) {
 
     return (
         <>
-            <div className="overflow-hidden rounded-lg border border-slate-200">
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
                 <table className="min-w-full divide-y divide-slate-200">
                     <thead className="bg-slate-50">
                         <tr>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Usuario
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Rol
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Modo
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Estado
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Credenciales
                             </th>
-                            <th className="px-6 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Último acceso
+                            <th className="px-3 py-3 text-left text-xs font-medium uppercase tracking-wide text-slate-500">
+                                Último ingreso
                             </th>
-                            <th className="px-6 py-3 text-right text-xs font-medium uppercase tracking-wide text-slate-500">
+                            <th className="px-3 py-3 text-right text-xs font-medium uppercase tracking-wide text-slate-500">
                                 Acciones
                             </th>
                         </tr>
@@ -121,20 +121,24 @@ interface AccountRowProps {
 }
 
 function AccountRow({ account, onAction }: AccountRowProps) {
+    // last_login se registra solo en ingresos con contraseña o Google desde esta
+    // versión; antes nunca se guardaba. Vacío no significa «nunca ingresó».
     const lastLogin = account.last_login
-        ? new Date(account.last_login).toLocaleDateString('es-AR', {
+        ? new Date(account.last_login).toLocaleString('es-AR', {
             day: '2-digit',
             month: 'short',
             year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
         })
-        : 'Nunca';
+        : null;
 
     const isOwner = account.role === 'owner';
     const isSuspended = account.membership_status === 'suspended';
 
     return (
         <tr className={`hover:bg-slate-50 ${isSuspended ? 'opacity-60' : ''}`}>
-            <td className="px-6 py-4">
+            <td className="px-3 py-4">
                 <div className="flex flex-col">
                     <div className="text-sm font-medium text-slate-900">{account.full_name}</div>
                     <div className="text-xs text-slate-500">
@@ -145,7 +149,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     )}
                 </div>
             </td>
-            <td className="px-6 py-4">
+            <td className="px-3 py-4">
                 <RoleBadge role={account.role} roleDisplay={account.role_display} size="sm" />
                 {account.permissions_customized && (
                     <span className="ml-1 inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
@@ -161,7 +165,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     </span>
                 )}
             </td>
-            <td className="px-6 py-4">
+            <td className="px-3 py-4">
                 {account.role === 'owner' ? (
                     <span className="text-xs text-slate-400">—</span>
                 ) : account.account_mode === 'personal' ? (
@@ -174,7 +178,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     </span>
                 )}
             </td>
-            <td className="px-6 py-4">
+            <td className="px-3 py-4">
                 {isSuspended ? (
                     <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
                         <span className="mr-1.5 h-1.5 w-1.5 rounded-full bg-amber-500"></span>
@@ -184,7 +188,7 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     <StatusBadge isActive={account.is_active} size="sm" />
                 )}
             </td>
-            <td className="px-6 py-4">
+            <td className="px-3 py-4">
                 {account.has_usable_password ? (
                     <span className="inline-flex items-center text-xs text-green-700">
                         <svg className="mr-1 h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -211,9 +215,18 @@ function AccountRow({ account, onAction }: AccountRowProps) {
                     </span>
                 )}
             </td>
-            <td className="px-6 py-4 text-sm text-slate-600">{lastLogin}</td>
-            <td className="px-6 py-4">
-                <div className="flex items-center justify-end gap-1">
+            <td className="px-3 py-4 text-sm text-slate-600">
+                {lastLogin ?? (
+                    <span
+                        className="text-slate-400"
+                        title="No hay ingresos registrados. Los ingresos se registran desde esta versión; los anteriores no quedaron guardados."
+                    >
+                        Sin registro
+                    </span>
+                )}
+            </td>
+            <td className="px-3 py-4">
+                <div className="ml-auto flex max-w-[12rem] flex-wrap items-center justify-end gap-1">
                     {canCustomize(account) && (
                         <>
                             <button

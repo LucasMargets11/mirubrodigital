@@ -5,6 +5,7 @@ from typing import Dict, List
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.models import update_last_login
 from django.db import IntegrityError, transaction
 from rest_framework import serializers, status
 from rest_framework.exceptions import PermissionDenied
@@ -52,6 +53,13 @@ from .serializers import (
 logger = __import__('logging').getLogger(__name__)
 
 User = get_user_model()
+
+def _record_login(user) -> None:
+	"""Registra el ingreso en `last_login`. authenticate() y RefreshToken.for_user()
+	no lo hacen (solo django.contrib.auth.login() o el serializer de SimpleJWT),
+	así que hasta ahora quedaba vacío. Solo ingresos nuevos, no renovaciones."""
+	update_last_login(None, user)
+
 
 def _set_auth_cookies(response: Response, refresh_token: RefreshToken) -> None:
 	access_token = refresh_token.access_token
@@ -318,6 +326,7 @@ class LoginView(APIView):
 		response = Response({'status': 'ok', 'onboarding': membership.business.status == 'onboarding'})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(authenticated_user)
 		security_events.login_success(user_id=authenticated_user.pk, email=authenticated_user.email, ip=client_ip)
 		return response
 
@@ -782,6 +791,7 @@ class GoogleAuthView(APIView):
 		})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(user)
 		security_events.login_success(user_id=user.pk, email=user.email, ip=client_ip)
 		return response
 
@@ -1038,6 +1048,7 @@ class GooglePreauthorizedLoginView(APIView):
 		})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(user)
 		security_events.login_success(user_id=user.pk, email=user.email, ip=client_ip)
 		return response
 
