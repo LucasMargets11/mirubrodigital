@@ -33,6 +33,14 @@ export interface UserAccount {
   has_usable_password: boolean;
   membership_status?: 'active' | 'suspended' | 'inactive';
   account_mode: 'owner_managed' | 'personal';
+  /** Negocio de la membresía (puede ser una sucursal del negocio actual). */
+  business_id?: number;
+  /** False si la membresía es de otra sucursal: sus permisos se administran desde allá. */
+  in_current_business?: boolean;
+  /** Tiene permisos individuales guardados («Personalizado»). */
+  permissions_customized?: boolean;
+  /** Fin de la cobertura de Caja vigente, si hay una. */
+  active_coverage_until?: string | null;
   date_joined: string;
   last_login: string | null;
 }
@@ -109,6 +117,8 @@ export interface CreateMemberPayload {
   email?: string;
   account_mode: 'owner_managed' | 'personal';
   force_password_change: boolean;
+  /** Crea la membresía suspendida: se preparan los permisos y se habilita después. */
+  start_disabled?: boolean;
 }
 
 export interface SeatInfo {
@@ -138,6 +148,7 @@ export interface CreateMemberResponse {
   full_name: string;
   role: string;
   role_display: string;
+  membership_status?: 'active' | 'suspended' | 'inactive';
 }
 
 export interface ChangeRoleResponse {
@@ -159,4 +170,76 @@ export interface RemoveMemberResponse {
   message: string;
   user_id: number;
   email: string;
+}
+
+/* ─── Permisos por persona y coberturas de Caja ─── */
+
+/** Valor individual: null = «Según el rol», true = «Permitir», false = «Quitar». */
+export type MemberOverride = boolean | null;
+
+export interface MemberCapability {
+  code: string;
+  title: string;
+  description: string;
+  module: string;
+  /** Lo que da el rol (con los ajustes del rol). */
+  role_default: boolean;
+  override: MemberOverride;
+  plan_allows: boolean;
+  /** Explicación cuando el plan no incluye el módulo de este permiso. */
+  plan_block_reason: string | null;
+  coverable: boolean;
+  /** Resultado final para esta persona (rol + ajuste + cobertura vigente + plan). */
+  effective: boolean;
+}
+
+export interface MemberPermissions {
+  user_id: number;
+  person: string;
+  membership_id: number;
+  role: string;
+  role_display: string;
+  status: 'active' | 'suspended' | 'inactive';
+  service: string;
+  customizable: boolean;
+  overrides: Record<string, boolean>;
+  capabilities: MemberCapability[];
+  coverage_max_hours: number | null;
+}
+
+export type CoverageState = 'active' | 'scheduled' | 'expired' | 'revoked';
+
+export interface MemberCoverage {
+  id: string;
+  service: string;
+  permission: string;
+  starts_at: string;
+  ends_at: string;
+  reason: string;
+  state: CoverageState;
+  person: string | null;
+  created_by: number | null;
+  created_by_name: string | null;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_by: number | null;
+  revoked_by_name: string | null;
+}
+
+export interface MemberCoveragesResponse {
+  person: string;
+  service: string;
+  coverable: string[];
+  max_hours: number | null;
+  enabled: boolean;
+  /** Por qué no se pueden otorgar coberturas (duración sin configurar, plan, suspensión). */
+  disabled_reason: string | null;
+  coverages: MemberCoverage[];
+}
+
+export interface CreateCoveragePayload {
+  permission: string;
+  starts_at?: string;
+  ends_at: string;
+  reason: string;
 }

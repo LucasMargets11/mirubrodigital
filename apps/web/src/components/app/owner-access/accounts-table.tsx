@@ -6,8 +6,17 @@ import type { UserAccount } from '@/types/owner-access';
 import { RoleBadge, StatusBadge } from './shared-components';
 import { ResetPasswordModal } from './reset-password-modal';
 import { ChangeRoleModal, ConfirmActionModal } from './member-actions-modals';
+import { MemberPermissionsModal } from './member-permissions-modal';
+import { MemberCoverageModal } from './member-coverage-modal';
 
-type ModalAction = 'reset' | 'role' | 'suspend' | 'remove';
+type ModalAction = 'reset' | 'role' | 'suspend' | 'remove' | 'permissions' | 'coverage';
+
+/** Roles cuyos permisos no se personalizan por persona. */
+const NON_CUSTOMIZABLE_ROLES = new Set(['owner', 'professional']);
+
+export function canCustomize(account: UserAccount): boolean {
+    return !NON_CUSTOMIZABLE_ROLES.has(account.role) && account.in_current_business !== false;
+}
 
 interface AccountsTableProps {
     accounts: UserAccount[];
@@ -88,6 +97,12 @@ export function AccountsTable({ accounts, onRefresh }: AccountsTableProps) {
                     user={selectedUser}
                 />
             )}
+            {selectedUser && activeModal === 'permissions' && (
+                <MemberPermissionsModal isOpen onClose={handleModalClose} user={selectedUser} />
+            )}
+            {selectedUser && activeModal === 'coverage' && (
+                <MemberCoverageModal isOpen onClose={handleModalClose} user={selectedUser} />
+            )}
             {selectedUser && (activeModal === 'suspend' || activeModal === 'remove') && (
                 <ConfirmActionModal
                     isOpen
@@ -132,6 +147,19 @@ function AccountRow({ account, onAction }: AccountRowProps) {
             </td>
             <td className="px-6 py-4">
                 <RoleBadge role={account.role} roleDisplay={account.role_display} size="sm" />
+                {account.permissions_customized && (
+                    <span className="ml-1 inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+                        Personalizado
+                    </span>
+                )}
+                {account.active_coverage_until && (
+                    <span className="mt-1 block text-xs text-blue-700">
+                        Cobertura de Caja hasta{' '}
+                        {new Date(account.active_coverage_until).toLocaleString('es-AR', {
+                            day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+                        })}
+                    </span>
+                )}
             </td>
             <td className="px-6 py-4">
                 {account.role === 'owner' ? (
@@ -186,6 +214,24 @@ function AccountRow({ account, onAction }: AccountRowProps) {
             <td className="px-6 py-4 text-sm text-slate-600">{lastLogin}</td>
             <td className="px-6 py-4">
                 <div className="flex items-center justify-end gap-1">
+                    {canCustomize(account) && (
+                        <>
+                            <button
+                                onClick={() => onAction(account, 'permissions')}
+                                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 transition-colors"
+                                title="Permisos de esta persona"
+                            >
+                                Permisos
+                            </button>
+                            <button
+                                onClick={() => onAction(account, 'coverage')}
+                                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 transition-colors"
+                                title="Cobertura temporal de Caja"
+                            >
+                                Caja
+                            </button>
+                        </>
+                    )}
                     {!isOwner && (
                         <button
                             onClick={() => onAction(account, 'role')}
