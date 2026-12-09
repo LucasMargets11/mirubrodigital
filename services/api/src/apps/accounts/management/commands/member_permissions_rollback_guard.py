@@ -30,6 +30,12 @@ La corrida se identifica con --record (registro de `apply`) o con --run-id
 
 Cuentas que ya estaban desactivadas no entran en la corrida. Una cuenta con
 membresías en varios negocios queda bloqueada en todos: el plan lo muestra.
+
+Dueñas de otros negocios: si una cuenta afectada es `owner` de algún negocio,
+desactivarla la deja afuera también de SU negocio. `plan` la marca
+(DUEÑA_DE_OTROS_NEGOCIOS) y `apply` no corre hasta que se la confirme por id con
+--confirmar-duenas=ID[,ID...] (exactamente las marcadas). La alternativa SQL
+exige lo mismo con la variable de psql `confirmar_duenas`.
 """
 from __future__ import annotations
 
@@ -58,9 +64,17 @@ _WIDENING_WHERE = (
     "AND jsonb_path_exists(m.permissions, '$.services.*.* ? (@ == false)')))"
 )
 
+# Negocios donde la cuenta es dueña (cualquier membresía owner).
+_OWNER_OF_SQL = (
+    "ARRAY(SELECT o.business_id FROM accounts_membership o "
+    "WHERE o.user_id = {col} AND o.role = 'owner' ORDER BY 1)"
+)
+
 # Alternativa sin la imagen nueva: selección (solo lectura) = `plan`.
+# `duena_de` no vacío = la cuenta es dueña de esos negocios (pide confirmación).
 FALLBACK_SELECT_SQL = (
-    "SELECT DISTINCT m.user_id FROM accounts_membership m "
+    "SELECT DISTINCT m.user_id, " + _OWNER_OF_SQL.format(col='m.user_id') + " AS duena_de "
+    "FROM accounts_membership m "
     "JOIN auth_user u ON u.id = m.user_id "
     f"WHERE {_WIDENING_WHERE} ORDER BY 1"
 )
@@ -68,16 +82,23 @@ FALLBACK_SELECT_SQL = (
 # Alternativa sin la imagen nueva: `apply` en UNA sola sentencia (todo o nada).
 # Desactiva y escribe la misma auditoría que el comando, con el run_id que
 # elige el operador (variable de psql `run_id`). Sin esa auditoría, `restore`
-# no reactiva nada. Copiada en docs/deploy/PERMISOS_POR_PERSONA_DESPLIEGUE_Y_VUELTA_ATRAS.md;
+# no reactiva nada. Si alguna cuenta afectada es dueña de un negocio y no
+# figura en `confirmar_duenas` (ids separados por coma, '' si ninguna), NO
+# desactiva nada y devuelve esas cuentas con estado `sin_confirmar_duena`. Copiada en docs/deploy/PERMISOS_POR_PERSONA_DESPLIEGUE_Y_VUELTA_ATRAS.md;
 # las pruebas la ejecutan y verifican que `restore --run-id` la reconoce.
 FALLBACK_APPLY_SQL = (
     "WITH objetivo AS ("
     "SELECT m.user_id, m.business_id FROM accounts_membership m "
     "JOIN auth_user u ON u.id = m.user_id "
     f"WHERE {_WIDENING_WHERE}"
+    "), sin_confirmar AS ("
+    "SELECT DISTINCT o.user_id FROM objetivo o "
+    "WHERE EXISTS (SELECT 1 FROM accounts_membership d WHERE d.user_id = o.user_id AND d.role = 'owner') "
+    "AND NOT (o.user_id = ANY (COALESCE(string_to_array(NULLIF(:'confirmar_duenas', ''), ',')::int[], '{}'::int[])))"
     "), desactivadas AS ("
     "UPDATE auth_user SET is_active = false "
-    "WHERE id IN (SELECT user_id FROM objetivo) AND is_active RETURNING id"
+    "WHERE id IN (SELECT user_id FROM objetivo) AND is_active "
+    "AND NOT EXISTS (SELECT 1 FROM sin_confirmar) RETURNING id"
     "), auditadas AS ("
     "INSERT INTO accounts_accessauditlog (action, actor_id, target_user_id, business_id, details, "
     "ip_address, user_agent, created_at, actor_type, actor_employee_id, entity_type, entity_id, "
@@ -88,9 +109,11 @@ FALLBACK_APPLY_SQL = (
     "NULL, '', now(), 'SYSTEM', NULL, 'user', o.user_id::text, NULL, NULL "
     "FROM objetivo o WHERE o.user_id IN (SELECT id FROM desactivadas) RETURNING target_user_id"
     ") "
-    "SELECT d.id AS user_id, "
+    "SELECT 'desactivada' AS estado, d.id AS user_id, "
     "(SELECT count(*) FROM auditadas a WHERE a.target_user_id = d.id) AS auditorias "
-    "FROM desactivadas d ORDER BY 1"
+    "FROM desactivadas d "
+    "UNION ALL SELECT 'sin_confirmar_duena', s.user_id, 0 FROM sin_confirmar s "
+    "ORDER BY 1, 2"
 )
 
 
@@ -124,6 +147,20 @@ def affected_users():
         if reasons:
             result.setdefault(membership.user, []).append((membership, reasons))
     return result
+
+
+def owner_of(user) -> list[int]:
+    """Negocios donde la cuenta es dueña: desactivarla la deja afuera de ellos también."""
+    return sorted(Membership.objects.filter(user=user, role='owner').values_list('business_id', flat=True))
+
+
+def parse_confirmed(raw) -> set[int]:
+    if not raw:
+        return set()
+    try:
+        return {int(part) for part in str(raw).split(',') if part.strip()}
+    except ValueError:
+        raise CommandError('--confirmar-duenas espera ids numéricos separados por coma.')
 
 
 def _run_audits(run_id: str, reason: str = RECORD_KIND):
@@ -174,15 +211,19 @@ class Command(BaseCommand):
         parser.add_argument('action', choices=['plan', 'apply', 'review', 'restore'])
         parser.add_argument('--record', help='Registro JSON (obligatorio para apply).')
         parser.add_argument('--run-id', help='Corrida a revisar o restaurar (la de la alternativa SQL).')
+        parser.add_argument(
+            '--confirmar-duenas', dest='confirm_owners',
+            help='apply: ids (coma) de las cuentas marcadas DUEÑA_DE_OTROS_NEGOCIOS que se aceptan desactivar.',
+        )
 
-    def handle(self, *args, action, record=None, run_id=None, **options):
+    def handle(self, *args, action, record=None, run_id=None, confirm_owners=None, **options):
         record = Path(record) if record else None
         if action == 'plan':
             return self._plan()
         if action == 'apply':
             if not record:
                 raise CommandError('--record es obligatorio para apply.')
-            return self._apply(record)
+            return self._apply(record, parse_confirmed(confirm_owners))
         run_id, user_ids = self._run(record, run_id)
         self._review(run_id, user_ids, write=(action == 'restore'))
 
@@ -210,13 +251,21 @@ class Command(BaseCommand):
         affected = affected_users()
         for user, items in affected.items():
             other = Membership.objects.filter(user=user).exclude(pk__in=[m.pk for m, _ in items]).count()
-            self.stdout.write(f'user={user.pk} membresias_afectadas={len(items)} otras_membresias={other}')
+            owned = owner_of(user)
+            flag = f' DUEÑA_DE_OTROS_NEGOCIOS={",".join(map(str, owned))}' if owned else ''
+            self.stdout.write(f'user={user.pk} membresias_afectadas={len(items)} otras_membresias={other}{flag}')
             for membership, reasons in items:
                 self.stdout.write(f'  membership={membership.pk} business={membership.business_id} role={membership.role} {";".join(reasons)}')
+        owners = [user.pk for user in affected if owner_of(user)]
         self.stdout.write(f'TOTAL cuentas a desactivar: {len(affected)}')
+        if owners:
+            self.stdout.write(
+                f'ATENCIÓN: {len(owners)} cuenta(s) son dueñas de otros negocios y quedarían afuera también de ellos. '
+                f'apply exige --confirmar-duenas={",".join(map(str, owners))}'
+            )
 
     # ── apply ───────────────────────────────────────────────────────────────
-    def _apply(self, record: Path):
+    def _apply(self, record: Path, confirmed_owners: set[int] = frozenset()):
         if record.exists():
             raise CommandError(f'{record} ya existe: no se sobrescribe un registro de resguardo.')
         now = timezone.now()
@@ -224,7 +273,23 @@ class Command(BaseCommand):
         entries = []
         with transaction.atomic():
             User = get_user_model()
-            for user, items in affected_users().items():
+            affected = affected_users()
+            owners = {user.pk: owner_of(user) for user in affected}
+            owners = {pk: owned for pk, owned in owners.items() if owned}
+            if set(owners) != set(confirmed_owners):
+                missing = sorted(set(owners) - set(confirmed_owners))
+                extra = sorted(set(confirmed_owners) - set(owners))
+                detail = []
+                if missing:
+                    detail.append('sin confirmar: ' + ', '.join(
+                        f'user={pk} (dueña de {",".join(map(str, owners[pk]))})' for pk in missing))
+                if extra:
+                    detail.append('confirmadas que no son dueñas afectadas: ' + ', '.join(map(str, extra)))
+                raise CommandError(
+                    'No se desactivó nada. Las cuentas dueñas de otros negocios quedarían afuera también de ellos; '
+                    'confirmalas exactamente con --confirmar-duenas. ' + '; '.join(detail)
+                )
+            for user, items in affected.items():
                 if not User.objects.filter(pk=user.pk, is_active=True).update(is_active=False):
                     continue
                 audit_ids = [
@@ -232,12 +297,13 @@ class Command(BaseCommand):
                         action='ACCOUNT_DISABLED', actor=None, actor_type=AccessAuditLog.ActorType.SYSTEM,
                         target_user=user, business=membership.business, entity_type='user', entity_id=str(user.pk),
                         details={'reason': RECORD_KIND, 'run_id': run_id, 'via': 'command',
-                                 'widening': reasons, 'at': now.isoformat()},
+                                 'widening': reasons, 'at': now.isoformat(),
+                                 **({'owner_of': owners[user.pk], 'owner_confirmed': True} if user.pk in owners else {})},
                     ).pk
                     for membership, reasons in items
                 ]
                 entries.append({
-                    'user_id': user.pk, 'audit_ids': audit_ids,
+                    'user_id': user.pk, 'audit_ids': audit_ids, 'owner_of': owners.get(user.pk, []),
                     'memberships': [
                         {'membership_id': m.pk, 'business_id': m.business_id, 'role': m.role, 'reasons': reasons}
                         for m, reasons in items

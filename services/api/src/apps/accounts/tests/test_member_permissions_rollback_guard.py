@@ -49,6 +49,16 @@ class RollbackGuardTests(TestCase):
     def _active(self, membership):
         return User.objects.get(pk=membership.user_id).is_active
 
+    def _sql_apply(self, run_id, confirm=''):
+        from django.db import connection
+
+        from apps.accounts.management.commands.member_permissions_rollback_guard import FALLBACK_APPLY_SQL
+
+        sql = FALLBACK_APPLY_SQL.replace(":'run_id'", '%(run_id)s').replace(":'confirmar_duenas'", '%(confirm)s')
+        with connection.cursor() as cursor:
+            cursor.execute(sql, {'run_id': run_id, 'confirm': confirm})
+            return cursor.fetchall()
+
     def test_plan_lists_only_accounts_that_would_widen(self):
         out = self._run('plan')
         self.assertIn(f'user={self.denied.user_id} ', out)
@@ -148,21 +158,18 @@ class RollbackGuardTests(TestCase):
 
         with connection.cursor() as cursor:
             cursor.execute(FALLBACK_SELECT_SQL)
-            sql_ids = {row[0] for row in cursor.fetchall()}
+            rows = cursor.fetchall()
+        sql_ids = {row[0] for row in rows}
         self.assertEqual(sql_ids, {user.pk for user in affected_users()})
+        self.assertTrue(all(row[1] == [] for row in rows))
         self.assertEqual(sql_ids, {self.denied.user_id, self.suspended.user_id})
 
     def test_fallback_sql_apply_leaves_the_same_evidence(self):
-        from django.db import connection
-
-        from apps.accounts.management.commands.member_permissions_rollback_guard import FALLBACK_APPLY_SQL
-
         run_id = 'sql-ensayo-1'
-        with connection.cursor() as cursor:
-            cursor.execute(FALLBACK_APPLY_SQL.replace(":'run_id'", '%s'), [run_id])
-            rows = cursor.fetchall()
-        self.assertEqual({r[0] for r in rows}, {self.denied.user_id, self.suspended.user_id})
-        self.assertTrue(all(r[1] >= 1 for r in rows))
+        rows = self._sql_apply(run_id)
+        self.assertEqual({r[0] for r in rows}, {'desactivada'})
+        self.assertEqual({r[1] for r in rows}, {self.denied.user_id, self.suspended.user_id})
+        self.assertTrue(all(r[2] >= 1 for r in rows))
         self.assertFalse(self._active(self.denied))
         self.assertTrue(self._active(self.plain))
         self.assertFalse(self._active(self.already_off))
@@ -187,3 +194,84 @@ class RollbackGuardTests(TestCase):
             self._run('restore', '--run-id', 'no-existe')
         with self.assertRaises(CommandError):
             self._run('restore')
+
+
+@override_settings(CACHES=LOCMEM)
+class RollbackGuardOwnerOfOtherBusinessTests(TestCase):
+    """Una cuenta afectada que es dueña de otro negocio quedaría afuera también
+    de SU negocio: el plan la marca y apply exige confirmarla por id."""
+
+    def setUp(self):
+        self.s = Scenario()
+        self.employee = self.s.member('empleada-y-duena')
+        self.s.configure(self.employee, {'view_dashboard': False})
+        self.other = Scenario()  # negocio propio de la misma persona
+        Membership.objects.create(user=self.employee.user, business=self.other.business, role='owner')
+        self.plain_denied = self.s.member('solo-empleada')
+        self.s.configure(self.plain_denied, {'view_dashboard': False})
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def _run(self, *args):
+        out = io.StringIO()
+        call_command('member_permissions_rollback_guard', *args, stdout=out)
+        return out.getvalue()
+
+    def _active(self, membership):
+        return User.objects.get(pk=membership.user_id).is_active
+
+    def test_plan_marks_the_owner_and_asks_for_confirmation(self):
+        out = self._run('plan')
+        self.assertIn(f'user={self.employee.user_id} membresias_afectadas=1 otras_membresias=1 '
+                      f'DUEÑA_DE_OTROS_NEGOCIOS={self.other.business.pk}', out)
+        self.assertNotIn(f'user={self.plain_denied.user_id} membresias_afectadas=1 otras_membresias=0 DUEÑA', out)
+        self.assertIn(f'--confirmar-duenas={self.employee.user_id}', out)
+
+    def test_apply_without_exact_confirmation_changes_nothing(self):
+        for confirm in (None, str(self.plain_denied.user_id), f'{self.employee.user_id},{self.plain_denied.user_id}'):
+            record = self.tmp / f'r-{confirm}.json'
+            args = ['apply', '--record', str(record)] + (['--confirmar-duenas', confirm] if confirm else [])
+            with self.assertRaises(CommandError) as ctx:
+                self._run(*args)
+            self.assertIn('No se desactivó nada', str(ctx.exception))
+            self.assertFalse(record.exists())
+            self.assertTrue(self._active(self.employee))
+            self.assertTrue(self._active(self.plain_denied))
+        self.assertFalse(AccessAuditLog.objects.filter(action='ACCOUNT_DISABLED').exists())
+
+    def test_apply_with_confirmation_records_it(self):
+        record = self.tmp / 'ok.json'
+        self._run('apply', '--record', str(record), '--confirmar-duenas', str(self.employee.user_id))
+        self.assertFalse(self._active(self.employee))
+        self.assertFalse(self._active(self.plain_denied))
+        payload = json.loads(record.read_text(encoding='utf-8'))
+        by_user = {entry['user_id']: entry for entry in payload['users']}
+        self.assertEqual(by_user[self.employee.user_id]['owner_of'], [self.other.business.pk])
+        self.assertEqual(by_user[self.plain_denied.user_id]['owner_of'], [])
+        audit = AccessAuditLog.objects.get(action='ACCOUNT_DISABLED', target_user=self.employee.user)
+        self.assertTrue(audit.details['owner_confirmed'])
+        out = self._run('restore', '--record', str(record))
+        self.assertIn('Reactivadas: 2.', out)
+
+    def test_fallback_sql_requires_the_same_confirmation(self):
+        from django.db import connection
+
+        from apps.accounts.management.commands.member_permissions_rollback_guard import FALLBACK_SELECT_SQL
+
+        with connection.cursor() as cursor:
+            cursor.execute(FALLBACK_SELECT_SQL)
+            owned = dict(cursor.fetchall())
+        self.assertEqual(owned[self.employee.user_id], [self.other.business.pk])
+        self.assertEqual(owned[self.plain_denied.user_id], [])
+
+        rows = RollbackGuardTests._sql_apply(self, 'sql-duena-1')
+        self.assertEqual(rows, [('sin_confirmar_duena', self.employee.user_id, 0)])
+        self.assertTrue(self._active(self.employee))
+        self.assertTrue(self._active(self.plain_denied))
+        self.assertFalse(AccessAuditLog.objects.filter(action='ACCOUNT_DISABLED').exists())
+
+        rows = RollbackGuardTests._sql_apply(self, 'sql-duena-2', confirm=str(self.employee.user_id))
+        self.assertEqual({(r[0], r[1]) for r in rows},
+                         {('desactivada', self.employee.user_id), ('desactivada', self.plain_denied.user_id)})
+        self.assertFalse(self._active(self.employee))
+        out = self._run('restore', '--run-id', 'sql-duena-2')
+        self.assertIn('Reactivadas: 2.', out)

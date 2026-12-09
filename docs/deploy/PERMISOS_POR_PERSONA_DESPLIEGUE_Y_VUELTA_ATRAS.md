@@ -93,13 +93,19 @@ Se hace **antes** de cambiar de imágenes, con la imagen nueva (`$GUARD`).
    Lista las cuentas activas, sin dueños, con algún permiso quitado o una membresía no activa, y
    cuántas **otras membresías** tiene cada una: al desactivarla queda bloqueada en **todos** sus
    negocios. Se decide antes de seguir.
+   - **Dueñas de otros negocios:** si una cuenta afectada es `owner` de algún negocio, el plan la
+     marca `DUEÑA_DE_OTROS_NEGOCIOS=<negocios>` y termina con una línea `ATENCIÓN` que indica la
+     confirmación exacta. Desactivarla la deja afuera **también de su propio negocio** durante la
+     vuelta atrás: hay que acordarlo con esa persona antes.
 
-2. **Aplicar:** `$GUARD apply --record /resguardo/resguardo.json`.
+2. **Aplicar:** `$GUARD apply --record /resguardo/resguardo.json`, y si el plan marcó dueñas,
+   `--confirmar-duenas=<ids>` con **exactamente** esas cuentas. Sin esa confirmación, o con una
+   lista que no coincide, `apply` no desactiva nada.
    - En una transacción: pone `is_active = False` solo en esas cuentas y escribe una auditoría
      `ACCOUNT_DISABLED` por membresía con `details.reason = member_permissions_rollback_guard` y
      el `run_id` de la corrida.
-   - El registro guarda `run_id`, las cuentas, las membresías y los motivos, y los ids de esas
-     auditorías.
+   - El registro guarda `run_id`, las cuentas, las membresías y los motivos, los ids de esas
+     auditorías y, para las dueñas confirmadas, `owner_of` (la auditoría lleva `owner_confirmed`).
    - **No** toca membresías, roles, ajustes ni coberturas. No sobrescribe un registro existente.
 
 3. **Cambiar a las imágenes anteriores** con el procedimiento vigente. Nunca se ejecuta `migrate`
@@ -142,32 +148,37 @@ Repetir `restore` no cambia nada: las cuentas ya restauradas salen como `ya_rest
 La alternativa en PostgreSQL deja **la misma evidencia** que `apply`. Es una sola sentencia: o
 desactiva y audita todo, o no hace nada.
 
-1. Elegir un `run_id` único y anotarlo, por ejemplo `sql-AAAAMMDD-HHMM`.
-2. Guardar la salida como registro de la operación: una fila por cuenta, con `user_id` y
-   cantidad de auditorías.
+1. Correr primero la selección (al final de esta sección): la columna `duena_de` no vacía marca
+   las cuentas dueñas de otros negocios.
+2. Elegir un `run_id` único y anotarlo, por ejemplo `sql-AAAAMMDD-HHMM`, y poner en
+   `confirmar_duenas` los ids de esas dueñas separados por coma (vacío si no hay).
+3. Guardar la salida como registro de la operación: una fila por cuenta con `estado`, `user_id`
+   y cantidad de auditorías. Si alguna dueña afectada falta en `confirmar_duenas`, **no se
+   desactiva nada** y la salida solo lista esas cuentas con estado `sin_confirmar_duena`.
 
 ```sh
-psql -v ON_ERROR_STOP=1 -v run_id=sql-AAAAMMDD-HHMM -At -F, <<'SQL' | tee "$BK/resguardo-permisos/resguardo-sql.csv"
-WITH objetivo AS (SELECT m.user_id, m.business_id FROM accounts_membership m JOIN auth_user u ON u.id = m.user_id WHERE u.is_active AND m.role <> 'owner' AND (m.status <> 'active' OR (m.permissions->>'v' = '1' AND jsonb_path_exists(m.permissions, '$.services.*.* ? (@ == false)')))), desactivadas AS (UPDATE auth_user SET is_active = false WHERE id IN (SELECT user_id FROM objetivo) AND is_active RETURNING id), auditadas AS (INSERT INTO accounts_accessauditlog (action, actor_id, target_user_id, business_id, details, ip_address, user_agent, created_at, actor_type, actor_employee_id, entity_type, entity_id, before_json, after_json) SELECT 'ACCOUNT_DISABLED', NULL, o.user_id, o.business_id, jsonb_build_object('reason', 'member_permissions_rollback_guard', 'run_id', :'run_id', 'via', 'sql', 'at', now()), NULL, '', now(), 'SYSTEM', NULL, 'user', o.user_id::text, NULL, NULL FROM objetivo o WHERE o.user_id IN (SELECT id FROM desactivadas) RETURNING target_user_id) SELECT d.id AS user_id, (SELECT count(*) FROM auditadas a WHERE a.target_user_id = d.id) AS auditorias FROM desactivadas d ORDER BY 1;
+psql -v ON_ERROR_STOP=1 -v run_id=sql-AAAAMMDD-HHMM -v confirmar_duenas= -At -F, <<'SQL' | tee "$BK/resguardo-permisos/resguardo-sql.csv"
+WITH objetivo AS (SELECT m.user_id, m.business_id FROM accounts_membership m JOIN auth_user u ON u.id = m.user_id WHERE u.is_active AND m.role <> 'owner' AND (m.status <> 'active' OR (m.permissions->>'v' = '1' AND jsonb_path_exists(m.permissions, '$.services.*.* ? (@ == false)')))), sin_confirmar AS (SELECT DISTINCT o.user_id FROM objetivo o WHERE EXISTS (SELECT 1 FROM accounts_membership d WHERE d.user_id = o.user_id AND d.role = 'owner') AND NOT (o.user_id = ANY (COALESCE(string_to_array(NULLIF(:'confirmar_duenas', ''), ',')::int[], '{}'::int[])))), desactivadas AS (UPDATE auth_user SET is_active = false WHERE id IN (SELECT user_id FROM objetivo) AND is_active AND NOT EXISTS (SELECT 1 FROM sin_confirmar) RETURNING id), auditadas AS (INSERT INTO accounts_accessauditlog (action, actor_id, target_user_id, business_id, details, ip_address, user_agent, created_at, actor_type, actor_employee_id, entity_type, entity_id, before_json, after_json) SELECT 'ACCOUNT_DISABLED', NULL, o.user_id, o.business_id, jsonb_build_object('reason', 'member_permissions_rollback_guard', 'run_id', :'run_id', 'via', 'sql', 'at', now()), NULL, '', now(), 'SYSTEM', NULL, 'user', o.user_id::text, NULL, NULL FROM objetivo o WHERE o.user_id IN (SELECT id FROM desactivadas) RETURNING target_user_id) SELECT 'desactivada' AS estado, d.id AS user_id, (SELECT count(*) FROM auditadas a WHERE a.target_user_id = d.id) AS auditorias FROM desactivadas d UNION ALL SELECT 'sin_confirmar_duena', s.user_id, 0 FROM sin_confirmar s ORDER BY 1, 2;
 SQL
 ```
 
-3. Para volver: ya con la versión nueva, `$GUARD review --run-id <run_id>` y después
+4. Para volver: ya con la versión nueva, `$GUARD review --run-id <run_id>` y después
    `$GUARD restore --run-id <run_id>`, con las mismas reglas.
-4. **No** se reactiva con un `UPDATE auth_user SET is_active = true …` sobre la lista: eso
+5. **No** se reactiva con un `UPDATE auth_user SET is_active = true …` sobre la lista: eso
    reactivaría también las cuentas deshabilitadas después.
-5. Si la auditoría no existe o no se puede comprobar (por ejemplo, alguien desactivó cuentas a
+6. Si la auditoría no existe o no se puede comprobar (por ejemplo, alguien desactivó cuentas a
    mano sin auditoría), `restore` no reactiva nada. Esas cuentas van a revisión manual una por
    una, cruzando el CSV del paso 2 con el historial de auditoría.
 
-La selección sola, sin escribir, es la misma que `plan`:
+La selección sola, sin escribir, es la misma que `plan` (con `duena_de`):
 
 ```sql
-SELECT DISTINCT m.user_id FROM accounts_membership m JOIN auth_user u ON u.id = m.user_id WHERE u.is_active AND m.role <> 'owner' AND (m.status <> 'active' OR (m.permissions->>'v' = '1' AND jsonb_path_exists(m.permissions, '$.services.*.* ? (@ == false)'))) ORDER BY 1;
+SELECT DISTINCT m.user_id, ARRAY(SELECT o.business_id FROM accounts_membership o WHERE o.user_id = m.user_id AND o.role = 'owner' ORDER BY 1) AS duena_de FROM accounts_membership m JOIN auth_user u ON u.id = m.user_id WHERE u.is_active AND m.role <> 'owner' AND (m.status <> 'active' OR (m.permissions->>'v' = '1' AND jsonb_path_exists(m.permissions, '$.services.*.* ? (@ == false)'))) ORDER BY 1;
 ```
 
 Las pruebas de la rama ejecutan estas sentencias del código y verifican que coinciden con el
-comando y que `restore --run-id` reconoce la auditoría SQL.
+comando, que sin confirmar a una dueña no se desactiva nada y que `restore --run-id` reconoce la
+auditoría SQL.
 
 ## 4. Límites
 
@@ -177,5 +188,13 @@ comando y que `restore --run-id` reconoce la auditoría SQL.
   reactivar.
 - Los operadores de Caja con PIN no dependen de estos ajustes: se comportan igual en las dos
   versiones.
+- Cambiar el rol **conserva** los ajustes individuales y las coberturas: la pantalla muestra el
+  efecto previsto con el rol nuevo y exige confirmarlo. Para quitarlos se editan desde
+  «Permisos» o «Caja».
+- Un administrador conserva por su rol facultades que el mapa no controla y «Quitar» no revoca:
+  operadores de Caja con PIN, entrada a las sucursales (donde rigen sus mismos permisos) y el
+  asistente de configuración inicial. La pantalla de permisos las lista aparte.
+- La marca «Personalizado» se muestra si hay algún valor individual guardado, aunque no tenga
+  efecto (por ejemplo, de un servicio que el negocio no usa). Es solo visual.
 - Durante la vuelta atrás, las personas del registro no pueden trabajar. La alternativa de
   reasignarles un rol más restrictivo exige decidir persona por persona y no se automatiza.
