@@ -578,7 +578,10 @@ def _get_returning_user_tenant(user):
 def _get_first_tenant(user):
     """Return the first business the user belongs to, or None."""
     from apps.accounts.models import Membership
-    membership = Membership.objects.filter(user=user).select_related('business').first()
+    membership = (
+        Membership.objects.filter(user=user, status=Membership.Status.ACTIVE)
+        .select_related('business').first()
+    )
     return membership.business if membership else None
 
 
@@ -722,10 +725,21 @@ class CheckoutSessionReconcileView(APIView):
         # the user is a member of the session's tenant business.
         tenant = session_obj.tenant
         user = request.user
+        # Una membresía suspendida o inactiva en el negocio de la compra no
+        # puede conciliar (ni como creadora de la sesión): se rechaza antes de
+        # consultar o modificar nada con el proveedor.
+        if tenant is not None and (
+            Membership.objects.filter(user=user, business=tenant)
+            .exclude(status=Membership.Status.ACTIVE).exists()
+        ):
+            return Response(
+                {'detail': 'Forbidden.', 'code': 'membership_inactive'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         is_owner = (session_obj.user_id == user.pk)
         is_member = (
             tenant is not None and
-            Membership.objects.filter(user=user, business=tenant).exists()
+            Membership.objects.filter(user=user, business=tenant, status=Membership.Status.ACTIVE).exists()
         )
         if not (is_owner or is_member):
             return Response(

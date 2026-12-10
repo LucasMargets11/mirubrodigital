@@ -32,6 +32,7 @@ from ..contract import ALLOWED_BUSINESS_STATUSES, compute_payload_hash, format_u
 from ..models import (
     AgentChannel, AgentInstance, AppointmentProposal, Lead, LeadAgentMessage, LeadAgentState,
 )
+from .agent_instance_scope import channel_scope_consistent
 from .notifications import lead_detail_action_url
 
 logger = logging.getLogger('apps.leads.receiver')
@@ -83,6 +84,9 @@ def resolve_channel_by_phone(agent_instance: AgentInstance, phone_number_id: str
         .first()
     )
     if channel is None or channel.agent_instance_id != agent_instance.id:
+        raise errors.channel_disabled()
+    # Instancia dedicada: un canal de otro negocio es una inconsistencia y se niega.
+    if not channel_scope_consistent(agent_instance, channel, operation='resolve_channel'):
         raise errors.channel_disabled()
     if channel.business.status not in ALLOWED_BUSINESS_STATUSES:
         raise errors.business_inactive()

@@ -35,13 +35,26 @@ def authorize_ai_interaction(*, agent_instance, conversation_id, interaction_id,
     if len(contexts) != 1:
         raise AIUsageUnavailable('Missing or ambiguous conversation.', reason='unsafe_conversation_context')
     channel_id, business_id = contexts.pop()
+    # Instancia dedicada: una conversación de otro negocio es una inconsistencia.
+    if not agent_instance.serves_business(business_id):
+        logger.error(
+            'agent_instance_scope_inconsistent operation=ai_usage_authorization instance=%s channel=%s',
+            agent_instance.external_id, channel_id,
+        )
+        raise AIUsageUnavailable('Channel outside the dedicated instance.', reason='unsafe_conversation_context')
     # PROD-10C1.1: NO KEY UPDATE conflicts with itself and with FOR UPDATE, so
     # authorizations, policy changes, extensions and cancellations stay
     # serialized, but it does not block FOR KEY SHARE (FK checks). The
     # attention PATCH holds the config and then inserts its audit row (FK to
     # Business): with FOR UPDATE here, waiting on the config was a deadlock.
     business = Business.objects.select_for_update(no_key=True).get(pk=business_id)
-    if not AgentChannel.objects.select_for_update().filter(
+    # The channel too: NO KEY UPDATE still serializes against deactivation and
+    # reassignment (UPDATE/DELETE of the row), but lets a concurrent lead/state
+    # write finish its FK checks (KEY SHARE on Business, then on the channel).
+    # With FOR UPDATE that write waited on the channel while it held KEY SHARE
+    # on Business, which the engine's FOR UPDATE on Business below waits for:
+    # deadlock (503 agent_sync_unavailable).
+    if not AgentChannel.objects.select_for_update(no_key=True).filter(
         pk=channel_id, business=business, agent_instance=agent_instance, is_active=True,
     ).exists():
         raise AIUsageUnavailable('Inactive channel.', reason='unsafe_conversation_context')

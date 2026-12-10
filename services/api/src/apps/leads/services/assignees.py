@@ -14,7 +14,7 @@ sucursal, así que no son asignables allí.
 from __future__ import annotations
 
 from apps.accounts.models import Membership
-from apps.accounts.service_permissions import effective_permissions
+from apps.accounts.service_permissions import membership_effective_permissions
 
 
 def active_memberships(business_id):
@@ -27,17 +27,14 @@ def active_memberships(business_id):
 def membership_can_view_leads(membership: Membership, service: str) -> bool:
     """`service` = servicio activo del Business; Leads se resuelve en su servicio dueño."""
     return bool(
-        effective_permissions(membership.business, membership.role, service).get('view_leads', False)
+        membership_effective_permissions(membership, service=service).get('view_leads', False)
     )
 
 
 def assignable_memberships(business_id, service: str) -> list[Membership]:
     """Todas las memberships asignables del Business (una por usuario)."""
-    by_role: dict[str, bool] = {}
-    result = []
-    for membership in active_memberships(business_id).order_by('id'):
-        if membership.role not in by_role:
-            by_role[membership.role] = membership_can_view_leads(membership, service)
-        if by_role[membership.role]:
-            result.append(membership)
-    return result
+    # Por membresía (no por rol): el mapa efectivo es de cada membresía.
+    return [
+        membership for membership in active_memberships(business_id).order_by('id')
+        if membership_can_view_leads(membership, service)
+    ]

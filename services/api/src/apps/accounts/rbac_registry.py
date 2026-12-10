@@ -424,6 +424,20 @@ def _register_gestion_capabilities():
         'gestion'
     )
     register_capability(
+        'confirm_orders',
+        'Confirmar Pedidos',
+        'Confirmar pedidos y reservar su stock',
+        'Pedidos',
+        'gestion'
+    )
+    register_capability(
+        'cancel_orders',
+        'Cancelar Pedidos',
+        'Cancelar pedidos y liberar el stock reservado',
+        'Pedidos',
+        'gestion'
+    )
+    register_capability(
         'deliver_orders',
         'Entregar Pedidos',
         'Marcar pedidos como entregados y descontar su stock',

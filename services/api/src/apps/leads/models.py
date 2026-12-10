@@ -24,7 +24,7 @@ import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, Q
 
 from .crypto import decrypt_agent_secret, encrypt_agent_secret
@@ -60,6 +60,14 @@ class AgentInstance(models.Model):
     is_enabled = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     disabled_at = models.DateTimeField(null=True, blank=True)
+    # Instancia dedicada: solo opera canales de este negocio (vacío = compartida).
+    # Se cambia solo con `services.agent_instance_scope.set_instance_scope`
+    # (valida los canales existentes bajo lock); `AgentChannel.save()` y cada
+    # resolución de canal lo verifican y niegan cualquier inconsistencia.
+    dedicated_business = models.ForeignKey(
+        'business.Business', null=True, blank=True, on_delete=models.PROTECT,
+        related_name='dedicated_agent_instances',
+    )
 
     class Meta:
         ordering = ['external_id']
@@ -73,6 +81,14 @@ class AgentInstance(models.Model):
             if stored is not None and stored != self.external_id:
                 raise ValueError('AgentInstance.external_id is immutable.')
         super().save(*args, **kwargs)
+
+    @property
+    def is_dedicated(self) -> bool:
+        return self.dedicated_business_id is not None
+
+    def serves_business(self, business_id) -> bool:
+        """Compartida: cualquier negocio. Dedicada: solo el suyo."""
+        return self.dedicated_business_id is None or self.dedicated_business_id == business_id
 
     def __str__(self) -> str:
         return f'{self.name} ({self.external_id})'
@@ -209,7 +225,26 @@ class AgentChannel(models.Model):
             )
             if owner is not None and owner != self.business_id:
                 raise ValidationError('La autorización de WhatsApp pertenece a otro negocio.')
-        super().save(*args, **kwargs)
+        # Instancia dedicada: solo canales de su negocio, al crear el canal o al
+        # cambiarle instancia/negocio (también desde el admin de Django). Se
+        # bloquea la fila de la instancia (FOR NO KEY UPDATE, el mismo lock que
+        # `set_instance_scope`) hasta el commit: una dedicación concurrente
+        # espera a este guardado y lo ve, o este guardado espera y la ve. No se
+        # exige en otros guardados (p. ej. desactivar o registrar evidencia)
+        # para que un canal inconsistente pueda desactivarse; el acceso ya lo
+        # niega cada resolución. `update()`/`bulk_create` no pasan por acá.
+        update_fields = kwargs.get('update_fields')
+        if not (self._state.adding or update_fields is None or {'agent_instance', 'business'} & set(update_fields)):
+            super().save(*args, **kwargs)
+            return
+        with transaction.atomic():
+            dedicated = (
+                AgentInstance.objects.select_for_update(no_key=True).filter(pk=self.agent_instance_id)
+                .values_list('dedicated_business_id', flat=True).first()
+            )
+            if dedicated is not None and dedicated != self.business_id:
+                raise ValidationError('La instancia del agente está dedicada a otro negocio.')
+            super().save(*args, **kwargs)
 
 
 class Lead(models.Model):
