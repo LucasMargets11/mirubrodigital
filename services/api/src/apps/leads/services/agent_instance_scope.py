@@ -91,3 +91,59 @@ def set_instance_scope(*, instance_id, business) -> tuple[AgentInstance, bool]:
         instance.dedicated_business_id = target
         instance.save(update_fields=['dedicated_business'])
         return instance, True
+
+
+INSTANCE_INCONSISTENT = 'agent_instance_scope_inconsistent'
+
+
+def suspend_instance(*, instance_id) -> tuple[AgentInstance, int]:
+    """Deja la instancia inoperable de forma que también lo respete una imagen
+    que no conozca `dedicated_business`: `is_enabled=False` y TODAS sus
+    credenciales HMAC revocadas (la revocación es definitiva). Es el paso
+    previo obligatorio a volver a una imagen sin aislamiento.
+
+    Devuelve (instancia, credenciales revocadas ahora). Idempotente.
+    """
+    from django.utils import timezone
+
+    from ..models import AgentCredential
+
+    with transaction.atomic():
+        instance = lock_instance_for_channel(instance_id)
+        now = timezone.now()
+        if instance.is_enabled:
+            instance.is_enabled = False
+            instance.disabled_at = now
+            instance.save(update_fields=['is_enabled', 'disabled_at'])
+        revoked = AgentCredential.objects.filter(agent_instance=instance).exclude(
+            status=AgentCredential.Status.REVOKED,
+        ).update(status=AgentCredential.Status.REVOKED, revoked_at=now)
+        logger.warning(
+            'agent_instance_suspended instance=%s dedicated_business=%s revoked_credentials=%s',
+            instance.external_id, instance.dedicated_business_id, revoked,
+        )
+        return instance, revoked
+
+
+def resume_instance(*, instance_id) -> AgentInstance:
+    """Rehabilita una instancia suspendida. Solo existe en versiones que
+    aplican el aislamiento: correrlo es la prueba de que la imagen lo respeta.
+
+    Rechaza si quedó algún canal (activo o histórico) de otro negocio en una
+    dedicada. No reactiva credenciales: las revocadas siguen revocadas y el
+    agente necesita una credencial nueva (`--key-id … --secret-stdin`).
+    """
+    with transaction.atomic():
+        instance = lock_instance_for_channel(instance_id)
+        if instance.is_dedicated and AgentChannel.objects.filter(agent_instance=instance).exclude(
+            business_id=instance.dedicated_business_id,
+        ).exists():
+            raise AgentInstanceScopeError(
+                INSTANCE_INCONSISTENT,
+                'La instancia dedicada tiene canales de otro negocio: no se rehabilita.',
+            )
+        if not instance.is_enabled:
+            instance.is_enabled = True
+            instance.disabled_at = None
+            instance.save(update_fields=['is_enabled', 'disabled_at'])
+        return instance

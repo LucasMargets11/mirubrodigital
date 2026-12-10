@@ -24,7 +24,7 @@ import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, Q
 
 from .crypto import decrypt_agent_secret, encrypt_agent_secret
@@ -226,20 +226,25 @@ class AgentChannel(models.Model):
             if owner is not None and owner != self.business_id:
                 raise ValidationError('La autorización de WhatsApp pertenece a otro negocio.')
         # Instancia dedicada: solo canales de su negocio, al crear el canal o al
-        # cambiarle instancia/negocio. Los servicios que crean canales además
-        # bloquean la instancia (carrera con un cambio de alcance); esto es la
-        # red de seguridad para cualquier otro camino. No se exige en otros
-        # guardados (p. ej. desactivar o registrar evidencia) para que un canal
-        # inconsistente pueda desactivarse; el acceso ya lo niega cada resolución.
+        # cambiarle instancia/negocio (también desde el admin de Django). Se
+        # bloquea la fila de la instancia (FOR NO KEY UPDATE, el mismo lock que
+        # `set_instance_scope`) hasta el commit: una dedicación concurrente
+        # espera a este guardado y lo ve, o este guardado espera y la ve. No se
+        # exige en otros guardados (p. ej. desactivar o registrar evidencia)
+        # para que un canal inconsistente pueda desactivarse; el acceso ya lo
+        # niega cada resolución. `update()`/`bulk_create` no pasan por acá.
         update_fields = kwargs.get('update_fields')
-        if self._state.adding or update_fields is None or {'agent_instance', 'business'} & set(update_fields):
+        if not (self._state.adding or update_fields is None or {'agent_instance', 'business'} & set(update_fields)):
+            super().save(*args, **kwargs)
+            return
+        with transaction.atomic():
             dedicated = (
-                AgentInstance.objects.filter(pk=self.agent_instance_id)
+                AgentInstance.objects.select_for_update(no_key=True).filter(pk=self.agent_instance_id)
                 .values_list('dedicated_business_id', flat=True).first()
             )
             if dedicated is not None and dedicated != self.business_id:
                 raise ValidationError('La instancia del agente está dedicada a otro negocio.')
-        super().save(*args, **kwargs)
+            super().save(*args, **kwargs)
 
 
 class Lead(models.Model):

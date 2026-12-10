@@ -15,9 +15,14 @@ class AgentInstanceAdmin(admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         # external_id es inmutable una vez creado (AgentInstance.save()).
-        if obj is not None:
-            return [*self.readonly_fields, "external_id"]
-        return self.readonly_fields
+        if obj is None:
+            return self.readonly_fields
+        fields = [*self.readonly_fields, "external_id"]
+        if obj.is_dedicated:
+            # Rehabilitar una dedicada exige `provision_agent --resume-instance`
+            # (verifica que no haya canales de otro negocio).
+            fields += ["is_enabled", "disabled_at"]
+        return fields
 
 
 @admin.register(AgentCredential)

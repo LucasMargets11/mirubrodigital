@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 import uuid
 from datetime import timedelta
 from unittest import mock
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
-from django.test import TestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -27,7 +30,7 @@ from apps.appointments.models import AppointmentAIUsageAuthorization
 from apps.appointments.tests.test_ai_usage_s8a import AT
 from apps.appointments.tests.test_ai_usage_s8b import AIUsagePolicyFixture
 from apps.leads.management.commands.provision_agent import SECRET_ENV
-from apps.leads.models import AgentAIExecution, AgentChannel, AgentInstance, Lead, ReceptionistConfig
+from apps.leads.models import AgentAIExecution, AgentChannel, AgentCredential, AgentInstance, Lead, ReceptionistConfig
 from apps.leads.services import agent_instance_scope as scope
 from apps.leads.services import whatsapp_link as wl
 
@@ -370,3 +373,164 @@ class ProvisionCommandTests(TestCase):
     def test_unknown_dedicated_business(self):
         with self.assertRaisesMessage(CommandError, 'no existe'):
             self.run_cmd('--external-id', 'dedicated-dev', '--dedicated-business-id', '999999999')
+
+
+# ── Suspensión (vuelta atrás que falla cerrada) ──────────────────────────────
+
+class SuspensionCredentialTests(credential_04c._Base):
+    """Lo que respeta también una imagen sin `dedicated_business`: instancia
+    deshabilitada y credenciales revocadas cortan la autenticación misma."""
+
+    def test_suspend_cuts_authentication_and_resume_needs_new_credential(self):
+        dedicate(self.instance, self.business)
+        self.ok(self.get())
+        instance, revoked = scope.suspend_instance(instance_id=self.instance.pk)
+        self.assertFalse(instance.is_enabled)
+        self.assertEqual(revoked, 1)
+        self.credential.refresh_from_db()
+        self.assertEqual(self.credential.status, AgentCredential.Status.REVOKED)
+        self.assertEqual(self.get().status_code, 401)
+        # Rehabilitar no revive la credencial revocada.
+        scope.resume_instance(instance_id=self.instance.pk)
+        self.assertEqual(self.get().status_code, 401)
+        fresh = make_credential(self.instance, key_id=f'key-{uuid.uuid4().hex[:8]}')
+        self.assertEqual(self.ok(self.get(credential=fresh))['business_id'], self.business.pk)
+
+    def test_suspend_is_idempotent(self):
+        scope.suspend_instance(instance_id=self.instance.pk)
+        self.assertEqual(scope.suspend_instance(instance_id=self.instance.pk)[1], 0)
+
+
+class SuspensionScopeTests(TestCase):
+    def setUp(self):
+        self.business = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.instance = make_instance(f'agent-{uuid.uuid4().hex[:8]}')
+
+    def test_resume_rejects_dedicated_with_foreign_channel(self):
+        # Lo que dejaría una imagen anterior que no respetó la dedicación.
+        make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE, is_active=False)
+        force_dedication(self.instance, self.business)
+        scope.suspend_instance(instance_id=self.instance.pk)
+        with self.assertRaises(scope.AgentInstanceScopeError) as ctx:
+            scope.resume_instance(instance_id=self.instance.pk)
+        self.assertEqual(ctx.exception.code, scope.INSTANCE_INCONSISTENT)
+        self.instance.refresh_from_db()
+        self.assertFalse(self.instance.is_enabled)
+
+    def test_resume_consistent_dedicated_and_shared(self):
+        make_channel(self.instance, self.business)
+        dedicate(self.instance, self.business)
+        scope.suspend_instance(instance_id=self.instance.pk)
+        self.assertTrue(scope.resume_instance(instance_id=self.instance.pk).is_enabled)
+        shared = make_instance(f'shared-{uuid.uuid4().hex[:8]}')
+        make_channel(shared, self.other, phone_number_id=OTHER_PHONE)
+        scope.suspend_instance(instance_id=shared.pk)
+        self.assertTrue(scope.resume_instance(instance_id=shared.pk).is_enabled)
+
+    def test_admin_cannot_reenable_dedicated(self):
+        from django.contrib.admin.sites import site
+        instance, _ = dedicate(self.instance, self.business)
+        admin_obj = site._registry[AgentInstance]
+        self.assertIn('is_enabled', admin_obj.get_readonly_fields(None, instance))
+        shared = make_instance(f'shared-{uuid.uuid4().hex[:8]}')
+        self.assertNotIn('is_enabled', admin_obj.get_readonly_fields(None, shared))
+
+
+@override_settings(AGENT_SECRET_ENCRYPTION_KEY=TEST_KEY)
+class SuspensionCommandTests(TestCase):
+    def setUp(self):
+        self.business = make_business(f'prov-{uuid.uuid4().hex[:6]}')
+        self.instance = make_instance('dedicated-dev')
+        make_credential(self.instance, key_id='k-old')
+        dedicate(self.instance, self.business)
+
+    run_cmd = ProvisionCommandTests.run_cmd
+
+    def test_suspend_and_resume(self):
+        out = self.run_cmd('--external-id', 'dedicated-dev', '--suspend-instance')
+        self.assertIn('SUSPENDIDA', out)
+        self.assertIn('1 credencial(es) revocada(s)', out)
+        self.instance.refresh_from_db()
+        self.assertFalse(self.instance.is_enabled)
+        out = self.run_cmd('--external-id', 'dedicated-dev', '--resume-instance')
+        self.assertIn('rehabilitada', out)
+        self.assertIn('Sin credencial activa', out)
+
+    def test_options_are_exclusive(self):
+        with self.assertRaises(CommandError):
+            self.run_cmd('--external-id', 'dedicated-dev', '--suspend-instance', '--resume-instance')
+        with self.assertRaisesMessage(CommandError, 'van solo con --external-id'):
+            self.run_cmd('--external-id', 'dedicated-dev', '--suspend-instance', '--key-id', 'k2')
+        with self.assertRaisesMessage(CommandError, 'no existe'):
+            self.run_cmd('--external-id', 'missing-dev', '--resume-instance')
+
+
+# ── Carreras reales (dos conexiones) ─────────────────────────────────────────
+
+class ScopeRaceTests(TransactionTestCase):
+    """Dedicar y crear/reasignar canales sobre la misma instancia se serializan
+    por el lock de la fila de la instancia: el segundo espera y ve al primero."""
+
+    available_apps = list(settings.INSTALLED_APPS)
+
+    def setUp(self):
+        self.business = make_business(f'race-{uuid.uuid4().hex[:6]}')
+        self.other = make_business(f'race-{uuid.uuid4().hex[:6]}')
+        self.instance = make_instance(f'race-{uuid.uuid4().hex[:8]}')
+
+    def _in_thread(self, fn):
+        result = {}
+
+        def run():
+            try:
+                result['value'] = fn()
+            except Exception as exc:  # noqa: BLE001 — se inspecciona en el test
+                result['error'] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread, result
+
+    def _assert_blocked(self, thread):
+        thread.join(timeout=0.5)
+        self.assertTrue(thread.is_alive(), 'la segunda transacción debía esperar el lock de la instancia')
+
+    def test_dedication_waits_for_concurrent_foreign_channel(self):
+        with transaction.atomic():
+            make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)  # bloquea la instancia
+            thread, result = self._in_thread(lambda: dedicate(self.instance, self.business))
+            self._assert_blocked(thread)
+        thread.join(timeout=10)
+        self.assertIsInstance(result.get('error'), scope.AgentInstanceScopeError)
+        self.assertEqual(result['error'].code, scope.SCOPE_CONFLICT)
+        self.assertIsNone(AgentInstance.objects.get(pk=self.instance.pk).dedicated_business_id)
+
+    def test_foreign_channel_waits_for_concurrent_dedication(self):
+        with transaction.atomic():
+            dedicate(self.instance, self.business)  # bloquea la instancia hasta el commit
+            thread, result = self._in_thread(
+                lambda: make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE),
+            )
+            self._assert_blocked(thread)
+        thread.join(timeout=10)
+        self.assertIsInstance(result.get('error'), ValidationError)
+        self.assertFalse(AgentChannel.objects.filter(agent_instance=self.instance).exists())
+
+    def test_reassignment_waits_for_concurrent_dedication(self):
+        shared = make_instance(f'race-{uuid.uuid4().hex[:8]}')
+        channel = make_channel(shared, self.other, phone_number_id=OTHER_PHONE)
+
+        def move():
+            channel.agent_instance = self.instance
+            channel.save(update_fields=['agent_instance'])
+
+        with transaction.atomic():
+            dedicate(self.instance, self.business)
+            thread, result = self._in_thread(move)
+            self._assert_blocked(thread)
+        thread.join(timeout=10)
+        self.assertIsInstance(result.get('error'), ValidationError)
+        self.assertEqual(AgentChannel.objects.get(pk=channel.pk).agent_instance_id, shared.pk)

@@ -33,6 +33,15 @@ Alcance de la instancia (compartida por defecto):
   # Volverla compartida
   python manage.py provision_agent --external-id X --shared-instance
 
+Suspensión (falla cerrada, también para imágenes sin aislamiento):
+
+  # ANTES de volver a una imagen que no respete dedicated_business, con el bot
+  # detenido: is_enabled=False y TODAS sus credenciales revocadas.
+  python manage.py provision_agent --external-id X --suspend-instance
+  # Solo con una versión que aplique el aislamiento: rechaza si hay canales de
+  # otro negocio. No reactiva credenciales: crear una nueva (--key-id k2).
+  python manage.py provision_agent --external-id X --resume-instance
+
 Credenciales HMAC del agente y clave de cifrado (PROD-13D):
 
   # Rotación sin corte: alta de la nueva (--key-id k2), el bot pasa a k2, y luego
@@ -96,6 +105,11 @@ class Command(BaseCommand):
                                  help='Dedicar la instancia a este negocio (solo operará sus canales)')
         scope_group.add_argument('--shared-instance', action='store_true',
                                  help='Volver la instancia compartida (cualquier negocio)')
+        state_group = parser.add_mutually_exclusive_group()
+        state_group.add_argument('--suspend-instance', action='store_true',
+                                 help='Deshabilitar la instancia y revocar todas sus credenciales (antes de un rollback)')
+        state_group.add_argument('--resume-instance', action='store_true',
+                                 help='Rehabilitar una instancia suspendida (requiere alcance consistente)')
         parser.add_argument('--provider', choices=AgentChannel.Provider.values, default=AgentChannel.Provider.WHATSAPP_CLOUD)
         parser.add_argument('--phone-number-id')
         # ── PROD-04B: autorizaciones de WhatsApp ──
@@ -135,6 +149,8 @@ class Command(BaseCommand):
             return self._credential_status(
                 opts['retire_credential'] or opts['revoke_credential'], revoke=bool(opts['revoke_credential']),
             )
+        if opts['suspend_instance'] or opts['resume_instance']:
+            return self._instance_state(opts)
         maintenance = opts['rotate_whatsapp_authorization'] or opts['revoke_whatsapp_authorization']
         if maintenance:
             return self._maintenance(opts)
@@ -357,6 +373,36 @@ class Command(BaseCommand):
         instance.save()
         self.stdout.write(self.style.SUCCESS(f'AgentInstance creada: id={instance.pk} external_id={instance.external_id}'))
         return instance
+
+    def _instance_state(self, opts) -> None:
+        others = [k for k in ('key_id', 'secret_stdin', 'business_id', 'phone_number_id', 'dedicated_business_id',
+                              'shared_instance', 'create_whatsapp_authorization', 'whatsapp_authorization_id')
+                  if opts.get(k)]
+        if not opts['external_id'] or others:
+            raise CommandError('--suspend-instance/--resume-instance van solo con --external-id.')
+        instance = AgentInstance.objects.filter(external_id=opts['external_id']).first()
+        if instance is None:
+            raise CommandError(f"AgentInstance {opts['external_id']} no existe.")
+        if opts['suspend_instance']:
+            instance, revoked = scope.suspend_instance(instance_id=instance.pk)
+            self.stdout.write(self.style.WARNING(
+                f'AgentInstance {instance.external_id} SUSPENDIDA {self._describe_scope(instance)}: '
+                f'is_enabled=False, {revoked} credencial(es) revocada(s) ahora.'
+            ))
+            return
+        try:
+            instance = scope.resume_instance(instance_id=instance.pk)
+        except scope.AgentInstanceScopeError as exc:
+            raise CommandError(f'{exc.code}: {exc}') from exc
+        active = instance.credentials.filter(status=AgentCredential.Status.ACTIVE).count()
+        self.stdout.write(self.style.SUCCESS(
+            f'AgentInstance {instance.external_id} rehabilitada {self._describe_scope(instance)}; '
+            f'credenciales activas: {active}.'
+        ))
+        if not active:
+            self.stdout.write(self.style.WARNING(
+                '  Sin credencial activa: crear una nueva con --key-id <nuevo> --secret-stdin.'
+            ))
 
     @staticmethod
     def _describe_scope(instance: AgentInstance) -> str:
