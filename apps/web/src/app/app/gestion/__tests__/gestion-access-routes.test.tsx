@@ -20,10 +20,12 @@ vi.mock('@/lib/api/server', () => ({
 }));
 vi.mock('@/app/app/gestion/dashboard/dashboard-client', () => ({ DashboardClient: () => null }));
 vi.mock('@/app/app/gestion/reportes/summary-client', () => ({ ReportsSummaryClient: () => null }));
+vi.mock('@/app/app/gestion/reportes/reportes-header', () => ({ ReportesHeader: () => null }));
 
 import GestionLayout from '@/app/app/gestion/layout';
 import GestionDashboardPage from '@/app/app/gestion/dashboard/page';
 import ReportsSummaryPage from '@/app/app/gestion/reportes/page';
+import ReportsLayout from '@/app/app/gestion/reportes/layout';
 
 const SELLER = {
     view_dashboard: false, view_products: true, view_stock: true, view_sales: true, create_sales: true,
@@ -87,5 +89,11 @@ describe('rutas de Gestión según el tablero', () => {
         expect(await outcome(() => GestionDashboardPage())).toBe('RENDER');
         expect(await outcome(() => ReportsSummaryPage())).toBe('RENDER');
         expect(fetched).toContain('/api/v1/inventory/summary/');
+    });
+    it('Reportes sin ninguna pestaña permitida: a la sección permitida, no un callejón', async () => {
+        sessionRef.current = makeSession(SELLER);
+        expect(await outcome(() => ReportsLayout({ children: null }))).toBe('REDIRECT:/app/gestion/ventas');
+        sessionRef.current = makeSession({ ...SELLER, view_reports_cash: true });
+        expect(await outcome(() => ReportsLayout({ children: null }))).toBe('RENDER');
     });
 });

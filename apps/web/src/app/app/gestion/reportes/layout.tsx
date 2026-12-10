@@ -1,10 +1,9 @@
 import { ReactNode } from 'react';
 import { redirect } from 'next/navigation';
 
-import { AccessMessage } from '@/components/app/access-message';
 import { getSession } from '@/lib/auth';
 import type { Session } from '@/lib/auth/types';
-import { GESTION_REPORT_TABS } from '@/lib/gestion/access';
+import { GESTION_REPORT_TABS, gestionHomePath } from '@/lib/gestion/access';
 
 import { ReportesHeader } from './reportes-header';
 
@@ -37,13 +36,8 @@ export default async function ReportsLayout({ children }: ReportsLayoutProps) {
     });
 
     if (visibleTabs.length === 0) {
-        return (
-            <AccessMessage
-                title="Sin acceso a Reportes"
-                description="Tu plan o rol actual no permite ver el módulo de reportes."
-                hint="Contactá a un administrador para habilitarlo"
-            />
-        );
+        // Sin ninguna pestaña permitida: a la sección de Gestión que sí puede usar.
+        redirect((gestionHomePath(resolved) ?? '/app/servicios') as any);
     }
 
     return (
