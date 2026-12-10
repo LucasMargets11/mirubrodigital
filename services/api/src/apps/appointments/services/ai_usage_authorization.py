@@ -35,6 +35,13 @@ def authorize_ai_interaction(*, agent_instance, conversation_id, interaction_id,
     if len(contexts) != 1:
         raise AIUsageUnavailable('Missing or ambiguous conversation.', reason='unsafe_conversation_context')
     channel_id, business_id = contexts.pop()
+    # Instancia dedicada: una conversación de otro negocio es una inconsistencia.
+    if not agent_instance.serves_business(business_id):
+        logger.error(
+            'agent_instance_scope_inconsistent operation=ai_usage_authorization instance=%s channel=%s',
+            agent_instance.external_id, channel_id,
+        )
+        raise AIUsageUnavailable('Channel outside the dedicated instance.', reason='unsafe_conversation_context')
     # PROD-10C1.1: NO KEY UPDATE conflicts with itself and with FOR UPDATE, so
     # authorizations, policy changes, extensions and cancellations stay
     # serialized, but it does not block FOR KEY SHARE (FK checks). The

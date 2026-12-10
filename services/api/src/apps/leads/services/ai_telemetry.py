@@ -30,6 +30,7 @@ from django.db.models import Q
 
 from .. import errors
 from ..models import AgentAIExecution, AgentChannel, LeadAgentState
+from .agent_instance_scope import channel_scope_consistent
 
 logger = logging.getLogger('apps.leads.ai_telemetry')
 
@@ -71,7 +72,12 @@ def _resolve_channel(instance, phone_number_id: str, executed_at):
         .filter(agent_instance=instance, phone_number_id=phone_number_id, created_at__lte=executed_at)
         .filter(Q(deactivated_at__isnull=True) | Q(deactivated_at__gt=executed_at))[:2]
     )
-    return channels[0] if len(channels) == 1 else None
+    if len(channels) != 1:
+        return None
+    # Instancia dedicada: un canal de otro negocio no atribuye telemetría.
+    if not channel_scope_consistent(instance, channels[0], operation='ai_telemetry'):
+        return None
+    return channels[0]
 
 
 def _authorization_for(channel, interaction_id):
