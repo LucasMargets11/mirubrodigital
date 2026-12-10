@@ -591,7 +591,7 @@ class OrderListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ['id', 'number', 'customer', 'customer_name', 'status', 'status_display', 'payment_status', 'payment_status_display', 'total', 'total_paid', 'pending_balance', 'order_date', 'estimated_delivery_date', 'items_count']
+        fields = ['id', 'number', 'customer', 'customer_name', 'status', 'status_display', 'payment_status', 'payment_status_display', 'total', 'total_paid', 'pending_balance', 'order_date', 'estimated_delivery_date', 'items_count', 'created_at']
 
 class OrderCreateSerializer(serializers.ModelSerializer):
     items = serializers.ListField(child=serializers.DictField(), write_only=True)

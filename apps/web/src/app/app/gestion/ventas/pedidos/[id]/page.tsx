@@ -15,6 +15,7 @@ import {
 } from '@/features/gestion/hooks';
 
 import type { Order } from '@/features/gestion/types';
+import { formatOrderAmount, orderSummaryRows, parseAmount } from '@/features/gestion/order-amounts';
 
 export default function OrderDetailPage({ params }: { params: Promise<{ id: string }> }) {
     const router = useRouter();
@@ -131,7 +132,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                             <tfoot className="bg-slate-50 font-bold text-slate-800">
                                 <tr>
                                     <td colSpan={3} className="px-4 py-3 text-right">Total:</td>
-                                    <td className="px-4 py-3 text-right">${Number(orderData.total || (order as any).total_amount).toFixed(2)}</td>
+                                    <td className="px-4 py-3 text-right">{formatOrderAmount(parseAmount(orderData.total))}</td>
                                 </tr>
                             </tfoot>
                         </table>
@@ -228,23 +229,18 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
 
                         
                         {/* Summary */}
-                        <div className="mt-6 pt-4 border-t space-y-2 text-sm">
-                            <div className="flex justify-between">
-                                <span className="text-slate-500">Subtotal</span>
-                                <span>${Number(orderData.subtotal).toFixed(2)}</span>
-                            </div>
-                            <div className="flex justify-between">
-                                <span className="text-slate-500">Impuestos</span>
-                                <span>${Number(orderData.tax_amount).toFixed(2)}</span>
-                            </div>
-                            <div className="flex justify-between font-bold text-lg pt-2 border-t">
-                                <span>Total</span>
-                                <span>${Number(orderData.total_amount).toFixed(2)}</span>
-                            </div>
-                             <div className="flex justify-between text-green-700 pt-2">
-                                <span>Pagado</span>
-                                <span>${orderData.payments.reduce((acc: number, p: any) => acc + Number(p.amount), 0).toFixed(2)}</span>
-                            </div>
+                        <div className="mt-6 pt-4 border-t space-y-2 text-sm" data-testid="order-summary">
+                            {orderSummaryRows(orderData).map((row) => (
+                                <div
+                                    key={row.key}
+                                    className={row.emphasis
+                                        ? 'flex justify-between font-bold text-lg pt-2 border-t'
+                                        : row.key === 'paid' ? 'flex justify-between text-green-700 pt-2' : 'flex justify-between'}
+                                >
+                                    <span className={row.emphasis || row.key === 'paid' ? undefined : 'text-slate-500'}>{row.label}</span>
+                                    <span>{formatOrderAmount(row.value)}</span>
+                                </div>
+                            ))}
                         </div>
                     </div>
                 </div>
@@ -263,7 +259,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                                 className="w-full border rounded p-2"
                                 value={paymentAmount}
                                 onChange={e => setPaymentAmount(e.target.value)}
-                                placeholder={`Restante: $${(Number(orderData.total_amount) - orderData.payments.reduce((acc: number, p: any) => acc + Number(p.amount), 0)).toFixed(2)}`}
+                                placeholder={`Restante: ${formatOrderAmount(parseAmount(orderData.pending_balance))}`}
                             />
                         </div>
                         
