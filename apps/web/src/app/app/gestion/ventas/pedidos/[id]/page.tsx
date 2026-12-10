@@ -17,6 +17,13 @@ import {
 import type { Order } from '@/features/gestion/types';
 import { formatOrderAmount, orderSummaryRows, parseAmount } from '@/features/gestion/order-amounts';
 
+// Order.PaymentStatus: pending | partial | paid (antes «partial» se mostraba como pendiente).
+const PAYMENT_STATUS_BADGE = {
+    pending: { label: 'Pendiente Pago', className: 'bg-orange-100 text-orange-800' },
+    partial: { label: 'Pago parcial', className: 'bg-amber-100 text-amber-800' },
+    paid: { label: 'Pagado', className: 'bg-green-100 text-green-800' },
+} as const;
+
 export default function OrderDetailPage({ params }: { params: Promise<{ id: string }> }) {
     const router = useRouter();
     const { id: orderId } = use(params);
@@ -95,8 +102,11 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                         <span className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${getStatusColor(orderData.status)}`}>
                             {orderData.status.replace(/_/g, ' ')}
                         </span>
-                        <span className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${orderData.payment_status === 'paid' ? 'bg-green-100 text-green-800' : 'bg-orange-100 text-orange-800'}`}>
-                            {orderData.payment_status === 'paid' ? 'Pagado' : 'Pendiente Pago'}
+                        <span
+                            data-testid="order-payment-status"
+                            className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${PAYMENT_STATUS_BADGE[orderData.payment_status as keyof typeof PAYMENT_STATUS_BADGE]?.className ?? 'bg-orange-100 text-orange-800'}`}
+                        >
+                            {PAYMENT_STATUS_BADGE[orderData.payment_status as keyof typeof PAYMENT_STATUS_BADGE]?.label ?? orderData.payment_status_display ?? orderData.payment_status}
                         </span>
                     </div>
                     <p className="text-slate-500 mt-1">Cliente: {orderData.customer_name || 'Consumidor Final'}</p>
@@ -165,7 +175,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                                 <tbody className="divide-y">
                                     {orderData.payments.map((p: any) => (
                                         <tr key={p.id}>
-                                            <td className="px-4 py-2">{new Date(p.created_at).toLocaleDateString()}</td>
+                                            <td className="px-4 py-2">{new Date(p.payment_date).toLocaleDateString()}</td>
                                             <td className="px-4 py-2 capitalize">{p.payment_method}</td>
                                             <td className="px-4 py-2 text-right text-green-700 font-medium">${Number(p.amount).toFixed(2)}</td>
                                         </tr>

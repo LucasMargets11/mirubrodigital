@@ -132,4 +132,47 @@ describe('pedido: crear → abrir detalle', () => {
         expect(summary.textContent).toContain('Total—');
         expect(container.textContent).not.toContain('NaN');
     });
+    describe.each([
+        {
+            caso: 'sin pagos',
+            fields: { payment_status: 'pending', total_paid: '0.00', pending_balance: '13000.00', payments: [] },
+            badge: 'Pendiente Pago', pagado: 'Pagado$0.00', restante: 'Restante: $13000.00',
+        },
+        {
+            caso: 'pago parcial',
+            fields: {
+                payment_status: 'partial', total_paid: '5000.00', pending_balance: '8000.00',
+                payments: [{ id: 'pay-1', amount: '5000.00', payment_date: '2026-12-10T20:41:00-03:00', payment_method: 'cash', notes: '' }],
+            },
+            badge: 'Pago parcial', pagado: 'Pagado$5000.00', restante: 'Restante: $8000.00',
+        },
+        {
+            caso: 'pago completo',
+            fields: {
+                payment_status: 'paid', total_paid: '13000.00', pending_balance: '0.00',
+                payments: [
+                    { id: 'pay-1', amount: '5000.00', payment_date: '2026-12-10T20:41:00-03:00', payment_method: 'cash', notes: '' },
+                    { id: 'pay-2', amount: '8000.00', payment_date: '2026-12-10T20:42:00-03:00', payment_method: 'cash', notes: '' },
+                ],
+            },
+            badge: 'Pagado', pagado: 'Pagado$13000.00', restante: null,
+        },
+    ])('pagos: $caso', ({ fields, badge, pagado, restante }) => {
+        it('total, pagado, restante y estado salen de la API', async () => {
+            const { container } = renderDetail(orderFixture({ subtotal: '13000.00', total: '13000.00', ...fields }));
+            const summary = await screen.findByTestId('order-summary');
+            expect(summary.textContent).toContain('Total$13000.00');
+            expect(summary.textContent).toContain(pagado);
+            expect(screen.getByTestId('order-payment-status').textContent).toBe(badge);
+            expect(container.textContent).not.toContain('Invalid Date');
+            expect(container.textContent).not.toContain('NaN');
+            const button = screen.queryByRole('button', { name: 'registrar pago' });
+            if (restante === null) {
+                expect(button).toBeNull();
+            } else {
+                fireEvent.click(button!);
+                expect(screen.getByPlaceholderText(restante)).toBeTruthy();
+            }
+        });
+    });
 });

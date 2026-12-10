@@ -120,3 +120,56 @@ class OrderCreateContractTests(TestCase):
         other = _scenario()
         outsider = _login(_member(other, 'owner'), other.business)
         self.assertEqual(outsider.get(f"{ORDERS}{created['id']}/").status_code, 404)
+
+
+@override_settings(CACHES=LOCMEM)
+class OrderPaymentAmountsTests(TestCase):
+    """Importes del detalle sin pagos, con pago parcial y con pago completo.
+
+    El cobro (OrderViewSet.add_payment) se invoca directamente: hoy ninguna
+    persona puede llegar por HTTP porque el permiso 'collect_payment' no existe
+    en el registro (defecto previo, fuera de alcance). No se cambian cálculos;
+    se verifica lo que devuelve el GET del detalle tras el cálculo existente.
+    """
+
+    def setUp(self):
+        from apps.cash.models import CashSession
+
+        self.s = _scenario()
+        self.owner = _member(self.s, 'owner')
+        self.client = _login(self.owner, self.s.business)
+        CashSession.objects.create(business=self.s.business, opened_by=self.owner, status='open')
+        created = self.client.post(ORDERS, {
+            'customer': str(self.s.customer.pk),
+            'items': [{'product_id': str(self.s.A.pk), 'quantity': 2, 'unit_price': '6500.00'}],
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        self.order_id = created.json()['id']
+
+    def _pay(self, amount):
+        from types import SimpleNamespace
+
+        from apps.sales.views import OrderViewSet
+
+        view = OrderViewSet()
+        view.get_object = lambda: Order.objects.get(pk=self.order_id)
+        request = SimpleNamespace(user=self.owner, data={'amount': amount, 'method': 'cash'})
+        response = OrderViewSet.add_payment(view, request, pk=self.order_id)
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def _detail(self):
+        body = self.client.get(f'{ORDERS}{self.order_id}/').json()
+        return (body['payment_status'], Decimal(body['total']), Decimal(body['total_paid']),
+                Decimal(body['pending_balance']), [Decimal(p['amount']) for p in body['payments']],
+                [p['payment_date'] is not None for p in body['payments']])
+
+    def test_sin_pagos_parcial_y_completo(self):
+        self.assertEqual(self._detail(), ('pending', Decimal('13000'), Decimal('0'), Decimal('13000'), [], []))
+        self._pay('5000')
+        self.assertEqual(self._detail(),
+                         ('partial', Decimal('13000'), Decimal('5000'), Decimal('8000'), [Decimal('5000')], [True]))
+        self._pay('8000')
+        status, total, paid, pending, amounts, dated = self._detail()
+        self.assertEqual((status, total, paid, pending), ('paid', Decimal('13000'), Decimal('13000'), Decimal('0')))
+        self.assertEqual(sorted(amounts), [Decimal('5000'), Decimal('8000')])
+        self.assertEqual(dated, [True, True])
