@@ -41,7 +41,13 @@ def authorize_ai_interaction(*, agent_instance, conversation_id, interaction_id,
     # attention PATCH holds the config and then inserts its audit row (FK to
     # Business): with FOR UPDATE here, waiting on the config was a deadlock.
     business = Business.objects.select_for_update(no_key=True).get(pk=business_id)
-    if not AgentChannel.objects.select_for_update().filter(
+    # The channel too: NO KEY UPDATE still serializes against deactivation and
+    # reassignment (UPDATE/DELETE of the row), but lets a concurrent lead/state
+    # write finish its FK checks (KEY SHARE on Business, then on the channel).
+    # With FOR UPDATE that write waited on the channel while it held KEY SHARE
+    # on Business, which the engine's FOR UPDATE on Business below waits for:
+    # deadlock (503 agent_sync_unavailable).
+    if not AgentChannel.objects.select_for_update(no_key=True).filter(
         pk=channel_id, business=business, agent_instance=agent_instance, is_active=True,
     ).exists():
         raise AIUsageUnavailable('Inactive channel.', reason='unsafe_conversation_context')
