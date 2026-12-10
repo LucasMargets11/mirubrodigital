@@ -147,3 +147,65 @@ def resume_instance(*, instance_id) -> AgentInstance:
             instance.disabled_at = None
             instance.save(update_fields=['is_enabled', 'disabled_at'])
         return instance
+
+
+CHANNEL_ACTIVE = 'agent_channel_still_active'
+SAME_INSTANCE = 'agent_channel_same_instance'
+CHANNEL_REASSIGNED_ACTION = 'AGENT_CHANNEL_INSTANCE_REASSIGNED'
+
+
+def reassign_channel(*, channel_id, target_instance_id, actor, reason: str) -> AgentChannel:
+    """Corrige la asociación de un canal ajeno conservando su historia.
+
+    Es la forma admitida de destrabar una instancia dedicada con un canal de
+    otro negocio (activo o histórico): el canal, ya DESACTIVADO, pasa a una
+    instancia que sirva a su propio negocio (compartida o dedicada a él). No
+    se borra nada: el canal conserva id, número, leads y evidencia; las
+    ejecuciones y la telemetría de IA guardan la instancia que las procesó.
+    Queda un registro de auditoría obligatorio (misma transacción).
+
+    Nunca vuelve compartida a la instancia de origen.
+    """
+    from apps.accounts.platform_audit import record_platform_action
+
+    from .whatsapp_authorizations import _require_admin
+
+    _require_admin(actor)
+    reason = (reason or '').strip()
+    if not reason:
+        raise ValueError('reason es obligatorio.')
+    with transaction.atomic():
+        channel = AgentChannel.objects.select_for_update().select_related('business').get(pk=channel_id)
+        if channel.agent_instance_id == target_instance_id:
+            raise AgentInstanceScopeError(SAME_INSTANCE, 'El canal ya está en esa instancia.')
+        # Orden fijo de locks (por pk) para no bloquearse con otra reasignación.
+        locked = {
+            i.pk: i for i in AgentInstance.objects.select_for_update(no_key=True)
+            .filter(pk__in=[channel.agent_instance_id, target_instance_id]).order_by('pk')
+        }
+        source, target = locked[channel.agent_instance_id], locked[target_instance_id]
+        if channel.is_active:
+            raise AgentInstanceScopeError(
+                CHANNEL_ACTIVE, 'Desactivar el canal antes de reasignarlo (no se mueve tráfico vivo).',
+            )
+        require_instance_serves(target, channel.business_id)
+        record_platform_action(
+            action=CHANNEL_REASSIGNED_ACTION, actor=actor, business=channel.business,
+            entity_type='agent_channel', entity_id=str(channel.pk),
+            details={
+                'reason': reason,
+                'phone_number_id': channel.phone_number_id,
+                'from_instance': source.external_id,
+                'from_dedicated_business_id': source.dedicated_business_id,
+                'to_instance': target.external_id,
+                'to_dedicated_business_id': target.dedicated_business_id,
+                'deactivated_at': channel.deactivated_at.isoformat() if channel.deactivated_at else None,
+            },
+        )
+        channel.agent_instance = target
+        channel.save(update_fields=['agent_instance'])
+        logger.warning(
+            'agent_channel_reassigned channel=%s business=%s from=%s to=%s',
+            channel.pk, channel.business_id, source.external_id, target.external_id,
+        )
+        return channel

@@ -73,6 +73,35 @@ manuales deliberadas (rehabilitarla en el admin y crear una credencial nueva):
    bot, `deploy.sh check-secrets`, consulta de verificación (0 filas) y
    `deploy.sh deploy <tag>`.
 
-Si `--resume-instance` rechaza, desactivar el canal ajeno, o crear otra
-instancia para ese negocio, y repetir. Nunca volver la instancia compartida
-para destrabar el arranque.
+### Si `--resume-instance` rechaza: corregir el canal ajeno
+
+La validación cuenta también los canales **desactivados**: la historia de un
+canal (leads, ejecuciones y telemetría de IA) se resuelve sobre él aunque esté
+inactivo. Por eso **desactivar el canal ajeno no alcanza**, y tampoco se borra.
+La única corrección admitida es moverlo a una instancia que sirva a su propio
+negocio, conservando su historia:
+
+1. Identificar los canales ajenos (consulta de verificación de arriba) y
+   desactivar los que sigan activos, por el procedimiento habitual (panel de
+   Mi Rubro o desactivación de emergencia).
+2. Elegir la instancia destino: una compartida o una dedicada **al negocio del
+   canal**. Nunca la dedicada de origen vuelta compartida.
+3. Reasignar cada canal (personal de plataforma; motivo obligatorio):
+   ```
+   python manage.py provision_agent --reassign-channel <uuid-del-canal> \
+     --to-instance <external_id destino> --reason "<motivo>" --actor-email <ops@…>
+   ```
+   En una sola transacción, con locks de ambas instancias en orden fijo:
+   - rechaza un canal activo (`agent_channel_still_active`) y un destino que no
+     sirva a su negocio (`agent_instance_business_mismatch`);
+   - registra `AGENT_CHANNEL_INSTANCE_REASSIGNED` en la auditoría (negocio del
+     canal, número, instancia y dedicación de origen y destino, motivo, fecha de
+     desactivación); sin auditoría no hay cambio;
+   - el canal conserva id, número, evidencia y leads. Los estados de lead, las
+     ejecuciones y la telemetría de IA conservan la instancia que efectivamente
+     los procesó.
+4. Repetir la consulta de verificación (0 filas) y `--resume-instance`.
+
+`--shared-instance` **no** es una forma admitida de destrabar la reactivación:
+dejaría la instancia, y la credencial del cliente, disponible para cualquier
+negocio.

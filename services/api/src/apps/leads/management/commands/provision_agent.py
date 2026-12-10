@@ -41,6 +41,11 @@ Suspensión (falla cerrada, también para imágenes sin aislamiento):
   # Solo con una versión que aplique el aislamiento: rechaza si hay canales de
   # otro negocio. No reactiva credenciales: crear una nueva (--key-id k2).
   python manage.py provision_agent --external-id X --resume-instance
+  # Un canal de otro negocio (activo o histórico) impide dedicar o rehabilitar:
+  # desactivarlo NO alcanza. Se corrige moviéndolo, desactivado, a una
+  # instancia que sirva a su negocio (con auditoría; no se borra historia):
+  python manage.py provision_agent --reassign-channel <uuid> --to-instance Y \
+      --reason "..." --actor-email ops@x
 
 Credenciales HMAC del agente y clave de cifrado (PROD-13D):
 
@@ -110,6 +115,10 @@ class Command(BaseCommand):
                                  help='Deshabilitar la instancia y revocar todas sus credenciales (antes de un rollback)')
         state_group.add_argument('--resume-instance', action='store_true',
                                  help='Rehabilitar una instancia suspendida (requiere alcance consistente)')
+        parser.add_argument('--reassign-channel', metavar='CHANNEL_UUID',
+                            help='Mover un canal DESACTIVADO a --to-instance (corrige un canal ajeno con auditoría)')
+        parser.add_argument('--to-instance', metavar='EXTERNAL_ID')
+        parser.add_argument('--reason', help='Motivo (obligatorio con --reassign-channel; queda auditado)')
         parser.add_argument('--provider', choices=AgentChannel.Provider.values, default=AgentChannel.Provider.WHATSAPP_CLOUD)
         parser.add_argument('--phone-number-id')
         # ── PROD-04B: autorizaciones de WhatsApp ──
@@ -151,6 +160,8 @@ class Command(BaseCommand):
             )
         if opts['suspend_instance'] or opts['resume_instance']:
             return self._instance_state(opts)
+        if opts['reassign_channel'] or opts['to_instance']:
+            return self._reassign_channel(opts)
         maintenance = opts['rotate_whatsapp_authorization'] or opts['revoke_whatsapp_authorization']
         if maintenance:
             return self._maintenance(opts)
@@ -373,6 +384,32 @@ class Command(BaseCommand):
         instance.save()
         self.stdout.write(self.style.SUCCESS(f'AgentInstance creada: id={instance.pk} external_id={instance.external_id}'))
         return instance
+
+    def _reassign_channel(self, opts) -> None:
+        if not (opts['reassign_channel'] and opts['to_instance'] and (opts['reason'] or '').strip()):
+            raise CommandError('--reassign-channel requiere --to-instance, --reason y --actor-email.')
+        if opts['external_id'] or opts['business_id'] or opts['phone_number_id'] or opts['key_id']:
+            raise CommandError('--reassign-channel no se combina con otras operaciones.')
+        actor = self._actor(opts)
+        target = AgentInstance.objects.filter(external_id=opts['to_instance']).first()
+        if target is None:
+            raise CommandError(f"AgentInstance {opts['to_instance']} no existe.")
+        try:
+            channel = scope.reassign_channel(
+                channel_id=opts['reassign_channel'], target_instance_id=target.pk, actor=actor, reason=opts['reason'],
+            )
+        except AgentChannel.DoesNotExist as exc:
+            raise CommandError('El canal no existe.') from exc
+        except (ValidationError, ValueError) as exc:
+            raise CommandError(f'Canal inválido: {exc}') from exc
+        except scope.AgentInstanceScopeError as exc:
+            raise CommandError(f'{exc.code}: {exc}') from exc
+        except wa.WhatsAppAuthorizationError as exc:
+            raise CommandError(f'{exc.code}: {exc}') from exc
+        self.stdout.write(self.style.SUCCESS(
+            f'AgentChannel {channel.pk} (business {channel.business_id}) reasignado a {target.external_id} '
+            f'{self._describe_scope(target)}; auditado.'
+        ))
 
     def _instance_state(self, opts) -> None:
         others = [k for k in ('key_id', 'secret_stdin', 'business_id', 'phone_number_id', 'dedicated_business_id',

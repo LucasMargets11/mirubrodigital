@@ -19,6 +19,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import connection, transaction
@@ -39,7 +40,7 @@ from . import test_agent_whatsapp_credential_04c as credential_04c
 from . import test_ai_telemetry_02e4a as telemetry_02e4a
 from . import test_whatsapp_link_10b2 as link_10b2
 from .agent_client import encode, lead_path, sign_headers
-from .factories import SECRET, TEST_KEY, make_business, make_channel, make_credential, make_instance
+from .factories import SECRET, TEST_KEY, make_business, make_channel, make_credential, make_instance, make_state
 from .test_receiver_api import ProposalReceiverTestBase, ReceiverTestBase
 from .test_receptionist_config_03a import complete
 
@@ -534,3 +535,94 @@ class ScopeRaceTests(TransactionTestCase):
         thread.join(timeout=10)
         self.assertIsInstance(result.get('error'), ValidationError)
         self.assertEqual(AgentChannel.objects.get(pk=channel.pk).agent_instance_id, shared.pk)
+
+
+# ── Corrección de un canal ajeno (reasignación trazable) ─────────────────────
+
+class ReassignChannelTests(TestCase):
+    """Desactivar un canal ajeno no alcanza (la validación cuenta los
+    históricos): se mueve, desactivado, a una instancia de su negocio, con
+    auditoría, sin borrar historia ni volver compartida la dedicada."""
+
+    def setUp(self):
+        from apps.billing.tests.test_reception_service_02b import _superadmin
+        self.actor = _superadmin()
+        self.business = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.other = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        self.instance = make_instance(f'agent-{uuid.uuid4().hex[:8]}')
+        self.other_instance = make_instance(f'other-{uuid.uuid4().hex[:8]}')
+        # Lo que dejaría una imagen sin aislamiento: canal ajeno en la dedicada.
+        self.foreign = make_channel(self.instance, self.other, phone_number_id=OTHER_PHONE)
+        force_dedication(self.instance, self.business)
+        scope.suspend_instance(instance_id=self.instance.pk)
+
+    def deactivate(self):
+        self.foreign.is_active, self.foreign.deactivated_at = False, timezone.now()
+        self.foreign.save(update_fields=['is_active', 'deactivated_at'])
+
+    def reassign(self, **kw):
+        return scope.reassign_channel(
+            channel_id=self.foreign.pk, target_instance_id=kw.pop('target', self.other_instance).pk,
+            actor=kw.pop('actor', self.actor), reason=kw.pop('reason', 'canal ajeno de una imagen sin aislamiento'),
+        )
+
+    def test_deactivating_is_not_enough(self):
+        self.deactivate()
+        with self.assertRaises(scope.AgentInstanceScopeError) as ctx:
+            scope.resume_instance(instance_id=self.instance.pk)
+        self.assertEqual(ctx.exception.code, scope.INSTANCE_INCONSISTENT)
+
+    def test_reassign_unblocks_resume_keeps_history_and_dedication(self):
+        from apps.accounts.models import AccessAuditLog
+        self.deactivate()
+        state = make_state(Lead.objects.create(business=self.other), self.foreign)
+        channel = self.reassign()
+        self.assertEqual(channel.pk, self.foreign.pk)
+        self.assertEqual(channel.agent_instance_id, self.other_instance.pk)
+        self.assertFalse(channel.is_active)
+        state.refresh_from_db()  # la historia sigue en el mismo canal y conserva la instancia que la procesó
+        self.assertEqual((state.channel_id, state.agent_instance_id), (channel.pk, self.instance.pk))
+        audit = AccessAuditLog.objects.get(action=scope.CHANNEL_REASSIGNED_ACTION, entity_id=str(channel.pk))
+        self.assertEqual(audit.business_id, self.other.pk)
+        self.assertEqual(audit.details['from_instance'], self.instance.external_id)
+        self.assertEqual(audit.details['to_instance'], self.other_instance.external_id)
+        self.assertEqual(audit.details['from_dedicated_business_id'], self.business.pk)
+        instance = scope.resume_instance(instance_id=self.instance.pk)
+        self.assertTrue(instance.is_enabled)
+        self.assertEqual(instance.dedicated_business_id, self.business.pk)  # sigue dedicada
+
+    def test_active_channel_is_rejected(self):
+        with self.assertRaises(scope.AgentInstanceScopeError) as ctx:
+            self.reassign()
+        self.assertEqual(ctx.exception.code, scope.CHANNEL_ACTIVE)
+
+    def test_target_must_serve_the_channel_business(self):
+        self.deactivate()
+        third = make_business(f'biz-{uuid.uuid4().hex[:8]}')
+        dedicate(self.other_instance, third)
+        with self.assertRaises(scope.AgentInstanceScopeError) as ctx:
+            self.reassign()
+        self.assertEqual(ctx.exception.code, scope.BUSINESS_MISMATCH)
+        own = make_instance(f'own-{uuid.uuid4().hex[:8]}')
+        dedicate(own, self.other)
+        self.assertEqual(self.reassign(target=own).agent_instance_id, own.pk)  # dedicada a su negocio: sí
+
+    def test_requires_platform_actor_and_reason(self):
+        from apps.leads.services.whatsapp_authorizations import WhatsAppAuthorizationError
+        self.deactivate()
+        plain = get_user_model().objects.create_user(username=f'u-{uuid.uuid4().hex[:8]}', email=f'{uuid.uuid4().hex[:8]}@x.test')
+        with self.assertRaises(WhatsAppAuthorizationError):
+            self.reassign(actor=plain)
+        with self.assertRaises(ValueError):
+            self.reassign(reason='  ')
+        self.assertEqual(AgentChannel.objects.get(pk=self.foreign.pk).agent_instance_id, self.instance.pk)
+
+    def test_command(self):
+        self.deactivate()
+        args = ['--reassign-channel', str(self.foreign.pk), '--to-instance', self.other_instance.external_id,
+                '--reason', 'corrección', '--actor-email', self.actor.email]
+        out = io.StringIO()
+        call_command('provision_agent', *args, stdout=out)
+        self.assertIn('auditado', out.getvalue())
+        with self.assertRaisesMessage(CommandError, '--to-instance, --reason'):
+            call_command('provision_agent', '--reassign-channel', str(self.foreign.pk), stdout=io.StringIO())
