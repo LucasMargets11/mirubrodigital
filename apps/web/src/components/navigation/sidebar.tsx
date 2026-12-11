@@ -20,6 +20,8 @@ type AppLink = {
     label: string;
     featureKey?: keyof FeatureFlags;
     permissionKey?: string;
+    /** Visible con cualquiera de estos permisos (además de permissionKey, si lo hay). */
+    anyPermissionKeys?: string[];
     roleKey?: string;
     planKey?: string;
     services?: string[];
@@ -147,7 +149,12 @@ const NAV_CONFIG: Record<string, NavGroup[]> = {
             title: 'Operación',
             items: [
                 { href: '/app/operacion/caja', label: 'Caja', permissionKey: 'view_cash', featureKey: 'cash' },
-                { href: '/app/gestion/reportes', label: 'Reportes', permissionKey: 'view_dashboard' },
+                {
+                    href: '/app/gestion/reportes',
+                    label: 'Reportes',
+                    // Resumen = tablero (view_dashboard); el resto de las pestañas, sus propios permisos.
+                    anyPermissionKeys: ['view_dashboard', 'view_reports_sales', 'view_reports_cash', 'view_reports_products'],
+                },
                 {
                     label: 'Configuración',
                     permissionKey: 'manage_commercial_settings',
@@ -620,6 +627,9 @@ export function Sidebar({
                             return false;
                         }
                         if (link.permissionKey && permissions?.[link.permissionKey] !== true) {
+                            return false;
+                        }
+                        if (link.anyPermissionKeys && !link.anyPermissionKeys.some((key) => permissions?.[key] === true)) {
                             return false;
                         }
                         if (link.roleKey && link.roleKey !== role) {

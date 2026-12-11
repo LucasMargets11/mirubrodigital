@@ -15,7 +15,7 @@ from django.db.models import Sum, Count, Q, Subquery, OuterRef
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 
-from apps.accounts.permissions import HasBusinessMembership, HasPermission, HasEntitlement
+from apps.accounts.permissions import HasBusinessMembership, HasDashboardAccess, HasPermission, HasEntitlement
 from apps.tax_backup.services import (
     ensure_fiscal_profile_for_expense,
     ensure_fiscal_profile_for_fixed_expense_period,
@@ -845,6 +845,8 @@ class DashboardFinanceSummaryView(BaseTreasuryViewSet):
     """
     required_entitlement = 'gestion.treasury'
     required_permission = 'view_finance'
+    # Agregado del tablero (Inicio): además de view_finance exige view_dashboard.
+    permission_classes = BaseTreasuryViewSet.permission_classes + [HasDashboardAccess]
 
     # We don't use a real queryset but ModelViewSet requires one
     queryset = Transaction.objects.none()
