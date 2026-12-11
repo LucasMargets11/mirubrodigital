@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
-import { canCollectOrderPayment, OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
+import { canCollectOrderPayment } from '@/features/gestion/order-payment-access';
+import { OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
 import { getSession } from '@/lib/auth';
 
 // El detalle del pedido es un componente cliente: los permisos de la sesión se

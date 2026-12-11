@@ -6,11 +6,15 @@
  * - «registrar pago» solo aparece con manage_cash y el módulo de caja.
  * - Doble clic: un solo envío. Reintento tras error: misma clave.
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { canCollectOrderPayment, OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
+import { canCollectOrderPayment } from '@/features/gestion/order-payment-access';
+import { OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
 
 const mocks = vi.hoisted(() => ({
     apiPost: vi.fn(),
@@ -94,6 +98,17 @@ describe('cobro de pedido', () => {
         expect(canCollectOrderPayment({ permissions: { manage_cash: true }, features: { cash: false } })).toBe(false);
         expect(canCollectOrderPayment({ permissions: { manage_cash: false, create_sales: true }, features: {} })).toBe(false);
         expect(canCollectOrderPayment(null)).toBe(false);
+    });
+
+    it('el layout de servidor solo invoca la regla desde un módulo sin \'use client\'', () => {
+        // Regresión: invocar una función de un módulo de cliente desde el layout
+        // de servidor rompe el detalle en producción (vitest no aplica ese límite).
+        const src = (rel: string) => readFileSync(join(__dirname, '..', '..', '..', '..', '..', '..', rel), 'utf-8');
+        const layout = src('app/app/gestion/ventas/pedidos/[id]/layout.tsx');
+        expect(layout).not.toMatch(/'use client'/);
+        expect(layout).toMatch(/import \{ canCollectOrderPayment \} from '@\/features\/gestion\/order-payment-access'/);
+        expect(src('features/gestion/order-payment-access.ts')).not.toMatch(/^['"]use client['"]/m);
+        expect(src('features/gestion/order-permissions.tsx')).not.toMatch(/export function canCollectOrderPayment/);
     });
 
     it('sin permiso de caja no se ofrece cobrar', () => {
