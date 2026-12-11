@@ -15,7 +15,7 @@ from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.permissions import HasBusinessMembership, HasEntitlement, HasPermission
+from apps.accounts.permissions import HasBusinessMembership, HasDashboardAccess, HasEntitlement, HasPermission
 from apps.cash.payment_rules import is_unavailable_for_new_payment
 from apps.cash.models import Payment, CashSession, CashMovement
 from apps.inventory.services import (
@@ -188,7 +188,8 @@ class SaleCancelView(APIView):
 
 
 class SalesTodaySummaryView(APIView):
-	permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission]
+	# Agregado del tablero: además del módulo exige view_dashboard.
+	permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission, HasDashboardAccess]
 	required_permission = 'view_sales'
 
 	def get(self, request):
@@ -236,7 +237,8 @@ class SalesRecentView(APIView):
 
 
 class SalesTopProductsView(APIView):
-	permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission]
+	# Agregado del tablero: además del módulo exige view_dashboard.
+	permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission, HasDashboardAccess]
 	required_permission = 'view_sales'
 
 	def get(self, request):
