@@ -581,7 +581,9 @@ class OrderSerializer(serializers.ModelSerializer):
         fields = '__all__'
         # status solo cambia por las acciones de transición (PR3.3): un PATCH
         # no puede sacar un pedido de CANCELLED/DELIVERED ni saltear stock.
-        read_only_fields = ['number', 'created_by', 'business', 'status', 'total', 'subtotal', 'discount_total', 'surcharge_total', 'total_paid', 'pending_balance', 'created_at', 'updated_at']
+        # payment_status solo lo cambia add_payment (manage_cash): con
+        # edit_orders no se puede marcar un pedido como pagado sin cobrarlo.
+        read_only_fields = ['number', 'created_by', 'business', 'status', 'payment_status', 'total', 'subtotal', 'discount_total', 'surcharge_total', 'total_paid', 'pending_balance', 'created_at', 'updated_at']
 
 class OrderListSerializer(serializers.ModelSerializer):
     customer_name = serializers.CharField(source='customer.name', read_only=True)

@@ -272,6 +272,16 @@ class OrderPaymentTests(_Base, TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(_effects(), before)
 
+    def test_payment_status_cannot_be_set_by_patch(self):
+        # Con edit_orders (vendedor) no se marca un pedido como pagado sin
+        # cobrarlo; tampoco el dueño por PATCH: solo add_payment lo cambia.
+        for client in (_login(_member(self.s, 'staff'), self.s.business), self.client):
+            before = _effects()
+            response = client.patch(f'{ORDERS}{self.order.pk}/', {'payment_status': 'paid'}, format='json')
+            self.assertIn(response.status_code, (200, 400), response.content)
+            self.assertEqual(_effects(), before)
+        self.assertEqual(self._pay(self.client, '5000').status_code, 200)
+
     def test_plan_without_cash_module_is_rejected(self):
         Subscription.objects.filter(business=self.s.business).update(plan='starter')
         cache.clear()
