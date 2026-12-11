@@ -1,0 +1,150 @@
+/**
+ * Cobro de un pedido desde el detalle.
+ *
+ * - La web llama a la acción real (POST /sales/orders/{id}/add_payment/), con
+ *   `method` (valores de caja) e Idempotency-Key.
+ * - «registrar pago» solo aparece con manage_cash y el módulo de caja.
+ * - Doble clic: un solo envío. Reintento tras error: misma clave.
+ */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { canCollectOrderPayment, OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
+
+const mocks = vi.hoisted(() => ({
+    apiPost: vi.fn(),
+    mutateAsync: vi.fn(),
+    order: null as unknown,
+    params: { id: 'order-1' },
+}));
+
+vi.mock('react', async () => {
+    const actual = await vi.importActual<typeof import('react')>('react');
+    // El runner usa React 18 (sin use()); la página solo lo usa para leer params.
+    return { ...actual, use: () => mocks.params };
+});
+
+vi.mock('next/navigation', () => ({
+    useRouter: () => ({ push: vi.fn(), back: vi.fn(), replace: vi.fn() }),
+}));
+
+vi.mock('@/lib/api/client', async () => {
+    const actual = await vi.importActual<typeof import('@/lib/api/client')>('@/lib/api/client');
+    return { ...actual, apiPost: (...args: unknown[]) => mocks.apiPost(...args) };
+});
+
+const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
+
+vi.mock('@/features/gestion/hooks', () => ({
+    useOrder: () => ({ data: mocks.order, isLoading: false, error: null }),
+    useConfirmOrder: () => idle,
+    useCancelOrder: () => idle,
+    useMarkOrderPreparation: () => idle,
+    useMarkOrderReady: () => idle,
+    useDeliverOrder: () => idle,
+    useRegisterOrderPayment: () => ({ mutateAsync: mocks.mutateAsync, isPending: false }),
+}));
+
+import { registerOrderPayment } from '@/features/gestion/api';
+import OrderDetailPage from '../[id]/page';
+
+const ORDER = {
+    id: 'order-1', number: 'O-000010', customer: 'c-1', customer_name: 'Cliente ficticio',
+    status: 'confirmed', payment_status: 'pending', subtotal: '13000.00', total: '13000.00',
+    total_paid: '0.00', pending_balance: '13000.00', created_at: '2026-12-10T20:00:00-03:00',
+    items: [], payments: [], history: [],
+};
+
+function renderDetail(canCollectPayment: boolean, order: Record<string, unknown> = ORDER) {
+    mocks.order = order;
+    return render(
+        <QueryClientProvider client={new QueryClient()}>
+            <OrderDetailPermissionsProvider value={{ canCollectPayment }}>
+                <OrderDetailPage params={Promise.resolve({ id: 'order-1' })} />
+            </OrderDetailPermissionsProvider>
+        </QueryClientProvider>,
+    );
+}
+
+function openModalAndFill(amount: string, method = 'cash') {
+    fireEvent.click(screen.getByRole('button', { name: 'registrar pago' }));
+    fireEvent.change(screen.getByRole('spinbutton'), { target: { value: amount } });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: method } });
+}
+
+describe('cobro de pedido', () => {
+    beforeEach(() => {
+        mocks.apiPost.mockReset();
+        mocks.mutateAsync.mockReset();
+    });
+
+    it('registerOrderPayment usa la acción real con Idempotency-Key', async () => {
+        mocks.apiPost.mockResolvedValue({ id: 'order-1' });
+        await registerOrderPayment('order-1', { amount: '5000', method: 'debit' }, 'clave-1');
+        expect(mocks.apiPost).toHaveBeenCalledWith(
+            '/api/v1/sales/orders/order-1/add_payment/',
+            { amount: '5000', method: 'debit' },
+            { headers: { 'Idempotency-Key': 'clave-1' } },
+        );
+    });
+
+    it('permiso: manage_cash y módulo de caja', () => {
+        expect(canCollectOrderPayment({ permissions: { manage_cash: true }, features: {} })).toBe(true);
+        expect(canCollectOrderPayment({ permissions: { manage_cash: true }, features: { cash: false } })).toBe(false);
+        expect(canCollectOrderPayment({ permissions: { manage_cash: false, create_sales: true }, features: {} })).toBe(false);
+        expect(canCollectOrderPayment(null)).toBe(false);
+    });
+
+    it('sin permiso de caja no se ofrece cobrar', () => {
+        renderDetail(false);
+        expect(screen.queryByRole('button', { name: 'registrar pago' })).toBeNull();
+    });
+
+    it('cobro parcial: envía importe, método de caja y una clave; doble clic = un envío', async () => {
+        let resolve!: (v: unknown) => void;
+        mocks.mutateAsync.mockReturnValue(new Promise((r) => { resolve = r; }));
+        renderDetail(true);
+        openModalAndFill('5000', 'debit');
+
+        const submit = screen.getByRole('button', { name: 'Registrar' });
+        await act(async () => {
+            fireEvent.click(submit);
+            fireEvent.click(submit);
+        });
+        expect(mocks.mutateAsync).toHaveBeenCalledTimes(1);
+        const call = mocks.mutateAsync.mock.calls[0][0];
+        expect(call).toMatchObject({ id: 'order-1', payload: { amount: '5000', method: 'debit' } });
+        expect(call.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+        await act(async () => resolve({ id: 'order-1' }));
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Registrar' })).toBeNull());
+    });
+
+    it('reintento tras error conserva la clave; un cobro nuevo usa otra', async () => {
+        mocks.mutateAsync
+            .mockRejectedValueOnce(new Error('No hay sesión de caja abierta'))
+            .mockResolvedValueOnce({ id: 'order-1' })
+            .mockResolvedValueOnce({ id: 'order-1' });
+        renderDetail(true);
+        openModalAndFill('13000');
+
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
+        expect((await screen.findByRole('alert')).textContent).toContain('No hay sesión de caja abierta');
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
+        const [first, retry] = mocks.mutateAsync.mock.calls.map((c) => c[0].idempotencyKey);
+        expect(retry).toBe(first);
+
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Registrar' })).toBeNull());
+        openModalAndFill('100');
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
+        expect(mocks.mutateAsync.mock.calls[2][0].idempotencyKey).not.toBe(first);
+    });
+
+    it('pedido pagado o cancelado: no se ofrece cobrar aunque haya permiso', () => {
+        const { unmount } = renderDetail(true, { ...ORDER, payment_status: 'paid' });
+        expect(screen.queryByRole('button', { name: 'registrar pago' })).toBeNull();
+        unmount();
+        renderDetail(true, { ...ORDER, status: 'cancelled' });
+        expect(screen.queryByRole('button', { name: 'registrar pago' })).toBeNull();
+    });
+});
