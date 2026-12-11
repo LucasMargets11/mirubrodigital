@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 
 import { serverApiFetch } from '@/lib/api/server';
 import { getSession } from '@/lib/auth';
+import { canViewGestionDashboard, gestionHomePath } from '@/lib/gestion/access';
 import type { InventorySummaryStats } from '@/features/gestion/types';
 
 import { DashboardClient } from './dashboard-client';
@@ -11,6 +12,12 @@ export default async function GestionDashboardPage() {
 
     if (!session) {
         redirect('/entrar');
+    }
+
+    // El tablero (totales del negocio) exige view_dashboard. Sin él, se entra al
+    // primer módulo permitido; si no hay ninguno, a Servicios.
+    if (!canViewGestionDashboard(session)) {
+        redirect((gestionHomePath(session) ?? '/app/servicios') as any);
     }
 
     const canViewStock = session.permissions?.view_stock ?? false;

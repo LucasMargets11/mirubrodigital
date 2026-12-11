@@ -224,6 +224,21 @@ class HasPermission(BasePermission):
     return request_has_permission(request, required_permission)
 
 
+class HasDashboardAccess(BasePermission):
+  """Agregados del tablero (totales del negocio): exige `view_dashboard`.
+
+  Se suma a `HasPermission` en las vistas de agregados: el permiso del módulo
+  (p. ej. `view_sales`) sigue siendo necesario, y además el del tablero. Quien
+  opera un módulo sin `view_dashboard` conserva sus operaciones, pero no los
+  totales agregados.
+  """
+
+  message = 'No tenes permisos para ver los totales del tablero.'
+
+  def has_permission(self, request: Request, view) -> bool:
+    return request_has_permission(request, 'view_dashboard')
+
+
 def request_has_permission(request: Request, permission_code: str) -> bool:
     from .rbac import APPOINTMENTS_OWN_PERMISSIONS
 

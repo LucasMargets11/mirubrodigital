@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from 'next/navigation';
-import { use, useState } from 'react';
+import { use, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { 
@@ -15,6 +15,16 @@ import {
 } from '@/features/gestion/hooks';
 
 import type { Order } from '@/features/gestion/types';
+import { formatOrderAmount, orderSummaryRows, parseAmount } from '@/features/gestion/order-amounts';
+import type { OrderPaymentMethod } from '@/features/gestion/api';
+import { useOrderDetailPermissions } from '@/features/gestion/order-permissions';
+
+// Order.PaymentStatus: pending | partial | paid (antes «partial» se mostraba como pendiente).
+const PAYMENT_STATUS_BADGE = {
+    pending: { label: 'Pendiente Pago', className: 'bg-orange-100 text-orange-800' },
+    partial: { label: 'Pago parcial', className: 'bg-amber-100 text-amber-800' },
+    paid: { label: 'Pagado', className: 'bg-green-100 text-green-800' },
+} as const;
 
 export default function OrderDetailPage({ params }: { params: Promise<{ id: string }> }) {
     const router = useRouter();
@@ -31,7 +41,20 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
 
     const [showPaymentModal, setShowPaymentModal] = useState(false);
     const [paymentAmount, setPaymentAmount] = useState('');
-    const [paymentMethod, setPaymentMethod] = useState('cash');
+    const [paymentMethod, setPaymentMethod] = useState<OrderPaymentMethod>('cash');
+    const [paymentError, setPaymentError] = useState('');
+    // Una clave por intento de cobro: se conserva en reintentos y doble clic y
+    // se renueva al abrir el modal o tras un cobro exitoso.
+    const paymentKeyRef = useRef<string | null>(null);
+    // Evita un segundo envío dentro del mismo ciclo de render (doble clic).
+    const submittingRef = useRef(false);
+    const { canCollectPayment, canConfirm } = useOrderDetailPermissions();
+
+    const openPaymentModal = () => {
+        paymentKeyRef.current = crypto.randomUUID();
+        setPaymentError('');
+        setShowPaymentModal(true);
+    };
 
     if (isLoading) return <div className="p-8 text-center">Cargando pedido...</div>;
     if (error || !order) return <div className="p-8 text-center text-red-500">Error al cargar pedido</div>;
@@ -55,20 +78,29 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
     };
 
     const handlePayment = async () => {
-        if (!paymentAmount) return;
+        if (!paymentAmount || registerPayment.isPending || submittingRef.current) return;
+        submittingRef.current = true;
+        if (!paymentKeyRef.current) paymentKeyRef.current = crypto.randomUUID();
+        setPaymentError('');
         try {
             await registerPayment.mutateAsync({
                 id: orderId,
                 payload: {
-                    amount: Number(paymentAmount),
-                    payment_method: paymentMethod,
-                    notes: 'Pago registrado desde dashboard'
-                }
+                    amount: String(paymentAmount),
+                    method: paymentMethod,
+                    notes: 'Pago registrado desde el detalle del pedido',
+                },
+                idempotencyKey: paymentKeyRef.current,
             });
+            paymentKeyRef.current = null;
             setShowPaymentModal(false);
             setPaymentAmount('');
         } catch (err: any) {
-            alert(`Error al registrar pago: ${err?.message}`);
+            // La clave se conserva: reintentar el mismo cobro no lo duplica.
+            // add_payment responde {error, code}; el cliente HTTP solo toma `detail`.
+            setPaymentError(err?.payload?.error || err?.payload?.detail || err?.message || 'No se pudo registrar el pago.');
+        } finally {
+            submittingRef.current = false;
         }
     };
 
@@ -94,8 +126,11 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                         <span className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${getStatusColor(orderData.status)}`}>
                             {orderData.status.replace(/_/g, ' ')}
                         </span>
-                        <span className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${orderData.payment_status === 'paid' ? 'bg-green-100 text-green-800' : 'bg-orange-100 text-orange-800'}`}>
-                            {orderData.payment_status === 'paid' ? 'Pagado' : 'Pendiente Pago'}
+                        <span
+                            data-testid="order-payment-status"
+                            className={`px-2 py-1 rounded-full text-xs font-medium uppercase ${PAYMENT_STATUS_BADGE[orderData.payment_status as keyof typeof PAYMENT_STATUS_BADGE]?.className ?? 'bg-orange-100 text-orange-800'}`}
+                        >
+                            {PAYMENT_STATUS_BADGE[orderData.payment_status as keyof typeof PAYMENT_STATUS_BADGE]?.label ?? orderData.payment_status_display ?? orderData.payment_status}
                         </span>
                     </div>
                     <p className="text-slate-500 mt-1">Cliente: {orderData.customer_name || 'Consumidor Final'}</p>
@@ -131,7 +166,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                             <tfoot className="bg-slate-50 font-bold text-slate-800">
                                 <tr>
                                     <td colSpan={3} className="px-4 py-3 text-right">Total:</td>
-                                    <td className="px-4 py-3 text-right">${Number(orderData.total || (order as any).total_amount).toFixed(2)}</td>
+                                    <td className="px-4 py-3 text-right">{formatOrderAmount(parseAmount(orderData.total))}</td>
                                 </tr>
                             </tfoot>
                         </table>
@@ -141,9 +176,9 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                     <div className="bg-white rounded-lg border shadow-sm overflow-hidden">
                         <div className="flex justify-between items-center px-4 py-3 bg-slate-50 border-b">
                             <span className="font-medium">Pagos</span>
-                            {orderData.payment_status !== 'paid' && orderData.status !== 'cancelled' && (
+                            {canCollectPayment && orderData.payment_status !== 'paid' && orderData.status !== 'cancelled' && (
                                 <button 
-                                    onClick={() => setShowPaymentModal(true)}
+                                    onClick={openPaymentModal}
                                     className="text-xs bg-green-600 text-white px-2 py-1 rounded hover:bg-green-700"
                                 >
                                     registrar pago
@@ -164,7 +199,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                                 <tbody className="divide-y">
                                     {orderData.payments.map((p: any) => (
                                         <tr key={p.id}>
-                                            <td className="px-4 py-2">{new Date(p.created_at).toLocaleDateString()}</td>
+                                            <td className="px-4 py-2">{new Date(p.payment_date).toLocaleDateString()}</td>
                                             <td className="px-4 py-2 capitalize">{p.payment_method}</td>
                                             <td className="px-4 py-2 text-right text-green-700 font-medium">${Number(p.amount).toFixed(2)}</td>
                                         </tr>
@@ -180,7 +215,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                     <div className="bg-white rounded-lg border shadow-sm p-4 sticky top-6">
                         <h3 className="font-medium text-slate-800 mb-4">Acciones</h3>
                         <div className="space-y-2 flex flex-col">
-                            {(orderData.status === 'draft' || orderData.status === 'pending_confirmation') && (
+                            {canConfirm && (orderData.status === 'draft' || orderData.status === 'pending_confirmation') && (
                                 <button 
                                     onClick={() => handleAction('confirm', 'Confirmar Pedido')}
                                     className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-md font-medium transition-colors"
@@ -228,23 +263,18 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
 
                         
                         {/* Summary */}
-                        <div className="mt-6 pt-4 border-t space-y-2 text-sm">
-                            <div className="flex justify-between">
-                                <span className="text-slate-500">Subtotal</span>
-                                <span>${Number(orderData.subtotal).toFixed(2)}</span>
-                            </div>
-                            <div className="flex justify-between">
-                                <span className="text-slate-500">Impuestos</span>
-                                <span>${Number(orderData.tax_amount).toFixed(2)}</span>
-                            </div>
-                            <div className="flex justify-between font-bold text-lg pt-2 border-t">
-                                <span>Total</span>
-                                <span>${Number(orderData.total_amount).toFixed(2)}</span>
-                            </div>
-                             <div className="flex justify-between text-green-700 pt-2">
-                                <span>Pagado</span>
-                                <span>${orderData.payments.reduce((acc: number, p: any) => acc + Number(p.amount), 0).toFixed(2)}</span>
-                            </div>
+                        <div className="mt-6 pt-4 border-t space-y-2 text-sm" data-testid="order-summary">
+                            {orderSummaryRows(orderData).map((row) => (
+                                <div
+                                    key={row.key}
+                                    className={row.emphasis
+                                        ? 'flex justify-between font-bold text-lg pt-2 border-t'
+                                        : row.key === 'paid' ? 'flex justify-between text-green-700 pt-2' : 'flex justify-between'}
+                                >
+                                    <span className={row.emphasis || row.key === 'paid' ? undefined : 'text-slate-500'}>{row.label}</span>
+                                    <span>{formatOrderAmount(row.value)}</span>
+                                </div>
+                            ))}
                         </div>
                     </div>
                 </div>
@@ -263,7 +293,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                                 className="w-full border rounded p-2"
                                 value={paymentAmount}
                                 onChange={e => setPaymentAmount(e.target.value)}
-                                placeholder={`Restante: $${(Number(orderData.total_amount) - orderData.payments.reduce((acc: number, p: any) => acc + Number(p.amount), 0)).toFixed(2)}`}
+                                placeholder={`Restante: ${formatOrderAmount(parseAmount(orderData.pending_balance))}`}
                             />
                         </div>
                         
@@ -272,14 +302,18 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                             <select 
                                 className="w-full border rounded p-2"
                                 value={paymentMethod}
-                                onChange={e => setPaymentMethod(e.target.value)}
+                                onChange={e => setPaymentMethod(e.target.value as OrderPaymentMethod)}
                             >
                                 <option value="cash">Efectivo</option>
-                                <option value="credit_card">Tarjeta Crédito</option>
-                                <option value="debit_card">Tarjeta Débito</option>
+                                <option value="debit">Débito</option>
+                                <option value="credit">Crédito</option>
                                 <option value="transfer">Transferencia</option>
                             </select>
                         </div>
+
+                        {paymentError && (
+                            <p role="alert" className="text-sm text-rose-600">{paymentError}</p>
+                        )}
 
                         <div className="flex justify-end gap-2 pt-2">
                             <button 
@@ -290,10 +324,10 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                             </button>
                             <button 
                                 onClick={handlePayment}
-                                className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
-                                disabled={!paymentAmount}
+                                className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-60"
+                                disabled={!paymentAmount || registerPayment.isPending}
                             >
-                                Registrar
+                                {registerPayment.isPending ? 'Registrando...' : 'Registrar'}
                             </button>
                         </div>
                     </div>
