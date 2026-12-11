@@ -230,6 +230,24 @@ class OrderPaymentTests(_Base, TestCase):
         self.assertEqual(_effects(), before)
 
 
+@override_settings(CORS_ALLOWED_ORIGINS=['http://web.example.test'])
+class OrderPaymentCorsTests(TestCase):
+    """La web (otro origen) envía Idempotency-Key: el preflight debe permitirlo.
+    Regresión: sin esto el navegador bloquea el cobro aunque la API lo acepte."""
+
+    def test_preflight_allows_idempotency_key(self):
+        response = self.client.options(
+            f'{ORDERS}00000000-0000-0000-0000-000000000000/add_payment/',
+            HTTP_ORIGIN='http://web.example.test',
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS='content-type,idempotency-key',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Access-Control-Allow-Origin'], 'http://web.example.test')
+        allowed = {h.strip().lower() for h in response['Access-Control-Allow-Headers'].split(',')}
+        self.assertIn('idempotency-key', allowed)
+
+
 @skipUnless(connection.vendor == 'postgresql', 'Requiere PostgreSQL: bloqueo de fila real.')
 @override_settings(CACHES=LOCMEM)
 class OrderPaymentDoubleClickRaceTests(_Base, TransactionTestCase):
