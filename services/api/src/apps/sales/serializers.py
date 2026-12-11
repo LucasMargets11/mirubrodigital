@@ -28,7 +28,7 @@ from apps.inventory.services import (
   stock_shortage_payload,
 )
 from apps.invoices.models import Invoice
-from .models import Sale, SaleItem, Order, OrderItem, OrderPayment, OrderHistory
+from .models import Sale, SaleItem, Order, OrderItem, OrderPayment, OrderHistory, Quote
 from .numbering import next_sale_number
 
 # Misma representación que los DecimalField de dinero de estos serializers
@@ -568,7 +568,45 @@ class OrderHistorySerializer(serializers.ModelSerializer):
     def get_user_name(self, obj):
         return obj.user.get_full_name() if obj.user else 'Sistema'
 
-class OrderSerializer(serializers.ModelSerializer):
+class BusinessScopedOrderRelationsMixin:
+    """Cliente y presupuesto de un pedido solo del negocio de la solicitud; la
+    venta asociada no se escribe por esta vía.
+
+    Aplica a toda escritura (POST, PUT y PATCH parcial): el queryset de cada
+    relación escribible se limita a request.business. Un id de otro negocio
+    recibe el mismo error que un id inexistente ('Invalid pk ... does not
+    exist'), que solo repite el valor enviado: no revela si el objeto existe
+    ni ningún dato suyo. Sin negocio en la solicitud no se acepta ninguno.
+
+    `sale` es de solo lectura: asociar a mano una venta aparentaría una
+    conversión pedido → venta que no cobró, no movió stock ni emitió nada.
+    Enviarla se rechaza con el mismo error para cualquier valor (propia,
+    ajena, inexistente o null), sin escribir nada.
+    """
+
+    business_scoped_relations = (('customer', Customer), ('quote', Quote))
+    SALE_NOT_WRITABLE = 'La venta de un pedido no se asigna a mano.'
+
+    def to_internal_value(self, data):
+        if hasattr(data, 'keys') and 'sale' in data:
+            raise serializers.ValidationError({'sale': [self.SALE_NOT_WRITABLE]})
+        return super().to_internal_value(data)
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if 'sale' in fields:
+            fields['sale'] = serializers.PrimaryKeyRelatedField(read_only=True)
+        request = self.context.get('request')
+        business = getattr(request, 'business', None)
+        for name, model in self.business_scoped_relations:
+            field = fields.get(name)
+            if field is None or field.read_only:
+                continue
+            field.queryset = model.objects.filter(business=business) if business is not None else model.objects.none()
+        return fields
+
+
+class OrderSerializer(BusinessScopedOrderRelationsMixin, serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     payments = OrderPaymentSerializer(many=True, read_only=True)
     history = OrderHistorySerializer(many=True, read_only=True)
@@ -593,7 +631,7 @@ class OrderListSerializer(serializers.ModelSerializer):
         model = Order
         fields = ['id', 'number', 'customer', 'customer_name', 'status', 'status_display', 'payment_status', 'payment_status_display', 'total', 'total_paid', 'pending_balance', 'order_date', 'estimated_delivery_date', 'items_count', 'created_at']
 
-class OrderCreateSerializer(serializers.ModelSerializer):
+class OrderCreateSerializer(BusinessScopedOrderRelationsMixin, serializers.ModelSerializer):
     items = serializers.ListField(child=serializers.DictField(), write_only=True)
     customer = serializers.PrimaryKeyRelatedField(queryset=Customer.objects.all())
 
