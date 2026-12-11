@@ -139,13 +139,15 @@ class OrderBusinessScopeTests(TestCase):
     # ── Edición: PATCH parcial y PUT ─────────────────────────────────────────
 
     def test_patch_with_own_relations_is_allowed(self):
+        # Cliente y presupuesto propios se editan. La venta no: ver pruebas de
+        # `sale` de solo lectura más abajo.
         other_customer = type(self.a.customer).objects.create(business=self.a.business, name='Otro cliente propio')
-        response = self._patch({'customer': str(other_customer.pk), 'quote': str(self.quote_a.pk), 'sale': str(self.sale_a.pk)})
+        response = self._patch({'customer': str(other_customer.pk), 'quote': str(self.quote_a.pk)})
         self.assertEqual(response.status_code, 200, response.content)
         self.order_a.refresh_from_db()
         self.assertEqual(
             (self.order_a.customer_id, self.order_a.quote_id, self.order_a.sale_id),
-            (other_customer.pk, self.quote_a.pk, self.sale_a.pk),
+            (other_customer.pk, self.quote_a.pk, None),
         )
 
     def test_patch_with_foreign_customer_is_rejected_without_side_effects(self):
@@ -159,6 +161,53 @@ class OrderBusinessScopeTests(TestCase):
     def test_patch_with_foreign_sale_is_rejected_without_side_effects(self):
         before = _state()
         self._assert_rejected(self._patch({'sale': str(self.sale_b.pk)}), 'sale', self.sale_b.pk, before)
+
+    # ── `sale` de solo lectura: ninguna asociación manual aparenta una conversión ──
+
+    def test_patch_with_own_sale_is_rejected_without_side_effects(self):
+        before = _state()
+        response = self._patch({'sale': str(self.sale_a.pk)})
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json(), {'sale': ['La venta de un pedido no se asigna a mano.']})
+        self.assertEqual(_state(), before)
+
+    def test_sale_error_is_identical_for_own_foreign_missing_and_null(self):
+        bodies = {
+            label: self._patch({'sale': value}).json()
+            for label, value in (('propia', str(self.sale_a.pk)), ('ajena', str(self.sale_b.pk)),
+                                 ('inexistente', str(uuid.uuid4())), ('null', None))
+        }
+        self.assertEqual(len({json.dumps(b, sort_keys=True) for b in bodies.values()}), 1, bodies)
+        self.assertNotIn(str(self.sale_b.pk), json.dumps(bodies['ajena']))
+
+    def test_sale_with_other_valid_fields_changes_nothing(self):
+        before = _state()
+        response = self._patch({'notes': 'no debe quedar', 'sale': str(self.sale_a.pk)})
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(_state(), before)
+        self.order_a.refresh_from_db()
+        self.assertNotEqual(self.order_a.notes, 'no debe quedar')
+
+    def test_put_and_create_with_sale_are_rejected(self):
+        before = _state()
+        put = self.client_a.put(f'{ORDERS}{self.order_a.pk}/', {
+            'customer': str(self.a.customer.pk), 'notes': 'x', 'metadata': {}, 'sale': str(self.sale_a.pk),
+        }, format='json')
+        self.assertEqual(put.status_code, 400, put.content)
+        created = self._post({'customer': str(self.a.customer.pk), 'items': [self._item(self.a)], 'sale': str(self.sale_a.pk)})
+        self.assertEqual(created.status_code, 400, created.content)
+        self.assertIn('sale', created.json())
+        self.assertEqual(_state(), before)
+
+    def test_existing_sale_link_is_kept_and_still_readable(self):
+        # Un vínculo que ponga el sistema (futura conversión) no se pierde al
+        # editar otros campos y se sigue mostrando.
+        Order.objects.filter(pk=self.order_a.pk).update(sale=self.sale_a)
+        response = self._patch({'notes': 'nota nueva'})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['sale'], str(self.sale_a.pk))
+        self.order_a.refresh_from_db()
+        self.assertEqual((self.order_a.sale_id, self.order_a.notes), (self.sale_a.pk, 'nota nueva'))
 
     def test_patch_mixing_valid_field_and_foreign_relation_changes_nothing(self):
         before = _state()

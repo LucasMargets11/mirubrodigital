@@ -569,19 +569,33 @@ class OrderHistorySerializer(serializers.ModelSerializer):
         return obj.user.get_full_name() if obj.user else 'Sistema'
 
 class BusinessScopedOrderRelationsMixin:
-    """Cliente, presupuesto y venta de un pedido solo del negocio de la solicitud.
+    """Cliente y presupuesto de un pedido solo del negocio de la solicitud; la
+    venta asociada no se escribe por esta vía.
 
     Aplica a toda escritura (POST, PUT y PATCH parcial): el queryset de cada
     relación escribible se limita a request.business. Un id de otro negocio
     recibe el mismo error que un id inexistente ('Invalid pk ... does not
     exist'), que solo repite el valor enviado: no revela si el objeto existe
     ni ningún dato suyo. Sin negocio en la solicitud no se acepta ninguno.
+
+    `sale` es de solo lectura: asociar a mano una venta aparentaría una
+    conversión pedido → venta que no cobró, no movió stock ni emitió nada.
+    Enviarla se rechaza con el mismo error para cualquier valor (propia,
+    ajena, inexistente o null), sin escribir nada.
     """
 
-    business_scoped_relations = (('customer', Customer), ('quote', Quote), ('sale', Sale))
+    business_scoped_relations = (('customer', Customer), ('quote', Quote))
+    SALE_NOT_WRITABLE = 'La venta de un pedido no se asigna a mano.'
+
+    def to_internal_value(self, data):
+        if hasattr(data, 'keys') and 'sale' in data:
+            raise serializers.ValidationError({'sale': [self.SALE_NOT_WRITABLE]})
+        return super().to_internal_value(data)
 
     def get_fields(self):
         fields = super().get_fields()
+        if 'sale' in fields:
+            fields['sale'] = serializers.PrimaryKeyRelatedField(read_only=True)
         request = self.context.get('request')
         business = getattr(request, 'business', None)
         for name, model in self.business_scoped_relations:
