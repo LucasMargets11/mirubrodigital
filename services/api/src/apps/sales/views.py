@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from django.db.models import Count, Q, Sum, DecimalField, OuterRef, Subquery, Value
@@ -15,7 +15,8 @@ from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.permissions import HasBusinessMembership, HasDashboardAccess, HasPermission
+from apps.accounts.permissions import HasBusinessMembership, HasDashboardAccess, HasEntitlement, HasPermission
+from apps.cash.payment_rules import is_unavailable_for_new_payment
 from apps.cash.models import Payment, CashSession, CashMovement
 from apps.inventory.services import (
     INSUFFICIENT_STOCK_MESSAGE,
@@ -31,7 +32,7 @@ from apps.inventory.services import (
 )
 from apps.inventory.models import StockMovement
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from apps.catalog.sellability import (
@@ -357,7 +358,13 @@ DELIVER_FROM = frozenset({
 
 
 class OrderViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated, HasBusinessMembership, HasPermission]
+    permission_classes = [IsAuthenticated, HasBusinessMembership, HasEntitlement, HasPermission]
+
+    @property
+    def required_entitlement(self):
+        # Cobrar crea un movimiento en la caja abierta: exige el módulo de caja
+        # del plan, igual que las vistas de caja. El resto de las acciones no.
+        return 'gestion.cash' if getattr(self, 'action', None) == 'add_payment' else None
     permission_map = {
         'GET': 'view_orders',
         'POST': 'create_orders',
@@ -687,23 +694,119 @@ class OrderViewSet(viewsets.ModelViewSet):
             from_status=from_status, to_status=Order.Status.DELIVERED,
         )
 
-    @action(detail=True, methods=['post'], permission_map={'POST': 'collect_payment'})
+    @staticmethod
+    def _same_payment_attempt(history, order, data):
+        """¿El reenvío es el mismo cobro ya registrado? Compara contra el pago real."""
+        if history.order_id != order.pk:
+            return False
+        payment = OrderPayment.objects.filter(pk=(history.payload or {}).get('payment_id'), order=order).first()
+        if payment is None:
+            return False
+        try:
+            amount = Decimal(str(data.get('amount', '')))
+        except (InvalidOperation, ValueError, TypeError):
+            return False
+        if not amount.is_finite() or amount != payment.amount:
+            return False
+        return data.get('method', 'cash') == payment.payment_method
+
+    @action(detail=True, methods=['post'], permission_map={'POST': 'manage_cash'})
     @transaction.atomic
     def add_payment(self, request, pk=None):
-        order = self.get_object()
-        amount = Decimal(request.data.get('amount', 0))
+        """Cobro de un pedido: registra el pago y su ingreso en la caja abierta.
+
+        Autorización: `manage_cash` (el mismo permiso que abrir caja, cobrar
+        ventas y registrar movimientos) y el módulo de caja del plan. Un
+        vendedor sin caja recibe 403.
+
+        Idempotencia: cada intento lleva un header Idempotency-Key.
+        - Dónde se guarda: en la base, en OrderHistory.payload del pedido
+          (acción 'payment': idempotency_key, payment_id, amount, method), en la
+          misma transacción que el pago. No hay estado en memoria ni en caché:
+          un reenvío tras reiniciar la API encuentra la clave igual.
+        - Alcance: la clave es única por negocio. Reusada con el mismo pedido,
+          importe y método devuelve el pedido actual sin registrar otro pago
+          (doble clic, reintento o reenvío). Con otro pedido, importe o método
+          responde 409 idempotency_key_reused sin escribir nada.
+        - Concurrencia: el pedido se bloquea (select_for_update) y, en
+          PostgreSQL, la clave también (advisory lock de la transacción), así
+          dos pedidos distintos con la misma clave no pasan a la vez.
+        - Autorización: la respuesta repetida pasa por los mismos controles
+          (membresía activa, manage_cash, módulo de caja, pedido del negocio).
+
+        Saldo: un importe mayor al saldo pendiente se rechaza (400
+        amount_exceeds_balance) sin registrar pago, movimiento ni historial.
+        El saldo se calcula como total - total_paid de la fila bloqueada, así
+        dos cobros simultáneos no pueden sumar más que el total. Un reenvío de
+        una clave ya registrada se responde antes de esta validación y devuelve
+        el resultado anterior aunque el pedido ya esté pagado.
+        """
+        key = (request.headers.get('Idempotency-Key') or '').strip()
+        if not key or len(key) > 100:
+            return Response(
+                {'error': 'Falta el identificador del cobro (Idempotency-Key).', 'code': 'idempotency_key_required'},
+                status=400,
+            )
+
+        order = self._lock_order()
+        context = self.get_serializer_context()
+        if connection.vendor == 'postgresql':
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    'SELECT pg_advisory_xact_lock(hashtext(%s))',
+                    [f'order-payment:{order.business_id}:{key}'],
+                )
+        previous = (
+            OrderHistory.objects
+            .filter(order__business=order.business, action='payment', payload__idempotency_key=key)
+            .order_by('created_at')
+            .first()
+        )
+        if previous is not None:
+            if not self._same_payment_attempt(previous, order, request.data):
+                return Response(
+                    {
+                        'error': 'Esta clave de cobro ya se usó con otro pedido, importe o método.',
+                        'code': 'idempotency_key_reused',
+                    },
+                    status=409,
+                )
+            response = Response(OrderSerializer(order, context=context).data)
+            response['Idempotent-Replayed'] = 'true'
+            return response
+
+        try:
+            amount = Decimal(str(request.data.get('amount', 0)))
+        except (InvalidOperation, ValueError, TypeError):
+            return Response({'error': 'Monto inválido'}, status=400)
         method = request.data.get('method', 'cash')
         notes = request.data.get('notes', '')
-        
-        if amount <= 0:
+
+        if not amount.is_finite() or amount <= 0:
              return Response({'error': 'Monto inválido'}, status=400)
+        if method not in Payment.Method.values or is_unavailable_for_new_payment(method):
+            return Response({'error': 'Método de pago inválido', 'code': 'invalid_payment_method'}, status=400)
+        if order.status == Order.Status.CANCELLED:
+            return Response({'error': 'No se puede cobrar un pedido cancelado', 'code': 'order_cancelled'}, status=400)
+        if order.payment_status == Order.PaymentStatus.PAID or order.pending_balance <= 0:
+            return Response({'error': 'El pedido ya está pago', 'code': 'order_already_paid'}, status=400)
+        remaining = order.total - order.total_paid
+        if amount > remaining:
+            return Response(
+                {
+                    'error': f'El importe ${amount:.2f} supera el saldo pendiente ${remaining:.2f}.',
+                    'code': 'amount_exceeds_balance',
+                    'pending_balance': str(remaining),
+                },
+                status=400,
+            )
 
         # Find open session
         session = CashSession.objects.filter(
-            business=order.business, 
+            business=order.business,
             status='open'
         ).order_by('-opened_at').first()
-        
+
         if not session:
              return Response({'error': 'No hay sesión de caja abierta'}, status=400)
 
@@ -711,9 +814,9 @@ class OrderViewSet(viewsets.ModelViewSet):
         movement = CashMovement.objects.create(
             business=order.business,
             session=session,
-            movement_type='in', # Correct enum value? 'IN' or 'in'? Checked model: 'in'
-            category='deposit', # Correct enum value? 'deposit'
-            method=method, # Valid values check needed.
+            movement_type='in',
+            category='deposit',
+            method=method,
             amount=amount,
             note=f"Cobro Pedido {order.number} - {notes}",
             created_by=request.user
@@ -727,9 +830,8 @@ class OrderViewSet(viewsets.ModelViewSet):
             created_by=request.user,
             cash_movement=movement
         )
-        
-        # Update totals
-        # Order fields defaults are 0.
+
+        # Update totals (cálculo sin cambios)
         order.total_paid += amount
         order.pending_balance = order.total - order.total_paid
         if order.pending_balance <= 0:
@@ -737,7 +839,10 @@ class OrderViewSet(viewsets.ModelViewSet):
             order.pending_balance = 0
         elif order.total_paid > 0:
              order.payment_status = Order.PaymentStatus.PARTIAL
-        
+
         order.save(update_fields=['total_paid', 'pending_balance', 'payment_status'])
-        OrderHistory.objects.create(order=order, action='payment', user=request.user, payload={'amount': str(amount)}, to_status=order.status)
-        return Response(OrderSerializer(order).data)
+        OrderHistory.objects.create(
+            order=order, action='payment', user=request.user, to_status=order.status,
+            payload={'amount': str(amount), 'method': method, 'idempotency_key': key, 'payment_id': str(op.pk)},
+        )
+        return Response(OrderSerializer(order, context=context).data)

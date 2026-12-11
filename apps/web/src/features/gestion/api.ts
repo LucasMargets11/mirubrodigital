@@ -251,8 +251,17 @@ export function deliverOrder(id: string) {
     return apiPost<Order>(`/api/v1/sales/orders/${id}/deliver/`, {});
 }
 
-export function registerOrderPayment(id: string, payload: { amount: string; method: string; notes?: string }) {
-    return apiPost<Order>(`/api/v1/sales/orders/${id}/collect_payment/`, payload);
+export type OrderPaymentMethod = 'cash' | 'debit' | 'credit' | 'transfer';
+
+export type RegisterOrderPaymentPayload = { amount: string; method: OrderPaymentMethod; notes?: string };
+
+// Acción real de la API: POST /sales/orders/{id}/add_payment/ (manage_cash).
+// idempotencyKey: uno por intento de cobro; un reenvío con la misma clave no
+// registra otro pago.
+export function registerOrderPayment(id: string, payload: RegisterOrderPaymentPayload, idempotencyKey: string) {
+    return apiPost<Order>(`/api/v1/sales/orders/${id}/add_payment/`, payload, {
+        headers: { 'Idempotency-Key': idempotencyKey },
+    });
 }
 
 export function updateQuote(quoteId: string, payload: Partial<QuotePayload>) {

@@ -181,7 +181,9 @@ if DEBUG and _BASE_PUBLIC_URL and 'xxxx' not in _BASE_PUBLIC_URL.lower():
     if _cors_origin not in CORS_ALLOWED_ORIGINS:
         CORS_ALLOWED_ORIGINS.append(_cors_origin)
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_HEADERS = ['authorization', 'content-type', 'x-requested-with', 'x-employee-token', 'x-business-id']
+# idempotency-key: cobro de pedidos (la web lo envía en cada intento; sin él el
+# navegador bloquea el POST cuando web y API están en orígenes distintos).
+CORS_ALLOW_HEADERS = ['authorization', 'content-type', 'x-requested-with', 'x-employee-token', 'x-business-id', 'idempotency-key']
 
 CSRF_TRUSTED_ORIGINS = [
   origin.strip()
