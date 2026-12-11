@@ -158,6 +158,33 @@ describe('cobro de pedido', () => {
         expect(mocks.mutateAsync.mock.calls[2][0].idempotencyKey).not.toBe(first);
     });
 
+    it('importe mayor al saldo: muestra el rechazo de la API y deja el modal abierto para corregir', async () => {
+        mocks.mutateAsync
+            .mockRejectedValueOnce(Object.assign(new Error('Error inesperado en la API'), {
+                status: 400,
+                payload: {
+                    error: 'El importe $13000.01 supera el saldo pendiente $13000.00.',
+                    code: 'amount_exceeds_balance', pending_balance: '13000.00',
+                },
+            }))
+            .mockResolvedValueOnce({ id: 'order-1' });
+        renderDetail(true);
+        openModalAndFill('13000.01');
+
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent).toBe('El importe $13000.01 supera el saldo pendiente $13000.00.');
+        expect(alert.textContent).not.toContain('Error inesperado');
+        // Sigue abierto, con el importe cargado, para corregirlo.
+        expect((screen.getByRole('spinbutton') as HTMLInputElement).value).toBe('13000.01');
+        expect(screen.getByRole('button', { name: 'Registrar' })).toBeTruthy();
+
+        fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '13000' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
+        expect(mocks.mutateAsync.mock.calls[1][0].payload.amount).toBe('13000');
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Registrar' })).toBeNull());
+    });
+
     it('«Confirmar Pedido» sigue el permiso confirm_orders (la API lo exige igual)', () => {
         expect(canConfirmOrder({ permissions: { confirm_orders: true } })).toBe(true);
         expect(canConfirmOrder({ permissions: { confirm_orders: false, create_orders: true, change_order_status: true } })).toBe(false);

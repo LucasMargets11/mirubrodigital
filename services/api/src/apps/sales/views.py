@@ -731,6 +731,13 @@ class OrderViewSet(viewsets.ModelViewSet):
           dos pedidos distintos con la misma clave no pasan a la vez.
         - Autorización: la respuesta repetida pasa por los mismos controles
           (membresía activa, manage_cash, módulo de caja, pedido del negocio).
+
+        Saldo: un importe mayor al saldo pendiente se rechaza (400
+        amount_exceeds_balance) sin registrar pago, movimiento ni historial.
+        El saldo se calcula como total - total_paid de la fila bloqueada, así
+        dos cobros simultáneos no pueden sumar más que el total. Un reenvío de
+        una clave ya registrada se responde antes de esta validación y devuelve
+        el resultado anterior aunque el pedido ya esté pagado.
         """
         key = (request.headers.get('Idempotency-Key') or '').strip()
         if not key or len(key) > 100:
@@ -781,6 +788,16 @@ class OrderViewSet(viewsets.ModelViewSet):
             return Response({'error': 'No se puede cobrar un pedido cancelado', 'code': 'order_cancelled'}, status=400)
         if order.payment_status == Order.PaymentStatus.PAID or order.pending_balance <= 0:
             return Response({'error': 'El pedido ya está pago', 'code': 'order_already_paid'}, status=400)
+        remaining = order.total - order.total_paid
+        if amount > remaining:
+            return Response(
+                {
+                    'error': f'El importe ${amount:.2f} supera el saldo pendiente ${remaining:.2f}.',
+                    'code': 'amount_exceeds_balance',
+                    'pending_balance': str(remaining),
+                },
+                status=400,
+            )
 
         # Find open session
         session = CashSession.objects.filter(

@@ -6,7 +6,8 @@ Run with: python manage.py test apps.sales.tests.test_order_payments
 - Autorización: `manage_cash` (mismo permiso que caja) + módulo de caja del
   plan (`gestion.cash`). Permisos efectivos: rol + valores por persona.
 - Validaciones: caja abierta del negocio, importe > 0, método válido, pedido
-  no cancelado ni ya pagado, pedido del negocio (404).
+  no cancelado ni ya pagado, pedido del negocio (404), importe no mayor al
+  saldo pendiente (también entre cobros simultáneos).
 - Idempotencia: header Idempotency-Key obligatorio; la misma clave (doble
   clic, reintento, reenvío) no registra otro pago.
 - Cobrar no crea ventas ni movimientos de stock ni toca reservas.
@@ -127,6 +128,55 @@ class OrderPaymentTests(_Base, TestCase):
         # Cobrar no crea ventas, ni movimientos de stock, ni toca stock o reservas.
         for key in ('sales', 'stock_movements', 'stock'):
             self.assertEqual(after[key], before[key], key)
+
+    # ── Saldo pendiente: no se cobra de más ──────────────────────────────────
+
+    def test_exact_balance_is_accepted(self):
+        response = self._pay(self.client, '13000.00')
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual((body['payment_status'], Decimal(body['total_paid']), Decimal(body['pending_balance'])),
+                         ('paid', Decimal('13000'), Decimal('0')))
+
+    def test_amount_over_balance_is_rejected_without_writing(self):
+        before = _effects()
+        response = self._pay(self.client, '13000.01')
+        self.assertEqual(response.status_code, 400, response.content)
+        body = response.json()
+        self.assertEqual((body['code'], Decimal(body['pending_balance'])), ('amount_exceeds_balance', Decimal('13000')))
+        self.assertEqual(body['error'], 'El importe $13000.01 supera el saldo pendiente $13000.00.')
+        self.assertEqual(_effects(), before)
+
+    def test_partial_payment_then_over_remaining_is_rejected(self):
+        self.assertEqual(self._pay(self.client, '5000').status_code, 200)
+        before = _effects()
+        over = self._pay(self.client, '8000.01', method='transfer')
+        self.assertEqual((over.status_code, over.json()['code']), (400, 'amount_exceeds_balance'))
+        self.assertEqual(Decimal(over.json()['pending_balance']), Decimal('8000'))
+        self.assertEqual(_effects(), before)
+        rest = self._pay(self.client, '8000', method='transfer')
+        self.assertEqual((rest.status_code, rest.json()['payment_status']), (200, 'paid'))
+
+    def test_rejected_overpayment_does_not_consume_the_key(self):
+        # El rechazo no deja historial: la misma clave sirve para reintentar
+        # con el importe corregido.
+        key = str(uuid.uuid4())
+        self.assertEqual(self._pay(self.client, '20000', key=key).status_code, 400)
+        retry = self._pay(self.client, '13000', key=key)
+        self.assertEqual(retry.status_code, 200, retry.content)
+        self.assertNotIn('Idempotent-Replayed', retry)
+
+    def test_replay_of_registered_key_after_order_is_paid_returns_previous_result(self):
+        first_key, last_key = str(uuid.uuid4()), str(uuid.uuid4())
+        self.assertEqual(self._pay(self.client, '5000', key=first_key).status_code, 200)
+        self.assertEqual(self._pay(self.client, '8000', key=last_key).status_code, 200)
+        before = _effects()
+        for key, amount in ((first_key, '5000'), (last_key, '8000')):
+            again = self._pay(self.client, amount, key=key)
+            self.assertEqual(again.status_code, 200, again.content)
+            self.assertEqual(again['Idempotent-Replayed'], 'true')
+            self.assertEqual(again.json()['payment_status'], 'paid')
+        self.assertEqual(_effects(), before)
 
     # ── Doble clic / reenvío ─────────────────────────────────────────────────
 
@@ -359,8 +409,11 @@ class OrderPaymentDoubleClickRaceTests(_Base, TransactionTestCase):
         # por TRUNCATE falla contra tablas unmanaged. Cada prueba usa su negocio.
         pass
 
-    def _race(self, orders):
-        """orders: {'first': Order, 'second': Order}. Devuelve (results, overlap)."""
+    def _race(self, orders, amounts=None, distinct_keys=False):
+        """orders: {'first': Order, 'second': Order}. Devuelve (results, overlap).
+
+        amounts: importe por envío (por defecto 5000 ambos). distinct_keys: una
+        clave por envío (dos cobros distintos) en vez de la misma (doble clic)."""
         import time
 
         from django.db import close_old_connections
@@ -368,6 +421,9 @@ class OrderPaymentDoubleClickRaceTests(_Base, TransactionTestCase):
 
         clients = {name: _login(self.owner, self.s.business) for name in ('first', 'second')}
         key = self.race_key = str(uuid.uuid4())
+        keys = {name: (str(uuid.uuid4()) if distinct_keys else key) for name in ('first', 'second')}
+        amounts = amounts or {'first': '5000', 'second': '5000'}
+        self.race_bodies = {}
         tag = threading.local()
         first_paused, release_first = threading.Event(), threading.Event()
         pids, results, overlap = {}, {}, {'blocked': False}
@@ -384,7 +440,9 @@ class OrderPaymentDoubleClickRaceTests(_Base, TransactionTestCase):
                 cursor.execute('SELECT pg_backend_pid()')
                 pids[name] = cursor.fetchone()[0]
             try:
-                results[name] = self._pay(clients[name], '5000', key=key, order=orders[name]).status_code
+                response = self._pay(clients[name], amounts[name], key=keys[name], order=orders[name])
+                results[name] = response.status_code
+                self.race_bodies[name] = response.json()
             finally:
                 connection.close()
 
@@ -434,3 +492,20 @@ class OrderPaymentDoubleClickRaceTests(_Base, TransactionTestCase):
         self.assertEqual(CashMovement.objects.filter(session=self.session).count(), 1)
         other.refresh_from_db()
         self.assertEqual(other.total_paid, Decimal('0'))
+
+    def test_two_concurrent_payments_exceeding_balance_register_only_one(self):
+        # Dos cobros distintos (claves distintas) de 8000 sobre un total de
+        # 13000: el segundo espera el bloqueo del pedido, lee el saldo ya
+        # actualizado (5000) y se rechaza sin escribir.
+        self._setup_order()
+        results, overlap = self._race({'first': self.order, 'second': self.order},
+                                      amounts={'first': '8000', 'second': '8000'}, distinct_keys=True)
+        self.assertTrue(overlap['blocked'], 'el segundo cobro no esperó el bloqueo del pedido')
+        self.assertEqual(results, {'first': 200, 'second': 400})
+        self.assertEqual(self.race_bodies['second']['code'], 'amount_exceeds_balance')
+        self.assertEqual(Decimal(self.race_bodies['second']['pending_balance']), Decimal('5000'))
+        self.order.refresh_from_db()
+        self.assertEqual((self.order.total_paid, self.order.pending_balance), (Decimal('8000'), Decimal('5000')))
+        self.assertEqual(OrderPayment.objects.filter(order=self.order).count(), 1)
+        self.assertEqual(CashMovement.objects.filter(session=self.session).count(), 1)
+        self.assertEqual(OrderHistory.objects.filter(order=self.order, action='payment').count(), 1)
