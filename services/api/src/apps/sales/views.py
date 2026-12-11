@@ -32,7 +32,7 @@ from apps.inventory.services import (
 )
 from apps.inventory.models import StockMovement
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from apps.catalog.sellability import (
@@ -679,6 +679,22 @@ class OrderViewSet(viewsets.ModelViewSet):
             from_status=from_status, to_status=Order.Status.DELIVERED,
         )
 
+    @staticmethod
+    def _same_payment_attempt(history, order, data):
+        """¿El reenvío es el mismo cobro ya registrado? Compara contra el pago real."""
+        if history.order_id != order.pk:
+            return False
+        payment = OrderPayment.objects.filter(pk=(history.payload or {}).get('payment_id'), order=order).first()
+        if payment is None:
+            return False
+        try:
+            amount = Decimal(str(data.get('amount', '')))
+        except (InvalidOperation, ValueError, TypeError):
+            return False
+        if not amount.is_finite() or amount != payment.amount:
+            return False
+        return data.get('method', 'cash') == payment.payment_method
+
     @action(detail=True, methods=['post'], permission_map={'POST': 'manage_cash'})
     @transaction.atomic
     def add_payment(self, request, pk=None):
@@ -688,10 +704,20 @@ class OrderViewSet(viewsets.ModelViewSet):
         ventas y registrar movimientos) y el módulo de caja del plan. Un
         vendedor sin caja recibe 403.
 
-        Idempotencia: cada intento lleva un header Idempotency-Key. Con el
-        pedido bloqueado, una clave ya usada devuelve el pedido actual sin
-        registrar otro pago (doble clic, reintento o reenvío). La clave queda en
-        el historial del pedido (acción 'payment').
+        Idempotencia: cada intento lleva un header Idempotency-Key.
+        - Dónde se guarda: en la base, en OrderHistory.payload del pedido
+          (acción 'payment': idempotency_key, payment_id, amount, method), en la
+          misma transacción que el pago. No hay estado en memoria ni en caché:
+          un reenvío tras reiniciar la API encuentra la clave igual.
+        - Alcance: la clave es única por negocio. Reusada con el mismo pedido,
+          importe y método devuelve el pedido actual sin registrar otro pago
+          (doble clic, reintento o reenvío). Con otro pedido, importe o método
+          responde 409 idempotency_key_reused sin escribir nada.
+        - Concurrencia: el pedido se bloquea (select_for_update) y, en
+          PostgreSQL, la clave también (advisory lock de la transacción), así
+          dos pedidos distintos con la misma clave no pasan a la vez.
+        - Autorización: la respuesta repetida pasa por los mismos controles
+          (membresía activa, manage_cash, módulo de caja, pedido del negocio).
         """
         key = (request.headers.get('Idempotency-Key') or '').strip()
         if not key or len(key) > 100:
@@ -702,7 +728,27 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         order = self._lock_order()
         context = self.get_serializer_context()
-        if OrderHistory.objects.filter(order=order, action='payment', payload__idempotency_key=key).exists():
+        if connection.vendor == 'postgresql':
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    'SELECT pg_advisory_xact_lock(hashtext(%s))',
+                    [f'order-payment:{order.business_id}:{key}'],
+                )
+        previous = (
+            OrderHistory.objects
+            .filter(order__business=order.business, action='payment', payload__idempotency_key=key)
+            .order_by('created_at')
+            .first()
+        )
+        if previous is not None:
+            if not self._same_payment_attempt(previous, order, request.data):
+                return Response(
+                    {
+                        'error': 'Esta clave de cobro ya se usó con otro pedido, importe o método.',
+                        'code': 'idempotency_key_reused',
+                    },
+                    status=409,
+                )
             response = Response(OrderSerializer(order, context=context).data)
             response['Idempotent-Replayed'] = 'true'
             return response
@@ -765,6 +811,6 @@ class OrderViewSet(viewsets.ModelViewSet):
         order.save(update_fields=['total_paid', 'pending_balance', 'payment_status'])
         OrderHistory.objects.create(
             order=order, action='payment', user=request.user, to_status=order.status,
-            payload={'amount': str(amount), 'idempotency_key': key, 'payment_id': str(op.pk)},
+            payload={'amount': str(amount), 'method': method, 'idempotency_key': key, 'payment_id': str(op.pk)},
         )
         return Response(OrderSerializer(order, context=context).data)
