@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ORDER_DETAIL_RESPONSE, orderFixture } from '@/features/gestion/__tests__/order-contract.fixture';
 import type { Order } from '@/features/gestion/types';
+import { OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
 
 const mocks = vi.hoisted(() => ({
     push: vi.fn(),
@@ -72,7 +73,10 @@ function renderDetail(order: Order) {
     mocks.params = { id: order.id };
     return render(
         <QueryClientProvider client={new QueryClient()}>
-            <OrderDetailPage params={Promise.resolve({ id: order.id })} />
+            {/* Integración con el cobro: el botón de pago requiere manage_cash. */}
+            <OrderDetailPermissionsProvider value={{ canCollectPayment: true, canConfirm: true }}>
+                <OrderDetailPage params={Promise.resolve({ id: order.id })} />
+            </OrderDetailPermissionsProvider>
         </QueryClientProvider>,
     );
 }

@@ -126,16 +126,18 @@ class OrderCreateContractTests(TestCase):
 class OrderPaymentAmountsTests(TestCase):
     """Importes del detalle sin pagos, con pago parcial y con pago completo.
 
-    El cobro (OrderViewSet.add_payment) se invoca directamente: hoy ninguna
-    persona puede llegar por HTTP porque el permiso 'collect_payment' no existe
-    en el registro (defecto previo, fuera de alcance). No se cambian cálculos;
-    se verifica lo que devuelve el GET del detalle tras el cálculo existente.
+    El cobro va por HTTP real (add_payment: manage_cash, módulo de caja del
+    plan e Idempotency-Key). No se cambian cálculos; se verifica lo que
+    devuelve el GET del detalle tras el cálculo existente.
     """
 
     def setUp(self):
         from apps.cash.models import CashSession
 
+        from apps.business.models import Subscription
+
         self.s = _scenario()
+        Subscription.objects.filter(business=self.s.business).update(plan='business')  # módulo de caja
         self.owner = _member(self.s, 'owner')
         self.client = _login(self.owner, self.s.business)
         CashSession.objects.create(business=self.s.business, opened_by=self.owner, status='open')
@@ -147,15 +149,14 @@ class OrderPaymentAmountsTests(TestCase):
         self.order_id = created.json()['id']
 
     def _pay(self, amount):
-        from types import SimpleNamespace
+        # Integración con el cobro (manage_cash + Idempotency-Key): por HTTP real.
+        import uuid
 
-        from apps.sales.views import OrderViewSet
-
-        view = OrderViewSet()
-        view.get_object = lambda: Order.objects.get(pk=self.order_id)
-        request = SimpleNamespace(user=self.owner, data={'amount': amount, 'method': 'cash'})
-        response = OrderViewSet.add_payment(view, request, pk=self.order_id)
-        self.assertEqual(response.status_code, 200, response.data)
+        response = self.client.post(
+            f'{ORDERS}{self.order_id}/add_payment/', {'amount': amount, 'method': 'cash'}, format='json',
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+        )
+        self.assertEqual(response.status_code, 200, response.content)
 
     def _detail(self):
         body = self.client.get(f'{ORDERS}{self.order_id}/').json()
