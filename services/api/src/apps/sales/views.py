@@ -385,6 +385,19 @@ class OrderViewSet(viewsets.ModelViewSet):
             return OrderListSerializer
         return OrderSerializer
 
+    def create(self, request, *args, **kwargs):
+        # OrderCreateSerializer solo valida la entrada (items write_only, sin id
+        # ni importes). La respuesta es el pedido creado con el mismo contrato
+        # que GET /sales/orders/{id}/: la web navega al detalle con su id.
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        order = serializer.save()
+        # Releer: order_date (DateField con default=timezone.now) queda en memoria
+        # como datetime; la fila guardada tiene la fecha local, igual que el GET.
+        order.refresh_from_db()
+        data = OrderSerializer(order, context=self.get_serializer_context()).data
+        return Response(data, status=status.HTTP_201_CREATED, headers=self.get_success_headers(data))
+
     def _lock_order(self):
         """Pedido persistido bloqueado. Debe llamarse dentro de transaction.atomic.
 
