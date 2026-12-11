@@ -10,9 +10,11 @@ import { createContext, useContext, type ReactNode } from 'react';
 export type OrderDetailPermissions = {
     /** Cobrar: manage_cash (mismo permiso que la caja) y módulo de caja del plan. */
     canCollectPayment: boolean;
+    /** «Confirmar Pedido»: confirm_orders, el mismo permiso que exige la API. */
+    canConfirm: boolean;
 };
 
-const OrderDetailPermissionsContext = createContext<OrderDetailPermissions>({ canCollectPayment: false });
+const OrderDetailPermissionsContext = createContext<OrderDetailPermissions>({ canCollectPayment: false, canConfirm: false });
 
 export function OrderDetailPermissionsProvider({ value, children }: { value: OrderDetailPermissions; children: ReactNode }) {
     return <OrderDetailPermissionsContext.Provider value={value}>{children}</OrderDetailPermissionsContext.Provider>;

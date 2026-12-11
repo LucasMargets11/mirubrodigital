@@ -40,7 +40,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
     const paymentKeyRef = useRef<string | null>(null);
     // Evita un segundo envío dentro del mismo ciclo de render (doble clic).
     const submittingRef = useRef(false);
-    const { canCollectPayment } = useOrderDetailPermissions();
+    const { canCollectPayment, canConfirm } = useOrderDetailPermissions();
 
     const openPaymentModal = () => {
         paymentKeyRef.current = crypto.randomUUID();
@@ -204,7 +204,7 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
                     <div className="bg-white rounded-lg border shadow-sm p-4 sticky top-6">
                         <h3 className="font-medium text-slate-800 mb-4">Acciones</h3>
                         <div className="space-y-2 flex flex-col">
-                            {(orderData.status === 'draft' || orderData.status === 'pending_confirmation') && (
+                            {canConfirm && (orderData.status === 'draft' || orderData.status === 'pending_confirmation') && (
                                 <button 
                                     onClick={() => handleAction('confirm', 'Confirmar Pedido')}
                                     className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-md font-medium transition-colors"

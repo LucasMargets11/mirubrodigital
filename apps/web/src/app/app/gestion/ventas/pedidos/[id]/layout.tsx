@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import { canCollectOrderPayment } from '@/features/gestion/order-payment-access';
+import { canCollectOrderPayment, canConfirmOrder } from '@/features/gestion/order-payment-access';
 import { OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
 import { getSession } from '@/lib/auth';
 
@@ -9,7 +9,7 @@ import { getSession } from '@/lib/auth';
 export default async function OrderDetailLayout({ children }: { children: ReactNode }) {
     const session = await getSession();
     return (
-        <OrderDetailPermissionsProvider value={{ canCollectPayment: canCollectOrderPayment(session) }}>
+        <OrderDetailPermissionsProvider value={{ canCollectPayment: canCollectOrderPayment(session), canConfirm: canConfirmOrder(session) }}>
             {children}
         </OrderDetailPermissionsProvider>
     );

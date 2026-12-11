@@ -13,7 +13,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { canCollectOrderPayment } from '@/features/gestion/order-payment-access';
+import { canCollectOrderPayment, canConfirmOrder } from '@/features/gestion/order-payment-access';
 import { OrderDetailPermissionsProvider } from '@/features/gestion/order-permissions';
 
 const mocks = vi.hoisted(() => ({
@@ -60,11 +60,11 @@ const ORDER = {
     items: [], payments: [], history: [],
 };
 
-function renderDetail(canCollectPayment: boolean, order: Record<string, unknown> = ORDER) {
+function renderDetail(canCollectPayment: boolean, order: Record<string, unknown> = ORDER, canConfirm = false) {
     mocks.order = order;
     return render(
         <QueryClientProvider client={new QueryClient()}>
-            <OrderDetailPermissionsProvider value={{ canCollectPayment }}>
+            <OrderDetailPermissionsProvider value={{ canCollectPayment, canConfirm }}>
                 <OrderDetailPage params={Promise.resolve({ id: 'order-1' })} />
             </OrderDetailPermissionsProvider>
         </QueryClientProvider>,
@@ -106,7 +106,7 @@ describe('cobro de pedido', () => {
         const src = (rel: string) => readFileSync(join(__dirname, '..', '..', '..', '..', '..', '..', rel), 'utf-8');
         const layout = src('app/app/gestion/ventas/pedidos/[id]/layout.tsx');
         expect(layout).not.toMatch(/'use client'/);
-        expect(layout).toMatch(/import \{ canCollectOrderPayment \} from '@\/features\/gestion\/order-payment-access'/);
+        expect(layout).toMatch(/import \{ canCollectOrderPayment, canConfirmOrder \} from '@\/features\/gestion\/order-payment-access'/);
         expect(src('features/gestion/order-payment-access.ts')).not.toMatch(/^['"]use client['"]/m);
         expect(src('features/gestion/order-permissions.tsx')).not.toMatch(/export function canCollectOrderPayment/);
     });
@@ -156,6 +156,19 @@ describe('cobro de pedido', () => {
         openModalAndFill('100');
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Registrar' })); });
         expect(mocks.mutateAsync.mock.calls[2][0].idempotencyKey).not.toBe(first);
+    });
+
+    it('«Confirmar Pedido» sigue el permiso confirm_orders (la API lo exige igual)', () => {
+        expect(canConfirmOrder({ permissions: { confirm_orders: true } })).toBe(true);
+        expect(canConfirmOrder({ permissions: { confirm_orders: false, create_orders: true, change_order_status: true } })).toBe(false);
+        expect(canConfirmOrder(null)).toBe(false);
+
+        const draft = { ...ORDER, status: 'draft' };
+        const { unmount } = renderDetail(false, draft, false);
+        expect(screen.queryByRole('button', { name: 'Confirmar Pedido' })).toBeNull();
+        unmount();
+        renderDetail(false, draft, true);
+        expect(screen.getByRole('button', { name: 'Confirmar Pedido' })).toBeTruthy();
     });
 
     it('pedido pagado o cancelado: no se ofrece cobrar aunque haya permiso', () => {
