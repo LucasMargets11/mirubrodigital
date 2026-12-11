@@ -137,7 +137,10 @@ describe('cobro de pedido', () => {
 
     it('reintento tras error conserva la clave; un cobro nuevo usa otra', async () => {
         mocks.mutateAsync
-            .mockRejectedValueOnce(new Error('No hay sesión de caja abierta'))
+            // Forma real del ApiError: message genérico, el texto útil en payload.error.
+            .mockRejectedValueOnce(Object.assign(new Error('Error inesperado en la API'), {
+                status: 400, payload: { error: 'No hay sesión de caja abierta' },
+            }))
             .mockResolvedValueOnce({ id: 'order-1' })
             .mockResolvedValueOnce({ id: 'order-1' });
         renderDetail(true);

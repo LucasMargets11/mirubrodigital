@@ -89,7 +89,8 @@ export default function OrderDetailPage({ params }: { params: Promise<{ id: stri
             setPaymentAmount('');
         } catch (err: any) {
             // La clave se conserva: reintentar el mismo cobro no lo duplica.
-            setPaymentError(err?.message || 'No se pudo registrar el pago.');
+            // add_payment responde {error, code}; el cliente HTTP solo toma `detail`.
+            setPaymentError(err?.payload?.error || err?.payload?.detail || err?.message || 'No se pudo registrar el pago.');
         } finally {
             submittingRef.current = false;
         }
