@@ -1,3 +1,4 @@
+import { ApiError } from '@/lib/api/client';
 import { serverApiFetch } from '@/lib/api/server';
 
 import type {
@@ -30,16 +31,37 @@ import type {
   AdminQRReviewsConfigPatch,
 } from './types';
 
+export type AdminSessionResolution =
+  | { status: 'ok'; session: AdminSession }
+  | { status: 'unauthenticated' }
+  | { status: 'forbidden' };
+
+/**
+ * ADMIN-AUTH-01E — identidad de Platform Admin resuelta solo con
+ * /api/v1/platform-admin/me/ (nunca con /auth/me/, que es comercial).
+ *  - 401: sin sesión de admin válida (sin cookies, vencida) → login.
+ *  - 403 u otro error: hay sesión pero no es una identidad de admin válida
+ *    (token comercial, bootstrap sin MFA, rol revocado) → prohibido.
+ */
+export async function resolveAdminSession(): Promise<AdminSessionResolution> {
+  try {
+    const session = await serverApiFetch<AdminSession>('/api/v1/platform-admin/me/');
+    return { status: 'ok', session };
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      return { status: 'unauthenticated' };
+    }
+    return { status: 'forbidden' };
+  }
+}
+
 /**
  * Fetch the current platform admin session (server-side only).
  * Returns null if the user is not authenticated or not platform staff.
  */
 export async function getAdminSession(): Promise<AdminSession | null> {
-  try {
-    return await serverApiFetch<AdminSession>('/api/v1/platform-admin/me/');
-  } catch {
-    return null;
-  }
+  const resolution = await resolveAdminSession();
+  return resolution.status === 'ok' ? resolution.session : null;
 }
 
 /**

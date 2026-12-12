@@ -54,6 +54,7 @@ import {
     deliverOrder,
     registerOrderPayment,
 } from './api';
+import type { RegisterOrderPaymentPayload } from './api';
 import type {
     CommercialSettings,
     SaleRules,
@@ -672,7 +673,8 @@ export function useDeliverOrder() {
 export function useRegisterOrderPayment() {
     const queryClient = useQueryClient();
     return useMutation({
-        mutationFn: ({ id, payload }: { id: string; payload: any }) => registerOrderPayment(id, payload),
+        mutationFn: ({ id, payload, idempotencyKey }: { id: string; payload: RegisterOrderPaymentPayload; idempotencyKey: string }) =>
+            registerOrderPayment(id, payload, idempotencyKey),
         onSuccess: (data: any) => {
             queryClient.invalidateQueries({ queryKey: ['order', data.id] });
             queryClient.invalidateQueries({ queryKey: ['orders'] });

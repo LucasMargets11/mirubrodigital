@@ -6,13 +6,19 @@ import Link from 'next/link';
 
 import { ToastBubble } from '@/components/app/toast';
 import {
+  ComplimentaryPeriodFields,
+  GrantReasonField,
+  UsageTierFields,
+  errorClass,
+  inputClass,
+  labelClass,
+} from '@/components/admin/complimentary-grant-fields';
+import {
   getAdminClientProvisioningOptions,
   provisionAdminClient,
 } from '@/lib/admin/client';
-import {
-  addCalendarMonths,
-  todayDateOnly,
-} from '@/lib/admin/complimentary-period';
+import { customAllowanceOf, usageTierPayload, validateComplimentaryGrant } from '@/lib/admin/complimentary-grant';
+import { todayDateOnly } from '@/lib/admin/complimentary-period';
 import type {
   AdminClientProvisioningOptions,
   AdminClientProvisioningResult,
@@ -24,6 +30,8 @@ type FormState = {
   business_slug: string;
   service_type: string;
   plan_code: string;
+  usage_tier: string;
+  custom_included_sessions: string;
   country: string;
   currency: string;
   owner_email: string;
@@ -37,6 +45,8 @@ const INITIAL_FORM: FormState = {
   business_slug: '',
   service_type: '',
   plan_code: '',
+  usage_tier: '',
+  custom_included_sessions: '',
   country: 'AR',
   currency: 'ARS',
   owner_email: '',
@@ -46,14 +56,30 @@ const INITIAL_FORM: FormState = {
 };
 
 type OptionsState = 'loading' | 'ready' | 'error';
-type PeriodPreset = '6m' | '1y' | 'custom';
 
+/**
+ * PROD-02F4: a pending confirmation to reuse an existing account as owner.
+ * Bound to the exact (normalized) email it was issued for; `renewed` marks a
+ * prompt re-issued because the identified account changed.
+ */
+type OwnerConfirmation = { token: string; email: string; renewed: boolean };
+
+const OWNER_CONFIRMATION_CODES = new Set([
+  'existing_owner_requires_confirmation',
+  'existing_owner_confirmation_invalid',
+]);
+
+function normalizeEmail(value: string): string {
+  return value.trim().toLowerCase();
+}
 const FIELD_ORDER: (keyof FormState)[] = [
   'business_name',
   'business_slug',
   'owner_email',
   'service_type',
   'plan_code',
+  'usage_tier',
+  'custom_included_sessions',
   'country',
   'currency',
   'complimentary_start',
@@ -61,7 +87,10 @@ const FIELD_ORDER: (keyof FormState)[] = [
   'grant_reason',
 ];
 
-function validate(form: FormState): Partial<Record<keyof FormState, string>> {
+function validate(
+  form: FormState,
+  selectedPlan: AdminProvisioningPlanOption | null,
+): Partial<Record<keyof FormState, string>> {
   const errors: Partial<Record<keyof FormState, string>> = {};
 
   if (!form.business_name.trim()) {
@@ -87,9 +116,6 @@ function validate(form: FormState): Partial<Record<keyof FormState, string>> {
   if (!form.service_type) {
     errors.service_type = 'Seleccioná un servicio.';
   }
-  if (!form.plan_code) {
-    errors.plan_code = 'Seleccioná un plan.';
-  }
 
   const country = form.country.trim();
   if (!country || country.length > 2) {
@@ -100,26 +126,9 @@ function validate(form: FormState): Partial<Record<keyof FormState, string>> {
     errors.currency = 'La moneda debe tener hasta 3 caracteres.';
   }
 
-  if (!form.complimentary_start) {
-    errors.complimentary_start = 'Ingresá la fecha de inicio.';
-  }
-  if (!form.complimentary_end) {
-    errors.complimentary_end = 'Ingresá la fecha de fin.';
-  } else if (form.complimentary_start && form.complimentary_end <= form.complimentary_start) {
-    errors.complimentary_end = 'Debe ser posterior a la fecha de inicio.';
-  }
-
-  if (!form.grant_reason.trim()) {
-    errors.grant_reason = 'Ingresá el motivo de la bonificación.';
-  }
-
-  return errors;
+  // Plan, nivel de uso, cupo, período y motivo: reglas compartidas (PROD-09E).
+  return { ...errors, ...validateComplimentaryGrant(form, selectedPlan) };
 }
-
-const inputClass =
-  'mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400';
-const labelClass = 'block text-sm font-medium text-slate-700';
-const errorClass = 'mt-1 text-xs text-red-600';
 
 export function NuevoClienteForm() {
   const router = useRouter();
@@ -133,8 +142,9 @@ export function NuevoClienteForm() {
     tone: 'success' | 'error';
   } | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [preset, setPreset] = useState<PeriodPreset>('custom');
   const [accessDenied, setAccessDenied] = useState(false);
+  const [ownerConfirmation, setOwnerConfirmation] = useState<OwnerConfirmation | null>(null);
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const [optionsState, setOptionsState] = useState<OptionsState>('loading');
   const [options, setOptions] = useState<AdminClientProvisioningOptions | null>(null);
@@ -167,31 +177,50 @@ export function NuevoClienteForm() {
 
   const selectedService = options?.services.find((svc) => svc.value === form.service_type) ?? null;
   const availablePlans: AdminProvisioningPlanOption[] = selectedService?.plans ?? [];
+  const selectedPlan = availablePlans.find((plan) => plan.code === form.plan_code) ?? null;
+  const usageTiers = selectedPlan?.usage_tiers ?? [];
+  const customAllowance = customAllowanceOf(selectedPlan, form.usage_tier);
 
   function handleServiceChange(value: string) {
     setForm((f) => {
       const svc = options?.services.find((s) => s.value === value);
       const plans = svc?.plans ?? [];
       const planStillValid = plans.some((p) => p.code === f.plan_code);
-      return { ...f, service_type: value, plan_code: planStillValid ? f.plan_code : '' };
+      return planStillValid
+        ? { ...f, service_type: value }
+        : { ...f, service_type: value, plan_code: '', usage_tier: '', custom_included_sessions: '' };
     });
   }
 
-  function handleQuickPick(kind: '6m' | '1y') {
+  function handlePlanChange(value: string) {
     setForm((f) => {
-      const start = f.complimentary_start || todayDateOnly();
-      const months = kind === '6m' ? 6 : 12;
-      return { ...f, complimentary_start: start, complimentary_end: addCalendarMonths(start, months) };
+      const plan = availablePlans.find((p) => p.code === value);
+      const tierStillValid = (plan?.usage_tiers ?? []).some((t) => t.code === f.usage_tier);
+      return tierStillValid
+        ? { ...f, plan_code: value }
+        : { ...f, plan_code: value, usage_tier: '', custom_included_sessions: '' };
     });
-    setPreset(kind);
   }
 
   function handleChange<K extends keyof FormState>(key: K, value: string) {
-    setForm((f) => ({ ...f, [key]: value }));
-    if (key === 'complimentary_start' || key === 'complimentary_end') {
-      setPreset('custom');
+    // A confirmation is valid only for the email it was issued for (PROD-02F4)
+    if (key === 'owner_email') {
+      setOwnerConfirmation(null);
     }
+    // A different tier never keeps the previous custom allowance (PROD-02F3)
+    setForm((f) => (key === 'usage_tier' && value !== f.usage_tier
+      ? { ...f, usage_tier: value, custom_included_sessions: '' }
+      : { ...f, [key]: value }));
   }
+
+  const grantFieldProps = {
+    form,
+    errors,
+    onChange: (key: keyof FormState, value: string) => handleChange(key, value),
+    registerRef: (key: keyof FormState, el: HTMLElement | null) => {
+      fieldRefs.current[key] = el;
+    },
+  };
 
   function focusFirstInvalid(errs: Partial<Record<keyof FormState, string>>) {
     const firstKey = FIELD_ORDER.find((key) => errs[key]);
@@ -216,11 +245,22 @@ export function NuevoClienteForm() {
     }
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (submittingRef.current) return;
+    void submitProvisioning(null);
+  }
 
-    const validationErrors = validate(form);
+  function handleUseAnotherEmail() {
+    setOwnerConfirmation(null);
+    fieldRefs.current.owner_email?.focus();
+  }
+
+  async function submitProvisioning(confirmation: OwnerConfirmation | null) {
+    if (submittingRef.current) return;
+    // Never send a confirmation issued for a different email than the current one.
+    const confirmed = confirmation && confirmation.email === normalizeEmail(form.owner_email) ? confirmation : null;
+
+    const validationErrors = validate(form, selectedPlan);
     setErrors(validationErrors);
     if (Object.keys(validationErrors).length > 0) {
       focusFirstInvalid(validationErrors);
@@ -243,10 +283,13 @@ export function NuevoClienteForm() {
         complimentary_start: form.complimentary_start,
         complimentary_end: form.complimentary_end,
         grant_reason: form.grant_reason.trim(),
+        ...usageTierPayload(form, selectedPlan),
+        ...(confirmed ? { attach_existing_owner: true as const, owner_confirmation_token: confirmed.token } : {}),
       });
 
       switch (response.status) {
         case 'ok': {
+          setOwnerConfirmation(null);
           setProvisionedClient(response.data);
           return;
         }
@@ -258,6 +301,17 @@ export function NuevoClienteForm() {
           return;
         case 'domain_error': {
           const { error } = response;
+          if (OWNER_CONFIRMATION_CODES.has(error.code) && error.confirmation) {
+            setErrors((prev) => ({ ...prev, owner_email: undefined }));
+            setOwnerConfirmation({
+              token: error.confirmation.token,
+              email: normalizeEmail(error.confirmation.owner_email),
+              renewed: error.code === 'existing_owner_confirmation_invalid',
+            });
+            setTimeout(() => confirmButtonRef.current?.focus(), 0);
+            return;
+          }
+          setOwnerConfirmation(null);
           if (error.field && (FIELD_ORDER as string[]).includes(error.field)) {
             setErrors((prev) => ({ ...prev, [error.field as keyof FormState]: error.detail }));
             fieldRefs.current[error.field as keyof FormState]?.focus();
@@ -336,6 +390,9 @@ export function NuevoClienteForm() {
           </dl>
 
           <div className="mt-6 space-y-2 text-sm text-slate-700">
+            {!provisionedClient.owner.created && (
+              <p>Se asoció una cuenta existente: conserva su contraseña, su perfil y sus accesos actuales.</p>
+            )}
             <p className="font-medium text-slate-900">
               El propietario debe ingresar con esta misma cuenta de Google
             </p>
@@ -455,6 +512,50 @@ export function NuevoClienteForm() {
               <p id="owner_email-error" className={errorClass}>{errors.owner_email}</p>
             )}
           </div>
+
+          {ownerConfirmation && (
+            <div
+              role="group"
+              aria-labelledby="owner-confirmation-title"
+              aria-describedby="owner-confirmation-body"
+              className="space-y-3 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
+            >
+              <p id="owner-confirmation-title" className="font-semibold">
+                Ya existe una cuenta con este email
+              </p>
+              <div id="owner-confirmation-body" className="space-y-2">
+                {ownerConfirmation.renewed && (
+                  <p>
+                    La cuenta identificada cambió desde la confirmación anterior. Revisá el email y volvé a confirmar.
+                  </p>
+                )}
+                <p>
+                  Si confirmás, la cuenta <span className="break-all font-medium">{ownerConfirmation.email}</span>{' '}
+                  será la propietaria del nuevo cliente. Conserva su contraseña, su perfil y sus accesos actuales:
+                  solo se le agrega este negocio.
+                </p>
+                <p>Confirmá únicamente si sabés que esa cuenta pertenece a este cliente.</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  ref={confirmButtonRef}
+                  onClick={() => void submitProvisioning(ownerConfirmation)}
+                  disabled={submitting}
+                  className="rounded-md bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-60"
+                >
+                  Asociar cuenta existente y crear cliente
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUseAnotherEmail}
+                  className="rounded-md border border-amber-300 bg-white px-4 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100"
+                >
+                  Usar otro email
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* ── Servicio y plan ─────────────────────────────────────────── */}
@@ -512,7 +613,7 @@ export function NuevoClienteForm() {
                     fieldRefs.current.plan_code = el;
                   }}
                   value={form.plan_code}
-                  onChange={(e) => handleChange('plan_code', e.target.value)}
+                  onChange={(e) => handlePlanChange(e.target.value)}
                   disabled={!form.service_type || availablePlans.length === 0}
                   aria-invalid={Boolean(errors.plan_code)}
                   className={inputClass}
@@ -524,6 +625,8 @@ export function NuevoClienteForm() {
                 </select>
                 {errors.plan_code && <p className={errorClass}>{errors.plan_code}</p>}
               </div>
+
+              <UsageTierFields {...grantFieldProps} usageTiers={usageTiers} customAllowance={customAllowance} />
             </div>
           )}
         </div>
@@ -573,94 +676,13 @@ export function NuevoClienteForm() {
         <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-4">
           <h2 className="text-sm font-semibold text-slate-900">Período bonificado</h2>
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => handleQuickPick('6m')}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                preset === '6m' ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-slate-300 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              6 meses
-            </button>
-            <button
-              type="button"
-              onClick={() => handleQuickPick('1y')}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                preset === '1y' ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-slate-300 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              1 año
-            </button>
-            <button
-              type="button"
-              onClick={() => setPreset('custom')}
-              className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                preset === 'custom' ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-slate-300 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              Personalizado
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="complimentary_start" className={labelClass}>
-                Inicio de la bonificación
-              </label>
-              <input
-                id="complimentary_start"
-                type="date"
-                ref={(el) => {
-                  fieldRefs.current.complimentary_start = el;
-                }}
-                value={form.complimentary_start}
-                onChange={(e) => handleChange('complimentary_start', e.target.value)}
-                aria-invalid={Boolean(errors.complimentary_start)}
-                className={inputClass}
-              />
-              {errors.complimentary_start && <p className={errorClass}>{errors.complimentary_start}</p>}
-            </div>
-            <div>
-              <label htmlFor="complimentary_end" className={labelClass}>
-                Fin de la bonificación
-              </label>
-              <input
-                id="complimentary_end"
-                type="date"
-                ref={(el) => {
-                  fieldRefs.current.complimentary_end = el;
-                }}
-                value={form.complimentary_end}
-                onChange={(e) => handleChange('complimentary_end', e.target.value)}
-                aria-invalid={Boolean(errors.complimentary_end)}
-                className={inputClass}
-              />
-              {errors.complimentary_end && <p className={errorClass}>{errors.complimentary_end}</p>}
-            </div>
-          </div>
+          <ComplimentaryPeriodFields {...grantFieldProps} />
         </div>
 
         {/* ── Motivo ──────────────────────────────────────────────────── */}
         <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-4">
           <h2 className="text-sm font-semibold text-slate-900">Motivo</h2>
-          <div>
-            <label htmlFor="grant_reason" className={labelClass}>
-              Motivo de la bonificación
-            </label>
-            <textarea
-              id="grant_reason"
-              ref={(el) => {
-                fieldRefs.current.grant_reason = el;
-              }}
-              value={form.grant_reason}
-              onChange={(e) => handleChange('grant_reason', e.target.value)}
-              rows={3}
-              aria-invalid={Boolean(errors.grant_reason)}
-              className={inputClass}
-            />
-            {errors.grant_reason && <p className={errorClass}>{errors.grant_reason}</p>}
-          </div>
+          <GrantReasonField {...grantFieldProps} />
         </div>
 
         {/* ── Acciones ────────────────────────────────────────────────── */}

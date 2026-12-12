@@ -1,0 +1,18 @@
+# PROD-13F — Backup programado (backup.sh scheduled: data + verify + prune).
+# Se omite solo durante deploy / restauración / bot detenido. Instalar en
+# /etc/systemd/system/ ajustando la ruta del repo (runbook 13F §4).
+[Unit]
+Description=Mi Rubro Recepcionista: backup programado (PROD-13F)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Mismo usuario que despliega (dueño de backup-keys/signer.key y de BACKUP_DIR)
+User=root
+ExecStart=/usr/bin/bash /opt/mirubro/infra/recepcionista/backup.sh scheduled
+# Prioridad baja: no compite con el bot ni con Mi Rubro
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=45min

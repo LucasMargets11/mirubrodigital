@@ -1,0 +1,36 @@
+# PROD-13B — Override de infra/docker-compose.yml (Mi Rubro) para llamar al
+# recepcionista por https://recepcionista.mirubro.internal:8443 (takeover y
+# mensajes humanos: los envía celery-worker; api por si se despacha en línea).
+#
+#   docker compose -f infra/docker-compose.yml -f infra/recepcionista/mirubro-ca.override.yml ...
+#
+# requests usa REQUESTS_CA_BUNDLE EN LUGAR de certifi: el bundle es certifi de
+# la propia imagen + la CA interna (deploy.sh mirubro-ca-bundle), así Mercado
+# Pago, Meta y el resto siguen validando contra las raíces públicas. La CA
+# interna solo puede firmar *.mirubro.internal (nameConstraints).
+#
+# Solo hace falta cuando se encienda AGENT_TAKEOVER_ENABLED en Mi Rubro (no en
+# PROD-13B). Usarlo en TODOS los comandos compose de Mi Rubro a partir de ese
+# momento: un `up` sin él recrea api/worker sin la CA (falla cerrado: los
+# comandos de takeover quedan reintentando, nada se envía en claro).
+# create_host_path: false → si falta el bundle, compose no arranca api/worker
+# (sin esto Docker crearía un directorio y fallaría TODO https de requests).
+services:
+  api:
+    environment:
+      REQUESTS_CA_BUNDLE: /etc/mirubro-internal-ca/bundle.pem
+    volumes:
+      - type: bind
+        source: ./recepcionista/tls/mirubro-ca-bundle.pem
+        target: /etc/mirubro-internal-ca/bundle.pem
+        read_only: true
+        bind: { create_host_path: false }
+  celery-worker:
+    environment:
+      REQUESTS_CA_BUNDLE: /etc/mirubro-internal-ca/bundle.pem
+    volumes:
+      - type: bind
+        source: ./recepcionista/tls/mirubro-ca-bundle.pem
+        target: /etc/mirubro-internal-ca/bundle.pem
+        read_only: true
+        bind: { create_host_path: false }

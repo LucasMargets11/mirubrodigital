@@ -26,6 +26,7 @@ from apps.accounts.models import Membership, AccessAuditLog, AccountProfile
 from apps.accounts.models import RolePermissionOverride
 from apps.accounts.permissions import HasBusinessMembership
 from apps.accounts.rbac import permissions_for_service, SERVICE_ROLE_PERMISSIONS
+from apps.accounts.service_permissions import membership_effective_permissions
 from apps.accounts.rbac_registry import get_registry
 from apps.accounts.services import LastOwnerProtectionError, OwnerGuardService, InternalUserService
 from apps.accounts.owner_serializers import (
@@ -102,6 +103,35 @@ def _generate_temporary_password(length: int = 12) -> str:
     return ''.join(password)
 
 
+def _capabilities_for_services(registry, services):
+    """Registry capabilities of several services, first occurrence wins."""
+    seen, result = set(), []
+    for service in services:
+        for cap in registry.get_by_service(service):
+            if cap.code not in seen:
+                seen.add(cap.code)
+                result.append(cap)
+    return result
+
+
+def _editor_service(request: Request, context: dict):
+    """Service whose roles the editor reads/writes (PROD-02C).
+
+    Defaults to the active service. `?service=` may select another enabled
+    service with its own RBAC map (e.g. Recepcionista next to Gestión), so its
+    overrides are stored under that service and never under another one.
+    """
+    requested = (request.query_params.get('service') or '').strip()
+    if not requested:
+        return context['service'], None
+    if requested not in context['enabled_services'] or requested not in SERVICE_ROLE_PERMISSIONS:
+        return None, Response(
+            {'error': f'El servicio {requested} no está habilitado para este negocio'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return requested, None
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated, HasBusinessMembership])
 def access_summary(request: Request) -> Response:
@@ -121,15 +151,16 @@ def access_summary(request: Request) -> Response:
     context = build_business_context(membership.business)
     service = context['service']
     
-    # Get permissions for user's role
-    permissions = permissions_for_service(service, membership.role, membership.business)
+    # PROD-02C: effective permissions (Leads/agenda by owner service) and the
+    # capabilities of every enabled service (active first, no duplicates).
+    permissions = membership_effective_permissions(membership, service=service, user=request.user)
     granted_perms = {code for code, granted in permissions.items() if granted}
     
     # Group by module with full capability details
     registry = get_registry()
     permissions_by_module = {}
     
-    for cap in registry.get_by_service(service):
+    for cap in _capabilities_for_services(registry, [service, *context['enabled_services']]):
         if cap.module not in permissions_by_module:
             permissions_by_module[cap.module] = []
         
@@ -181,7 +212,9 @@ def roles_list(request: Request) -> Response:
         )
     
     context = build_business_context(membership.business)
-    service = context['service']
+    service, service_error = _editor_service(request, context)
+    if service_error is not None:
+        return service_error
     
     # Get role definitions for this service
     service_roles = SERVICE_ROLE_PERMISSIONS.get(service, {})
@@ -228,7 +261,9 @@ def role_detail(request: Request, role: str) -> Response:
         )
     
     context = build_business_context(membership.business)
-    service = context['service']
+    service, service_error = _editor_service(request, context)
+    if service_error is not None:
+        return service_error
     
     # Validate role exists for this service
     service_roles = SERVICE_ROLE_PERMISSIONS.get(service, {})
@@ -352,7 +387,9 @@ def update_role_permissions(request: Request, role: str) -> Response:
         )
     
     context = build_business_context(membership.business)
-    service = context['service']
+    service, service_error = _editor_service(request, context)
+    if service_error is not None:
+        return service_error
     
     service_roles = SERVICE_ROLE_PERMISSIONS.get(service, {})
     if role not in service_roles:
@@ -468,6 +505,19 @@ def accounts_list(request: Request) -> Response:
         business__id__in=family_ids
     ).select_related('user', 'business').order_by('user__email')
     
+    from django.utils import timezone as _tz
+
+    from apps.accounts.member_permissions import has_overrides
+    from apps.accounts.models import MembershipPermissionGrant
+
+    now = _tz.now()
+    coverage_until = {}
+    for grant in MembershipPermissionGrant.objects.filter(
+        membership__in=memberships, revoked_at__isnull=True, starts_at__lte=now, ends_at__gt=now,
+    ).only('membership_id', 'ends_at'):
+        current = coverage_until.get(grant.membership_id)
+        coverage_until[grant.membership_id] = max(current, grant.ends_at) if current else grant.ends_at
+
     accounts_data = []
     for m in memberships:
         user = m.user
@@ -484,6 +534,10 @@ def accounts_list(request: Request) -> Response:
             'has_usable_password': user.has_usable_password(),
             'membership_status': m.status,
             'account_mode': getattr(profile, 'account_mode', 'owner_managed'),
+            'business_id': m.business_id,
+            'in_current_business': m.business_id == membership.business_id,
+            'permissions_customized': has_overrides(m),
+            'active_coverage_until': coverage_until.get(m.pk),
             'date_joined': user.date_joined,
             'last_login': user.last_login,
         })
@@ -593,6 +647,21 @@ def create_member(request: Request) -> Response:
 
     new_user = result['user']
     new_membership = result['membership']
+    if data.get('start_disabled'):
+        # Alta sin acceso: primero se preparan los permisos, después se
+        # habilita con el mismo «suspender/reactivar» de siempre.
+        new_membership.status = Membership.Status.SUSPENDED
+        new_membership.updated_by_user = request.user
+        new_membership.save(update_fields=['status', 'updated_by_user', 'updated_at'])
+        _log_audit(
+            action='MEMBER_SUSPENDED',
+            actor=request.user,
+            target_user=new_user,
+            business=membership.business,
+            request=request,
+            details={'previous_status': Membership.Status.ACTIVE, 'new_status': Membership.Status.SUSPENDED,
+                     'reason': 'start_disabled'},
+        )
     role_display = dict(Membership.ROLE_CHOICES).get(new_membership.role, new_membership.role)
 
     resp = CreateMemberResponseSerializer({
@@ -604,7 +673,9 @@ def create_member(request: Request) -> Response:
         'role': new_membership.role,
         'role_display': role_display,
     })
-    return Response(resp.data, status=status.HTTP_201_CREATED)
+    payload = dict(resp.data)
+    payload['membership_status'] = new_membership.status
+    return Response(payload, status=status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])
@@ -945,6 +1016,23 @@ def change_role(request: Request, user_id: int) -> Response:
             )
             return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
 
+    # Ajustes individuales y coberturas se CONSERVAN al cambiar de rol (nunca se
+    # borran en silencio). Si la persona tiene alguno, el cambio exige
+    # confirmación explícita y devuelve antes el efecto previsto.
+    from apps.accounts.member_permissions import role_change_preview
+
+    preview = role_change_preview(target_membership, new_role) if new_role != previous_role else None
+    if preview and preview['has_adjustments'] and request.data.get('confirm_keep_adjustments') is not True:
+        message = (
+            'Esta persona tiene ajustes individuales o coberturas de Caja. Se conservan con el rol nuevo: '
+            'revisá el efecto previsto y confirmá el cambio.'
+        )
+        return Response(
+            {'code': 'member_adjustments_confirmation_required', 'error': message, 'detail': message,
+             'preview': preview},
+            status=status.HTTP_409_CONFLICT,
+        )
+
     target_membership.role = new_role
     target_membership.updated_by_user = request.user
     target_membership.save(update_fields=['role', 'updated_by_user', 'updated_at'])
@@ -959,6 +1047,11 @@ def change_role(request: Request, user_id: int) -> Response:
             'previous_role': previous_role,
             'new_role': new_role,
             'target_email': target_user.email,
+            **({'kept_adjustments': {
+                'overrides': [{'service': o['service'], 'code': o['code'], 'value': o['value'], 'effect': o['effect']}
+                              for o in preview['overrides']],
+                'coverage_ids': [c['id'] for c in preview['coverages']],
+            }} if preview and preview['has_adjustments'] else {}),
         },
     )
 

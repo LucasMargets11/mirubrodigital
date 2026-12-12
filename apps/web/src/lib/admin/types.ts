@@ -9,10 +9,23 @@ export type AdminUser = {
   name: string;
 };
 
+/**
+ * ADMIN-AUTH-01F — vencimientos de la sesión (epoch, segundos del servidor).
+ * Los tokens siguen solo en cookies HttpOnly; esto es lo único que el panel
+ * conoce para programar la renovación.
+ */
+export type AdminSessionTiming = {
+  access_expires_at: number;
+  session_expires_at: number;
+  server_time: number;
+};
+
 export type AdminSession = {
   user: AdminUser;
   internal_role: InternalRole;
   authorized_sections: AdminSection[];
+  /** ADMIN-AUTH-01F; null/ausente en backends anteriores. */
+  auth?: AdminSessionTiming | null;
 };
 
 export type InternalRole = 'superadmin' | 'operations' | 'support_agent' | 'content_admin';
@@ -172,6 +185,19 @@ export type AdminClientKPIs = {
 export type AdminProvisioningPlanOption = {
   code: string;
   name: string;
+  /** Present only for tier-priced plans (Turnos IA): the tier is required. */
+  usage_tiers?: AdminProvisioningUsageTierOption[];
+};
+
+export type AdminProvisioningUsageTierOption = {
+  code: string;
+  name: string;
+  /**
+   * Present only for a tier whose allowance is an individual policy
+   * (Recepcionista Custom, PROD-02F3): the form must ask for
+   * `custom_included_sessions` within [min, max].
+   */
+  custom_allowance?: { min: number; max: number };
 };
 
 /** One service_type and its currently active/compatible plans. */
@@ -203,6 +229,16 @@ export type AdminClientProvisioningInput = {
   complimentary_start: string;
   complimentary_end: string;
   grant_reason: string;
+  /** Sent only when the selected plan offers usage tiers (Turnos IA, Recepcionista). */
+  usage_tier?: string;
+  /** Sent only for a tier with `custom_allowance` (Recepcionista Custom). */
+  custom_included_sessions?: number;
+  /**
+   * PROD-02F4: sent only after the admin explicitly confirms reusing the
+   * existing account identified by a 409 prompt, together with its token.
+   */
+  attach_existing_owner?: true;
+  owner_confirmation_token?: string;
 };
 
 export type AdminProvisionedBusiness = {
@@ -263,17 +299,66 @@ export type AdminClientProvisioningErrorCode =
   | 'invalid_complimentary_period'
   | 'invalid_complimentary_grant_reason'
   | 'invalid_complimentary_service_type'
+  | 'invalid_complimentary_usage_tier'
+  | 'invalid_custom_included_sessions'
+  | 'existing_owner_requires_confirmation'
+  | 'existing_owner_confirmation_invalid'
+  | 'owner_account_not_eligible'
+  | 'owner_account_conflict'
   | 'complimentary_plan_not_available'
   | 'complimentary_plan_service_mismatch'
   | 'active_complimentary_subscription_conflict'
   | 'complimentary_grant_failed'
   | 'unauthorized_provisioning_actor';
 
+/**
+ * PROD-02F4: carried only by the existing-owner confirmation prompts. The
+ * token is opaque and bound server-side to the identified account and the
+ * admin; nothing else about the account is disclosed.
+ */
+export type AdminOwnerConfirmation = {
+  token: string;
+  owner_email: string;
+  expires_in_seconds: number;
+};
+
 /** Domain error envelope: {code, detail, field}. field is null for general errors. */
+/**
+ * PROD-09E — POST /api/v1/platform-admin/clients/{id}/services/ body
+ * (PROD-02F5). Only the commercial grant fields; dates "YYYY-MM-DD" as in
+ * the alta. No business identity, owner, country or currency.
+ */
+export type AdminClientServiceAdditionInput = {
+  service_type: string;
+  plan_code: string;
+  complimentary_start: string;
+  complimentary_end: string;
+  grant_reason: string;
+  usage_tier?: string;
+  custom_included_sessions?: number;
+};
+
+/** 201 of add-service (PROD-02F5). */
+export type AdminClientServiceAdditionResult = {
+  business: { id: number; status: string; service_type: string; default_service: string };
+  subscription: {
+    id: string;
+    service_type: string;
+    plan_code: string;
+    usage_tier: string | null;
+    provider: string;
+    status: string;
+    current_period_start: string;
+    current_period_end: string;
+  };
+  custom_policy: { id: string; included_sessions: number; valid_from: string; valid_until: string | null } | null;
+};
+
 export type AdminClientProvisioningError = {
   code: AdminClientProvisioningErrorCode | string;
   detail: string;
   field: string | null;
+  confirmation?: AdminOwnerConfirmation;
 };
 
 export type AdminInternalNote = {

@@ -12,8 +12,16 @@ from .platform_auth_views import (
     AdminMFAConfirmView,
     AdminMFADisableView,
     AdminLogoutView,
+    AdminRefreshView,
+    AdminChangePasswordView,
+)
+from .platform_admin_ai_usage_views import (
+    AdminClientAIPoliciesView, AdminClientAIUsageHistoryView, AdminClientAIUsageView,
+    AdminClientOperationalMetricsView,
 )
 from .platform_admin_clients_views import (
+    AdminClientServicesView,
+    AdminClientSubscriptionExtensionView,
     AdminClientListView,
     AdminClientDetailView,
     AdminClientKPIsView,
@@ -68,6 +76,12 @@ from apps.blog.admin_views import (
     AdminBlogCategoryListCreateView,
     AdminBlogCategoryUpdateView,
 )
+from apps.leads.receptionist_config_views import AdminClientReceptionistConfigView
+from apps.leads.whatsapp_connection_views import (
+    AdminClientWhatsAppAuthorizationRevokeView, AdminClientWhatsAppAuthorizationRotateView,
+    AdminClientWhatsAppChannelDeactivateView, AdminClientWhatsAppChannelSubscribeView,
+    AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
+)
 
 urlpatterns = [
     # ── Auth (Phase 1.1 hardening) ───────────────────────────────────────
@@ -77,7 +91,9 @@ urlpatterns = [
     path('auth/mfa-enroll/', AdminMFAEnrollView.as_view(), name='platform-admin-mfa-enroll'),
     path('auth/mfa-confirm/', AdminMFAConfirmView.as_view(), name='platform-admin-mfa-confirm'),
     path('auth/mfa-disable/', AdminMFADisableView.as_view(), name='platform-admin-mfa-disable'),
+    path('auth/refresh/', AdminRefreshView.as_view(), name='platform-admin-refresh'),
     path('auth/logout/', AdminLogoutView.as_view(), name='platform-admin-logout'),
+    path('auth/change-password/', AdminChangePasswordView.as_view(), name='platform-admin-change-password'),
     # ── Data endpoints ───────────────────────────────────────────────────
     path('me/', AdminMeView.as_view(), name='platform-admin-me'),
     path('dashboard/metrics/', AdminDashboardMetricsView.as_view(), name='platform-admin-dashboard-metrics'),
@@ -86,7 +102,52 @@ urlpatterns = [
     path('clients/kpis/', AdminClientKPIsView.as_view(), name='platform-admin-clients-kpis'),
     path('clients/provisioning-options/', AdminClientProvisioningOptionsView.as_view(), name='platform-admin-clients-provisioning-options'),
     path('clients/<int:business_id>/', AdminClientDetailView.as_view(), name='platform-admin-client-detail'),
+    path('clients/<int:business_id>/services/', AdminClientServicesView.as_view(), name='platform-admin-client-services'),
+    # PROD-09D1: extensión de una bonificación vigente de Recepcionista IA.
+    path(
+        'clients/<int:business_id>/subscriptions/<uuid:subscription_id>/extension/',
+        AdminClientSubscriptionExtensionView.as_view(), name='platform-admin-client-subscription-extension',
+    ),
     path('clients/<int:business_id>/qr-reviews-config/', AdminQRReviewsConfigView.as_view(), name='platform-admin-client-qr-reviews-config'),
+    # PROD-02E3B: consumo IA comercial del cliente (solo lectura).
+    path('clients/<int:business_id>/ai-usage/', AdminClientAIUsageView.as_view(), name='platform-admin-client-ai-usage'),
+    path('clients/<int:business_id>/ai-usage/history/', AdminClientAIUsageHistoryView.as_view(), name='platform-admin-client-ai-usage-history'),
+    path('clients/<int:business_id>/ai-usage/policies/', AdminClientAIPoliciesView.as_view(), name='platform-admin-client-ai-usage-policies'),
+    # PROD-02E4D: métricas operativas (OpenAI + costos estimados + WhatsApp), solo lectura.
+    path(
+        'clients/<int:business_id>/receptionist-config/', AdminClientReceptionistConfigView.as_view(),
+        name='platform-admin-client-receptionist-config',
+    ),
+    path('clients/<int:business_id>/operational-metrics/', AdminClientOperationalMetricsView.as_view(), name='platform-admin-client-operational-metrics'),
+    path(
+        'clients/<int:business_id>/whatsapp-connections/', AdminClientWhatsAppConnectionsView.as_view(),
+        name='platform-admin-client-whatsapp-connections',
+    ),
+    # PROD-10C2: reverificación y suscripción del webhook de un canal vinculado.
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/verify/',
+        AdminClientWhatsAppChannelVerifyView.as_view(), name='platform-admin-client-whatsapp-channel-verify',
+    ),
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/subscribe-webhook/',
+        AdminClientWhatsAppChannelSubscribeView.as_view(), name='platform-admin-client-whatsapp-channel-subscribe',
+    ),
+    # PROD-10C3A: rotación verificada de una autorización del cliente.
+    path(
+        'clients/<int:business_id>/whatsapp-connections/authorizations/<uuid:authorization_id>/rotate/',
+        AdminClientWhatsAppAuthorizationRotateView.as_view(),
+        name='platform-admin-client-whatsapp-authorization-rotate',
+    ),
+    # PROD-10C3B: revocación local y desactivación (restrictivas, de emergencia).
+    path(
+        'clients/<int:business_id>/whatsapp-connections/authorizations/<uuid:authorization_id>/revoke/',
+        AdminClientWhatsAppAuthorizationRevokeView.as_view(),
+        name='platform-admin-client-whatsapp-authorization-revoke',
+    ),
+    path(
+        'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/deactivate/',
+        AdminClientWhatsAppChannelDeactivateView.as_view(), name='platform-admin-client-whatsapp-channel-deactivate',
+    ),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),
     path('subscriptions/kpis/', AdminSubscriptionKPIsView.as_view(), name='platform-admin-subscriptions-kpis'),

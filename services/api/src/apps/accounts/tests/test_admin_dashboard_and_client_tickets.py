@@ -19,6 +19,7 @@ from rest_framework.test import APIClient
 from apps.accounts.models import AccountProfile
 from apps.accounts.support_ticket import SupportTicket
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -57,7 +58,7 @@ class DashboardTicketKPIsTests(TestCase):
     def setUp(self):
         self.admin = _create_admin()
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
         self.biz = Business.objects.create(name='Biz One', default_service='gestion')
 
@@ -120,7 +121,7 @@ class ClientDetailSupportSummaryTests(TestCase):
     def setUp(self):
         self.admin = _create_admin(email='admin2@mirubro.com')
         self.client_api = APIClient()
-        self.client_api.force_authenticate(user=self.admin)
+        force_admin_authenticate(self.client_api, self.admin)
 
         self.biz_a = Business.objects.create(name='Business A', default_service='gestion')
         self.biz_b = Business.objects.create(name='Business B', default_service='gestion')

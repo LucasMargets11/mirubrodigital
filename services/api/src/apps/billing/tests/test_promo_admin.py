@@ -36,6 +36,7 @@ from apps.billing.models import (
 from apps.business.models import Business
 from apps.business.models import Subscription as BizSubscription
 from apps.accounts.models import AccountProfile
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -137,7 +138,7 @@ class PromoAdminBaseTest(TestCase):
         self.client = APIClient()
 
     def _auth(self, user=None):
-        self.client.force_authenticate(user or self.staff)
+        force_admin_authenticate(self.client, user or self.staff)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

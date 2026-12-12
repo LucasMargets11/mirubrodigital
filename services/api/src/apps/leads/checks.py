@@ -32,6 +32,22 @@ def check_agent_integration_config(app_configs=None, **kwargs):
             'AGENT_SECRET_ENCRYPTION_KEY is not a valid Fernet key.',
             id='leads.E002',
         )]
+    # PROD-13D: clave(s) anterior(es), solo durante la ventana de rotación
+    previous = [k.strip() for k in (getattr(settings, 'AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS', '') or '').split(',')]
+    previous = [k for k in previous if k]
+    for candidate in previous:
+        try:
+            Fernet(candidate.encode())
+        except (ValueError, TypeError):
+            return [checks.Error(
+                'AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS has an invalid Fernet key.',
+                id='leads.E007',
+            )]
+    if key in previous:
+        return [checks.Error(
+            'AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS repeats the current key.',
+            id='leads.E008',
+        )]
     return []
 
 

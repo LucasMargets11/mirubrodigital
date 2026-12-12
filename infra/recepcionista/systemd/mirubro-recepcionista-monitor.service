@@ -1,0 +1,11 @@
+# PROD-13F — Monitor operativo (monitor.sh run). Solo lectura sobre los servicios.
+[Unit]
+Description=Mi Rubro Recepcionista: monitor operativo (PROD-13F)
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/bash /opt/mirubro/infra/recepcionista/monitor.sh run
+Nice=5
+TimeoutStartSec=4min

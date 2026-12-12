@@ -424,8 +424,11 @@ export type Order = {
     estimated_delivery_date?: string;
     items_count?: number;
     created_at: string;
-    
-    // Detailed
+
+    // Detailed (GET /sales/orders/{id}/ y respuesta de POST /sales/orders/)
+    subtotal?: string;
+    discount_total?: string;
+    surcharge_total?: string;
     items?: OrderItem[];
     payments?: OrderPayment[];
     history?: OrderHistory[];

@@ -1,11 +1,19 @@
 'use client';
 
 import { getClientApiBaseUrl } from '../api-url';
+import {
+  LOGOUT_LOCK_TIMEOUT_MS,
+  markAdminLoggedOut,
+  withAdminSessionLock,
+} from './session-coordination';
 import type {
+  AdminSessionTiming,
   AdminClientProvisioningOptions,
   AdminClientProvisioningInput,
   AdminClientProvisioningResult,
   AdminClientProvisioningError,
+  AdminClientServiceAdditionInput,
+  AdminClientServiceAdditionResult,
 } from './types';
 
 const API_URL = getClientApiBaseUrl();
@@ -23,12 +31,13 @@ export type AdminMFAEnrollResult =
   | { status: 'ok'; secret: string; provisioning_uri: string; recovery_codes: string[] }
   | { status: 'error'; message: string };
 
-async function request(path: string, body?: Record<string, unknown>): Promise<Response> {
+async function request(path: string, body?: Record<string, unknown>, init?: RequestInit): Promise<Response> {
   return fetch(`${API_URL}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
     body: body ? JSON.stringify(body) : undefined,
+    ...init,
   });
 }
 
@@ -157,11 +166,163 @@ export async function adminMFAConfirm(otpCode: string): Promise<AdminMFAResult> 
   }
 }
 
+/**
+ * ADMIN-AUTH-01D/01F — cierra la sesión de admin. Avisa primero a las demás
+ * pestañas (dejan de renovar y van al login) y espera el lock de renovación
+ * de este navegador, así el logout nunca se superpone con un refresh en curso
+ * (el backend igual revoca la sesión entera si ocurre).
+ */
 export async function adminLogout(): Promise<void> {
   try {
-    await request('/api/v1/platform-admin/auth/logout/');
+    markAdminLoggedOut();
+    await withAdminSessionLock(
+      () => request('/api/v1/platform-admin/auth/logout/'),
+      { timeoutMs: LOGOUT_LOCK_TIMEOUT_MS },
+    );
   } finally {
     window.location.assign('/admin/login');
+  }
+}
+
+// ── ADMIN-AUTH-01F.1: cambio de contraseña propia ──────────────────────────
+
+export type AdminChangePasswordInput = {
+  current_password: string;
+  new_password: string;
+  new_password_confirm: string;
+  otp_code: string;
+};
+
+export type AdminChangePasswordResult =
+  /** Contraseña cambiada: el backend revocó todas las sesiones y limpió cookies. */
+  | { status: 'ok' }
+  /** La sesión ya no es válida (p. ej. otro cambio concurrente): ir al login. */
+  | { status: 'session_ended' }
+  | { status: 'error'; code: string; errors?: string[]; retryAfter?: number };
+
+/**
+ * POST /api/v1/platform-admin/auth/change-password/ — con el lock de sesión
+ * de este navegador (nunca en paralelo con una renovación). En éxito o sesión
+ * terminada avisa a las demás pestañas (`markAdminLoggedOut`): todas vuelven
+ * al login. Los valores nunca se guardan ni se registran.
+ */
+export async function adminChangePassword(input: AdminChangePasswordInput): Promise<AdminChangePasswordResult> {
+  try {
+    const response = await withAdminSessionLock(
+      () => request('/api/v1/platform-admin/auth/change-password/', input),
+      { timeoutMs: LOGOUT_LOCK_TIMEOUT_MS },
+    );
+    const data = await response.json().catch(() => ({}));
+    const code = typeof data?.code === 'string' ? data.code : '';
+    if (response.ok) {
+      markAdminLoggedOut();
+      return { status: 'ok' };
+    }
+    if (response.status === 401 && code === 'session_revoked') {
+      markAdminLoggedOut();
+      return { status: 'session_ended' };
+    }
+    if (response.status === 429) {
+      const retryAfter = parseInt(response.headers?.get?.('Retry-After') ?? '', 10);
+      return {
+        status: 'error',
+        code: 'too_many_attempts',
+        retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
+      };
+    }
+    if (response.status === 401 || response.status === 403) return { status: 'error', code: 'unauthorized' };
+    if (response.status >= 500) return { status: 'error', code: 'unavailable' };
+    const errors = Array.isArray(data?.errors)
+      ? data.errors.filter((e: unknown): e is string => typeof e === 'string')
+      : undefined;
+    return { status: 'error', code: code || 'unknown', errors };
+  } catch {
+    return { status: 'error', code: 'network' };
+  }
+}
+
+// ── ADMIN-AUTH-01F: renovación de la sesión de admin ────────────────────────
+
+const SESSION_REQUEST_TIMEOUT_MS = 15_000;
+
+export type AdminRefreshOutcome =
+  | { status: 'ok'; timing: AdminSessionTiming }
+  | { status: 'unauthorized'; code: string }
+  | { status: 'network' };
+
+export type AdminSessionCheckOutcome =
+  | { status: 'ok'; timing: AdminSessionTiming | null }
+  | { status: 'unauthorized' }
+  | { status: 'forbidden' }
+  | { status: 'network' };
+
+function parseTiming(data: unknown): AdminSessionTiming | null {
+  const t = data as Partial<AdminSessionTiming> | null | undefined;
+  if (
+    t && typeof t.access_expires_at === 'number' && typeof t.session_expires_at === 'number'
+    && typeof t.server_time === 'number'
+  ) {
+    return {
+      access_expires_at: t.access_expires_at,
+      session_expires_at: t.session_expires_at,
+      server_time: t.server_time,
+    };
+  }
+  return null;
+}
+
+async function withTimeout(run: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_REQUEST_TIMEOUT_MS);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * POST /api/v1/platform-admin/auth/refresh/ — rota las cookies HttpOnly.
+ * 401 = la sesión no se puede renovar (con `code`); red, timeout, 429 o 5xx
+ * = fallo transitorio (`network`), nunca un cierre de sesión.
+ */
+export async function postAdminSessionRefresh(): Promise<AdminRefreshOutcome> {
+  try {
+    const response = await withTimeout((signal) =>
+      request('/api/v1/platform-admin/auth/refresh/', undefined, { signal }),
+    );
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+      const timing = parseTiming(data);
+      return timing ? { status: 'ok', timing } : { status: 'network' };
+    }
+    if (response.status === 401) {
+      return { status: 'unauthorized', code: typeof data?.code === 'string' ? data.code : 'unknown' };
+    }
+    return { status: 'network' };
+  } catch {
+    return { status: 'network' };
+  }
+}
+
+/**
+ * GET /api/v1/platform-admin/me/ — estado de la sesión con las cookies
+ * actuales. 401 (sin sesión) y 403 (sin identidad de admin) son distintos.
+ */
+export async function getAdminSessionStatus(): Promise<AdminSessionCheckOutcome> {
+  try {
+    const response = await withTimeout((signal) =>
+      fetch(`${API_URL}/api/v1/platform-admin/me/`, {
+        method: 'GET', credentials: 'include', cache: 'no-store', signal,
+      }),
+    );
+    if (response.status === 401) return { status: 'unauthorized' };
+    if (response.status === 403) return { status: 'forbidden' };
+    if (!response.ok) return { status: 'network' };
+    const data = await response.json().catch(() => ({}));
+    return { status: 'ok', timing: parseTiming(data?.auth) };
+  } catch {
+    return { status: 'network' };
   }
 }
 
@@ -199,8 +360,8 @@ export async function getAdminClientProvisioningOptions(): Promise<AdminClientPr
   }
 }
 
-export type AdminClientProvisioningResponse =
-  | { status: 'ok'; data: AdminClientProvisioningResult }
+type ProvisioningResponse<T> =
+  | { status: 'ok'; data: T }
   | { status: 'session_expired' }
   | { status: 'forbidden' }
   | {
@@ -214,6 +375,9 @@ export type AdminClientProvisioningResponse =
       fieldErrors: Record<string, string>;
     }
   | { status: 'server_error'; httpStatus: number };
+
+export type AdminClientProvisioningResponse = ProvisioningResponse<AdminClientProvisioningResult>;
+export type AdminClientServiceAdditionResponse = ProvisioningResponse<AdminClientServiceAdditionResult>;
 
 /**
  * POST /api/v1/platform-admin/clients/ — sends exactly the ten allowed
@@ -235,11 +399,32 @@ export async function provisionAdminClient(
     complimentary_start: input.complimentary_start,
     complimentary_end: input.complimentary_end,
     grant_reason: input.grant_reason,
+    // Only tier-priced plans (Turnos IA, Recepcionista) carry it; omitted otherwise.
+    ...(input.usage_tier ? { usage_tier: input.usage_tier } : {}),
+    // Only Recepcionista Custom carries it (PROD-02F3); omitted otherwise.
+    ...(input.custom_included_sessions !== undefined
+      ? { custom_included_sessions: input.custom_included_sessions }
+      : {}),
+    // Only an explicit reuse confirmation carries them (PROD-02F4); both or none.
+    ...(input.attach_existing_owner && input.owner_confirmation_token
+      ? { attach_existing_owner: true, owner_confirmation_token: input.owner_confirmation_token }
+      : {}),
   };
 
+  // Includes the 04E access-delivery fields. In particular, login_url is
+  // consumed verbatim by the confirmation UI and is never rebuilt here.
+  return postProvisioning<AdminClientProvisioningResult>('/api/v1/platform-admin/clients/', payload);
+}
+
+/**
+ * Shared by client provisioning and PROD-02F5 add-service: same envelopes
+ * (201, 401, 403, domain `{code, detail, field}`, DRF `{field: [msgs]}`).
+ * A network failure is `server_error` with `httpStatus: 0`.
+ */
+async function postProvisioning<T>(path: string, payload: unknown): Promise<ProvisioningResponse<T>> {
   let response: Response;
   try {
-    response = await fetch(`${API_URL}/api/v1/platform-admin/clients/`, {
+    response = await fetch(`${API_URL}${path}`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
@@ -250,9 +435,7 @@ export async function provisionAdminClient(
   }
 
   if (response.status === 201) {
-    // Includes the 04E access-delivery fields. In particular, login_url is
-    // consumed verbatim by the confirmation UI and is never rebuilt here.
-    const data = (await response.json()) as AdminClientProvisioningResult;
+    const data = (await response.json()) as T;
     return { status: 'ok', data };
   }
 
@@ -287,4 +470,31 @@ export async function provisionAdminClient(
   }
 
   return { status: 'server_error', httpStatus: response.status };
+}
+
+/**
+ * PROD-09E — POST /api/v1/platform-admin/clients/{business_id}/services/
+ * (PROD-02F5, superadmin). Sends exactly the add-service fields: the client's
+ * identity, owner and commercial data are never sent (the serializer rejects
+ * them). Same tier rules as the alta.
+ */
+export async function addServiceToAdminClient(
+  businessId: number,
+  input: AdminClientServiceAdditionInput,
+): Promise<AdminClientServiceAdditionResponse> {
+  const payload: AdminClientServiceAdditionInput = {
+    service_type: input.service_type,
+    plan_code: input.plan_code,
+    complimentary_start: input.complimentary_start,
+    complimentary_end: input.complimentary_end,
+    grant_reason: input.grant_reason,
+    ...(input.usage_tier ? { usage_tier: input.usage_tier } : {}),
+    ...(input.custom_included_sessions !== undefined
+      ? { custom_included_sessions: input.custom_included_sessions }
+      : {}),
+  };
+  return postProvisioning<AdminClientServiceAdditionResult>(
+    `/api/v1/platform-admin/clients/${businessId}/services/`,
+    payload,
+  );
 }

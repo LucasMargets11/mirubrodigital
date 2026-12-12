@@ -25,6 +25,7 @@ from apps.accounts.models import AccessAuditLog, AccountProfile, Membership
 from apps.billing.models import SubscriptionV2
 from apps.business.models import Business, Subscription
 from apps.reviews.models import ReviewConfig
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 
@@ -75,7 +76,7 @@ class AdminQRReviewsGetTests(APITestCase):
 
     def test_admin_can_get_config(self):
         """Admin (superadmin) gets full snapshot for a qr_reviews business."""
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
         response = self.client.get(BASE_URL.format(self.biz.id))
 
         self.assertEqual(response.status_code, 200)
@@ -107,13 +108,13 @@ class AdminQRReviewsGetTests(APITestCase):
         gestion_biz = Business.objects.create(
             name='Gestion Biz', slug='gestion-biz-x', service_type='gestion',
         )
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
         response = self.client.get(BASE_URL.format(gestion_biz.id))
         self.assertEqual(response.status_code, 400)
         self.assertIn('QR de Reseñas', response.json()['detail'])
 
     def test_unknown_business_returns_404(self):
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
         response = self.client.get(BASE_URL.format(99999))
         self.assertEqual(response.status_code, 404)
 
@@ -128,7 +129,7 @@ class AdminQRReviewsSlugPatchTests(APITestCase):
         ReviewConfig.objects.create(business=self.biz)
 
     def _patch(self, payload):
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
         return self.client.patch(
             BASE_URL.format(self.biz.id),
             data=payload,
@@ -178,7 +179,7 @@ class AdminQRReviewsPlaceIdPatchTests(APITestCase):
         self.biz = _make_qr_reviews_biz(slug='place-biz-test')
 
     def _patch(self, payload):
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
         return self.client.patch(
             BASE_URL.format(self.biz.id),
             data=payload,
@@ -250,7 +251,7 @@ class AdminQRReviewsPermissionAndFieldTests(APITestCase):
     def test_unknown_field_returns_400(self):
         """PATCH with a field outside the allowed set must return 400."""
         staff = _make_platform_staff('sup1@mirubro.com')
-        self.client.force_authenticate(user=staff)
+        force_admin_authenticate(self.client, staff)
         response = self.client.patch(
             BASE_URL.format(self.biz.id),
             data={'unexpected': True},
@@ -264,7 +265,7 @@ class AdminQRReviewsPermissionAndFieldTests(APITestCase):
     def test_mixed_known_and_unknown_fields_returns_400(self):
         """PATCH mixing allowed and forbidden fields still returns 400."""
         staff = _make_platform_staff('sup2@mirubro.com')
-        self.client.force_authenticate(user=staff)
+        force_admin_authenticate(self.client, staff)
         response = self.client.patch(
             BASE_URL.format(self.biz.id),
             data={'slug': 'valid-slug', 'mode': 'smart_filter'},  # mode is forbidden
@@ -275,14 +276,14 @@ class AdminQRReviewsPermissionAndFieldTests(APITestCase):
     def test_operations_role_can_get(self):
         """Staff with 'operations' role can read config."""
         ops_user = _make_platform_staff('ops@mirubro.com', role='operations')
-        self.client.force_authenticate(user=ops_user)
+        force_admin_authenticate(self.client, ops_user)
         response = self.client.get(BASE_URL.format(self.biz.id))
         self.assertEqual(response.status_code, 200)
 
     def test_operations_role_can_patch(self):
         """Staff with 'operations' role can update config."""
         ops_user = _make_platform_staff('ops2@mirubro.com', role='operations')
-        self.client.force_authenticate(user=ops_user)
+        force_admin_authenticate(self.client, ops_user)
         response = self.client.patch(
             BASE_URL.format(self.biz.id),
             data={'google_place_id': 'ChIJOps'},
@@ -293,21 +294,21 @@ class AdminQRReviewsPermissionAndFieldTests(APITestCase):
     def test_support_agent_cannot_get(self):
         """support_agent is NOT allowed — this endpoint is operations-level."""
         support = _make_platform_staff('support@mirubro.com', role='support_agent')
-        self.client.force_authenticate(user=support)
+        force_admin_authenticate(self.client, support)
         response = self.client.get(BASE_URL.format(self.biz.id))
         self.assertEqual(response.status_code, 403)
 
     def test_content_admin_cannot_get(self):
         """content_admin has no access to this endpoint."""
         content = _make_platform_staff('content@mirubro.com', role='content_admin')
-        self.client.force_authenticate(user=content)
+        force_admin_authenticate(self.client, content)
         response = self.client.get(BASE_URL.format(self.biz.id))
         self.assertEqual(response.status_code, 403)
 
     def test_empty_patch_returns_400(self):
         """PATCH with empty body returns 400."""
         staff = _make_platform_staff('sup3@mirubro.com')
-        self.client.force_authenticate(user=staff)
+        force_admin_authenticate(self.client, staff)
         response = self.client.patch(BASE_URL.format(self.biz.id), data={}, format='json')
         self.assertEqual(response.status_code, 400)
 
@@ -317,7 +318,7 @@ class AdminQRReviewsEnabledPatchTests(APITestCase):
     def setUp(self):
         self.staff = _make_platform_staff('toggle@mirubro.com')
         self.biz = _make_qr_reviews_biz(slug='toggle-biz-test')
-        self.client.force_authenticate(user=self.staff)
+        force_admin_authenticate(self.client, self.staff)
 
     def _patch(self, enabled, business=None):
         target = business or self.biz
@@ -341,7 +342,7 @@ class AdminQRReviewsEnabledPatchTests(APITestCase):
     def test_operations_disables_existing_config(self):
         config = ReviewConfig.objects.create(business=self.biz, enabled=True)
         operations = _make_platform_staff('toggle-ops@mirubro.com', role='operations')
-        self.client.force_authenticate(user=operations)
+        force_admin_authenticate(self.client, operations)
 
         response = self._patch(False)
 
@@ -506,7 +507,7 @@ class AdminQRReviewsEnabledPatchTests(APITestCase):
     def test_unauthorized_internal_role_cannot_toggle(self):
         config = ReviewConfig.objects.create(business=self.biz, enabled=False)
         support = _make_platform_staff('toggle-support@mirubro.com', role='support_agent')
-        self.client.force_authenticate(user=support)
+        force_admin_authenticate(self.client, support)
 
         response = self._patch(True)
 

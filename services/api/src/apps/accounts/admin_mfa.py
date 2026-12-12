@@ -207,3 +207,16 @@ def verify_mfa_challenge(token: str) -> Optional[int]:
     if user_id is not None:
         cache.delete(key)
     return user_id
+
+
+# ── Bootstrap policy (ADMIN-AUTH-01C) ────────────────────────────────────────
+
+def is_mfa_bootstrap_open() -> bool:
+    """El login sin MFA (bootstrap) solo existe para enrolar al primer staff:
+    requiere MFA_BOOTSTRAP_ENABLED y que ningún staff tenga MFA activo.
+    Lo usan el login de admin (emitir) y los permisos (aceptar el token de
+    bootstrap solo para el enrolamiento) — una única regla."""
+    if not getattr(settings, 'MFA_BOOTSTRAP_ENABLED', False):
+        return False
+    from apps.accounts.models import AccountProfile
+    return not AccountProfile.objects.filter(is_platform_staff=True, mfa_enabled=True).exists()

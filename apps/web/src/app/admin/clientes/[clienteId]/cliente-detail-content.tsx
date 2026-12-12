@@ -19,6 +19,7 @@ import {
 import { SectionCard } from '@/components/admin/section-card';
 import { StatusBadge } from '@/components/admin/status-badge';
 import { QRResenasCard } from '@/components/admin/qr-reviews-card';
+import { ReceptionistAdminCard } from '@/components/admin/receptionist-admin-card';
 import { apiPost } from '@/lib/api/client';
 import type { AdminInternalNote } from '@/lib/admin/types';
 import {
@@ -42,9 +43,17 @@ import type { AdminClientDetail } from '@/lib/admin/types';
 
 type Props = {
   client: AdminClientDetail;
+  /** PROD-09D2: sesión superadmin (resuelta en el servidor). */
+  canExtendValidity?: boolean;
+  /** PROD-09E: sesión superadmin (resuelta en el servidor). */
+  canAddReception?: boolean;
+  /** PROD-10D1: superadmin puede vincular números de WhatsApp. */
+  canLinkWhatsApp?: boolean;
 };
 
-export function ClienteDetailContent({ client }: Props) {
+export function ClienteDetailContent({
+  client, canExtendValidity = false, canAddReception = false, canLinkWhatsApp = false,
+}: Props) {
   const [noteBody, setNoteBody] = useState('');
   const [noteSubmitting, setNoteSubmitting] = useState(false);
   const [notes, setNotes] = useState(client.notes);
@@ -229,6 +238,18 @@ export function ClienteDetailContent({ client }: Props) {
           {client.service_type === 'qr_reviews' && (
             <QRResenasCard businessId={client.id} />
           )}
+
+          {/* Recepcionista IA — principal o adicional; se oculta solo ante 404 client_not_found */}
+          <ReceptionistAdminCard
+            key={client.id}
+            businessId={client.id}
+            businessName={client.name}
+            owner={client.owner}
+            canExtendValidity={canExtendValidity}
+            canAddReception={canAddReception}
+            canLinkWhatsApp={canLinkWhatsApp}
+            clientStatus={client.status}
+          />
         </div>
 
         {/* Right column: sidebar */}

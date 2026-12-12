@@ -49,6 +49,7 @@ from apps.billing.complimentary_access_service import (
 )
 from apps.billing.models import Plan, SubscriptionV2
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 User = get_user_model()
 URL = '/api/v1/platform-admin/clients/provisioning-options/'
@@ -95,7 +96,7 @@ class AdminClientProvisioningOptionsPermissionTests(TestCase):
     def _get(self, user=None):
         client = APIClient()
         if user is not None:
-            client.force_authenticate(user=user)
+            force_admin_authenticate(client, user)
         return client.get(URL)
 
     def test_01_superadmin_gets_200(self):
@@ -138,7 +139,7 @@ class AdminClientProvisioningOptionsContentTests(TestCase):
 
     def _get(self):
         client = APIClient()
-        client.force_authenticate(user=self.superadmin)
+        force_admin_authenticate(client, self.superadmin)
         return client.get(URL)
 
     def _services_by_value(self, payload):
@@ -263,7 +264,7 @@ class AdminClientProvisioningOptionsRouteTests(TestCase):
 
     def test_18_route_does_not_collide_with_client_detail(self):
         client = APIClient()
-        client.force_authenticate(user=self.superadmin)
+        force_admin_authenticate(client, self.superadmin)
 
         options_response = client.get(URL)
         self.assertEqual(options_response.status_code, 200)
@@ -277,14 +278,14 @@ class AdminClientProvisioningOptionsRouteTests(TestCase):
 
     def test_19_clients_list_still_allows_superadmin_and_operations(self):
         client = APIClient()
-        client.force_authenticate(user=self.superadmin)
+        force_admin_authenticate(client, self.superadmin)
         self.assertEqual(client.get(CLIENTS_URL).status_code, 200)
 
-        client.force_authenticate(user=self.operations)
+        force_admin_authenticate(client, self.operations)
         self.assertEqual(client.get(CLIENTS_URL).status_code, 200)
 
     def test_20_clients_post_still_exclusive_to_superadmin(self):
         client = APIClient()
-        client.force_authenticate(user=self.operations)
+        force_admin_authenticate(client, self.operations)
         response = client.post(CLIENTS_URL, {}, format='json')
         self.assertEqual(response.status_code, 403)

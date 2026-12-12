@@ -1,5 +1,7 @@
 import { cookies } from 'next/headers';
 
+import { ApiError } from './client';
+
 const PUBLIC_API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
 const INTERNAL_API_URL = process.env.API_INTERNAL_URL ?? process.env.INTERNAL_API_URL ?? PUBLIC_API_URL;
 const API_URL = INTERNAL_API_URL;
@@ -38,7 +40,8 @@ export async function serverApiFetch<T>(path: string, init?: RequestInit): Promi
     if (!response.ok) {
         const payload = await parseBody(response);
         const detail = (payload as { detail?: string } | undefined)?.detail;
-        throw new Error(detail ?? `API request failed with status ${response.status}`);
+        // ApiError extiende Error con el mismo mensaje y agrega el status HTTP.
+        throw new ApiError(detail ?? `API request failed with status ${response.status}`, response.status, payload);
     }
 
     if (response.status === 204) {

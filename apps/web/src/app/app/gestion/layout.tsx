@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation';
 
 import { getSession } from '@/lib/auth';
 import type { Session } from '@/lib/auth/types';
+import { canEnterGestion } from '@/lib/gestion/access';
 
 export default async function GestionLayout({ children }: { children: ReactNode }) {
     const session = await getSession();
@@ -11,11 +12,9 @@ export default async function GestionLayout({ children }: { children: ReactNode 
         redirect('/entrar');
     }
 
-    const resolvedSession = session as Session;
-    const hasGestionService = resolvedSession.services.enabled.includes('gestion');
-    const canViewGestion = resolvedSession.permissions?.view_dashboard ?? false;
-
-    if (!hasGestionService || !canViewGestion) {
+    // Entrar depende de los módulos permitidos (y del plan), no solo del tablero.
+    // Cada pantalla conserva su autorización; el tablero exige view_dashboard.
+    if (!canEnterGestion(session as Session)) {
         redirect('/app/servicios');
     }
 

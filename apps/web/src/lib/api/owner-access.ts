@@ -8,8 +8,13 @@ import type {
     AuditLog,
     BulkPermissionUpdate,
     ChangeRoleResponse,
+    CreateCoveragePayload,
     CreateMemberPayload,
     CreateMemberResponse,
+    MemberCoverage,
+    MemberCoveragesResponse,
+    MemberOverride,
+    MemberPermissions,
     DisableAccountResponse,
     PasswordResetResponse,
     PermissionUpdateResponse,
@@ -88,8 +93,12 @@ export const ownerAccessApi = {
      * Change a member's role
      * Owner-only
      */
-    changeRole: (userId: number, role: string) =>
-        apiPatch<ChangeRoleResponse>(`${BASE}/accounts/${userId}/role/`, { role }),
+    /** Con ajustes o coberturas el servidor responde 409 con `preview` hasta que se confirme. */
+    changeRole: (userId: number, role: string, confirmKeepAdjustments = false) =>
+        apiPatch<ChangeRoleResponse>(`${BASE}/accounts/${userId}/role/`, {
+            role,
+            ...(confirmKeepAdjustments ? { confirm_keep_adjustments: true } : {}),
+        }),
 
     /**
      * Toggle suspend/reactivate a member's membership
@@ -111,4 +120,33 @@ export const ownerAccessApi = {
      */
     resetPasswordWithPassword: (userId: number, newPassword: string) =>
         apiPost<PasswordResetResponse>(`${BASE}/accounts/${userId}/reset-password/`, { new_password: newPassword }),
+
+    /**
+     * Permisos individuales de una persona (rol, ajuste, efectivo, plan)
+     * Owner-only
+     */
+    getMemberPermissions: (userId: number) =>
+        apiGet<MemberPermissions>(`${BASE}/accounts/${userId}/permissions/`),
+
+    /**
+     * Reemplaza los ajustes individuales; null = «Según el rol»
+     * Owner-only
+     */
+    updateMemberPermissions: (userId: number, permissions: Record<string, MemberOverride>) =>
+        apiPut<MemberPermissions>(`${BASE}/accounts/${userId}/permissions/`, { permissions }),
+
+    /**
+     * Coberturas temporales de Caja de una persona
+     * Owner-only
+     */
+    getMemberCoverages: (userId: number) =>
+        apiGet<MemberCoveragesResponse>(`${BASE}/accounts/${userId}/coverages/`),
+
+    /** Owner-only */
+    createMemberCoverage: (userId: number, data: CreateCoveragePayload) =>
+        apiPost<MemberCoverage>(`${BASE}/accounts/${userId}/coverages/`, data),
+
+    /** Owner-only */
+    revokeMemberCoverage: (userId: number, coverageId: string) =>
+        apiPost<MemberCoverage>(`${BASE}/accounts/${userId}/coverages/${coverageId}/revoke/`),
 };

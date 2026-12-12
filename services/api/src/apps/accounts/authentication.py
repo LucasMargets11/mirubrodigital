@@ -25,6 +25,17 @@ class CookieJWTAuthentication(JWTAuthentication):
       return None
 
     validated_token = self.get_validated_token(raw_token)
+    # ADMIN-AUTH-01E (W2): un token de Platform Admin solo autentica en vistas
+    # que exigen identidad de admin. En cualquier otra (/auth/me/, API
+    # comercial) se ignora: la request sigue como anónima y nunca se usa como
+    # sesión comercial (ni dispara la creación de un negocio HQ).
+    from apps.accounts.admin_tokens import TOKEN_SCOPE_CLAIM
+    from apps.accounts.platform_permissions import view_requires_platform_admin
+
+    if validated_token.get(TOKEN_SCOPE_CLAIM) is not None:
+      view = (getattr(request, 'parser_context', None) or {}).get('view')
+      if not view_requires_platform_admin(view):
+        return None
     return self.get_user(validated_token), validated_token
 
 

@@ -488,6 +488,64 @@ class ReconcileEndpointOwnershipTest(TestCase):
         self.assertEqual(resp.status_code, 200)
 
 
+class ReconcileEndpointInactiveMembershipTest(TestCase):
+    """Una membresía suspendida o inactiva en el negocio de la compra no
+    concilia: 403 antes de llamar a reconcile_session (nada con el proveedor)."""
+
+    def setUp(self):
+        self.creator = _make_user()
+        self.member = _make_user()
+        self.plan = _make_plan('starter_inactive')
+        self.biz = _make_business()
+        self.creator_membership = Membership.objects.create(user=self.creator, business=self.biz, role='owner')
+        self.member_membership = Membership.objects.create(user=self.member, business=self.biz, role='staff')
+        self.session = _make_session(self.creator, self.plan, self.biz)
+        self.client = APIClient()
+
+    def _post(self, user):
+        self.client.force_authenticate(user=user)
+        with patch('apps.billing.reconciliation.reconcile_session') as mock_rec:
+            mock_rec.return_value = {'session_id': str(self.session.id), 'status': 'awaiting_webhook',
+                                     'action_taken': [], 'error': None}
+            resp = self.client.post(f'/api/v1/billing/checkout-sessions/{self.session.id}/reconcile/')
+        return resp, mock_rec
+
+    def test_suspended_member_is_rejected_before_the_provider(self):
+        for status_value in (Membership.Status.SUSPENDED, Membership.Status.INACTIVE):
+            self.member_membership.status = status_value
+            self.member_membership.save(update_fields=['status'])
+            resp, mock_rec = self._post(self.member)
+            self.assertEqual(resp.status_code, 403, status_value)
+            self.assertEqual(resp.data['code'], 'membership_inactive')
+            mock_rec.assert_not_called()
+
+    def test_suspended_creator_is_rejected_too(self):
+        self.creator_membership.status = Membership.Status.SUSPENDED
+        self.creator_membership.save(update_fields=['status'])
+        resp, mock_rec = self._post(self.creator)
+        self.assertEqual(resp.status_code, 403)
+        mock_rec.assert_not_called()
+
+    def test_reactivated_member_is_allowed_again(self):
+        self.member_membership.status = Membership.Status.SUSPENDED
+        self.member_membership.save(update_fields=['status'])
+        self.member_membership.status = Membership.Status.ACTIVE
+        self.member_membership.save(update_fields=['status'])
+        resp, mock_rec = self._post(self.member)
+        self.assertEqual(resp.status_code, 200)
+        mock_rec.assert_called_once()
+
+    def test_creator_without_tenant_keeps_access(self):
+        """Restricción existente: quien creó una sesión sin negocio la concilia."""
+        session = _make_session(self.creator, self.plan, None)
+        self.client.force_authenticate(user=self.creator)
+        with patch('apps.billing.reconciliation.reconcile_session') as mock_rec:
+            mock_rec.return_value = {'session_id': str(session.id), 'status': 'awaiting_webhook',
+                                     'action_taken': [], 'error': None}
+            resp = self.client.post(f'/api/v1/billing/checkout-sessions/{session.id}/reconcile/')
+        self.assertEqual(resp.status_code, 200)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. _has_pending_checkout detects open MpCheckoutSession (no SubscriptionV2)
 # ─────────────────────────────────────────────────────────────────────────────

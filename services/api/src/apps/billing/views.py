@@ -1,3 +1,4 @@
+from apps.billing.services.ai_commercial_rules import AICommercialConflict
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -488,6 +489,10 @@ class StartSubscriptionView(APIView):
             service = 'gestion'
         if service not in allowed_services:
             return Response({'error': 'Invalid service'}, status=400)
+        if service == 'reception':
+            # PROD-02B: Recepcionista IA has no public sale; a Business is never
+            # born as `reception` from the public signup.
+            return Response({'error': 'Product is not available for purchase'}, status=400)
 
         try:
             with transaction.atomic():
@@ -573,7 +578,10 @@ def _get_returning_user_tenant(user):
 def _get_first_tenant(user):
     """Return the first business the user belongs to, or None."""
     from apps.accounts.models import Membership
-    membership = Membership.objects.filter(user=user).select_related('business').first()
+    membership = (
+        Membership.objects.filter(user=user, status=Membership.Status.ACTIVE)
+        .select_related('business').first()
+    )
     return membership.business if membership else None
 
 
@@ -717,10 +725,21 @@ class CheckoutSessionReconcileView(APIView):
         # the user is a member of the session's tenant business.
         tenant = session_obj.tenant
         user = request.user
+        # Una membresía suspendida o inactiva en el negocio de la compra no
+        # puede conciliar (ni como creadora de la sesión): se rechaza antes de
+        # consultar o modificar nada con el proveedor.
+        if tenant is not None and (
+            Membership.objects.filter(user=user, business=tenant)
+            .exclude(status=Membership.Status.ACTIVE).exists()
+        ):
+            return Response(
+                {'detail': 'Forbidden.', 'code': 'membership_inactive'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         is_owner = (session_obj.user_id == user.pk)
         is_member = (
             tenant is not None and
-            Membership.objects.filter(user=user, business=tenant).exists()
+            Membership.objects.filter(user=user, business=tenant, status=Membership.Status.ACTIVE).exists()
         )
         if not (is_owner or is_member):
             return Response(
@@ -956,6 +975,9 @@ class PublicAppointmentsCheckoutView(APIView):
         except ValidationError as exc:
             detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
             return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        except AICommercialConflict as exc:
+            # PROD-02F5.1: Recepcionista ⟂ Turnos IA (or a running AI usage period).
+            return Response({'code': exc.code, 'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         except ValueError as exc:
             return Response({
                 'code': 'checkout_unavailable',
@@ -1045,6 +1067,9 @@ class AppointmentsCheckoutView(APIView):
         except ValidationError as exc:
             detail = exc.message_dict if hasattr(exc, 'message_dict') else exc.messages
             return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
+        except AICommercialConflict as exc:
+            # PROD-02F5.1: Recepcionista ⟂ Turnos IA (or a running AI usage period).
+            return Response({'code': exc.code, 'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         except ValueError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         return Response(result, status=status.HTTP_200_OK if result['reused'] else status.HTTP_201_CREATED)

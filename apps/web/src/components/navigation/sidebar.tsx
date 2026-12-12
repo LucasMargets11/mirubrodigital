@@ -20,6 +20,8 @@ type AppLink = {
     label: string;
     featureKey?: keyof FeatureFlags;
     permissionKey?: string;
+    /** Visible con cualquiera de estos permisos (además de permissionKey, si lo hay). */
+    anyPermissionKeys?: string[];
     roleKey?: string;
     planKey?: string;
     services?: string[];
@@ -147,7 +149,12 @@ const NAV_CONFIG: Record<string, NavGroup[]> = {
             title: 'Operación',
             items: [
                 { href: '/app/operacion/caja', label: 'Caja', permissionKey: 'view_cash', featureKey: 'cash' },
-                { href: '/app/gestion/reportes', label: 'Reportes', permissionKey: 'view_dashboard' },
+                {
+                    href: '/app/gestion/reportes',
+                    label: 'Reportes',
+                    // Resumen = tablero (view_dashboard); el resto de las pestañas, sus propios permisos.
+                    anyPermissionKeys: ['view_dashboard', 'view_reports_sales', 'view_reports_cash', 'view_reports_products'],
+                },
                 {
                     label: 'Configuración',
                     permissionKey: 'manage_commercial_settings',
@@ -234,6 +241,38 @@ const NAV_CONFIG: Record<string, NavGroup[]> = {
             title: 'Administración',
             items: [
                 { href: '/app/turnos/configuracion', label: 'Configuración', permissionKey: 'manage_settings' },
+                { href: '/app/planes', label: 'Plan y facturación' },
+            ],
+        },
+        {
+            title: '',
+            items: [
+                { href: '/app/soporte', label: 'Soporte' },
+            ],
+        },
+    ],
+    // PROD-02G1/02G2: Recepcionista IA independiente. Solo rutas implementadas;
+    // WhatsApp se suma cuando exista bajo /app/recepcionista.
+    // Nada de agenda, profesionales, POS, caja, ventas o stock.
+    reception: [
+        {
+            title: 'Recepcionista IA',
+            items: [
+                { href: '/app/recepcionista', label: 'Inicio' },
+                // PROD-08B: configuración del agente (owner/admin en reception).
+                { href: '/app/recepcionista/configuracion', label: 'Mi agente', permissionKey: 'manage_agent_channels' },
+                // PROD-02G2: flag `leads` (reception.leads o Turnos) + `view_leads`.
+                { href: '/app/recepcionista/leads', label: 'Leads', permissionKey: 'view_leads', featureKey: 'leads' },
+                // Consumo comercial de IA (GET /api/v1/ai-usage/, PROD-02E3A).
+                { href: '/app/recepcionista/consumo', label: 'Consumo', permissionKey: 'view_ai_usage' },
+                // Clientes core compartido: flag `customers` (reception.customers) + `view_customers`.
+                { href: '/app/clientes', label: 'Clientes', permissionKey: 'view_customers', featureKey: 'customers' },
+            ],
+        },
+        {
+            title: 'Configuración',
+            items: [
+                { href: '/app/settings/access', label: 'Usuarios y accesos', permissionKey: 'manage_users' },
                 { href: '/app/planes', label: 'Plan y facturación' },
             ],
         },
@@ -588,6 +627,9 @@ export function Sidebar({
                             return false;
                         }
                         if (link.permissionKey && permissions?.[link.permissionKey] !== true) {
+                            return false;
+                        }
+                        if (link.anyPermissionKeys && !link.anyPermissionKeys.some((key) => permissions?.[key] === true)) {
                             return false;
                         }
                         if (link.roleKey && link.roleKey !== role) {

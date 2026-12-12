@@ -1,0 +1,23 @@
+# PROD-13E — Arranque en CUARENTENA después de una restauración.
+#
+#   RECEPCIONISTA_COMPOSE_OVERRIDES=$PWD/infra/recepcionista/restore-quarantine.override.yml \
+#     bash infra/recepcionista/deploy.sh deploy <sha12>
+#
+# `environment` del compose pisa a recepcionista.env: aunque el .env restaurado
+# tenga algo encendido, el bot arranca sin responder (BOT_ENABLED=false), sin
+# sincronizar leads ni telemetría con Mi Rubro (outbox detenido), sin aceptar
+# takeover ni mensajes humanos y sin consumir IA. Los mensajes entrantes se
+# guardan y quedan sin atender (pasan a recepción), nunca se responden luego.
+# Se sale de la cuarentena con un deploy SIN este override, tras `reconcile`
+# (runbook §6) y con Mi Rubro reconciliado.
+services:
+  recepcionista:
+    environment:
+      BOT_ENABLED: 'false'
+      MIRUBRO_SYNC_ENABLED: 'false'
+      MIRUBRO_AI_TELEMETRY_ENABLED: 'false'
+      AI_USAGE_METERING_ENABLED: 'false'
+      MIRUBRO_TAKEOVER_ENABLED: 'false'
+      MIRUBRO_HUMAN_MESSAGES_ENABLED: 'false'
+    labels:
+      com.mirubro.recepcionista.quarantine: 'true'

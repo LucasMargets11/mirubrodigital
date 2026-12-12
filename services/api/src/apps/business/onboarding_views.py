@@ -69,7 +69,9 @@ def _get_membership_role(request) -> str | None:
     if business is None:
         return None
     try:
-        return Membership.objects.get(user=request.user, business=business).role
+        return Membership.objects.get(
+            user=request.user, business=business, status=Membership.Status.ACTIVE,
+        ).role
     except Membership.DoesNotExist:
         return None
 

@@ -69,6 +69,11 @@ class HasBusinessMembership(BasePermission):
     def has_permission(self, request: Request, view) -> bool:
         membership = resolve_request_membership(request)
         if membership is None:
+            if getattr(request, '_membership_inactive', False):
+                self.message = {
+                    'code': 'membership_inactive',
+                    'message': 'Tu acceso a este negocio está suspendido.',
+                }
             return False
 
         # ── Account-status gate (B.1.b) ─────────────────────────────────────
@@ -219,6 +224,21 @@ class HasPermission(BasePermission):
     return request_has_permission(request, required_permission)
 
 
+class HasDashboardAccess(BasePermission):
+  """Agregados del tablero (totales del negocio): exige `view_dashboard`.
+
+  Se suma a `HasPermission` en las vistas de agregados: el permiso del módulo
+  (p. ej. `view_sales`) sigue siendo necesario, y además el del tablero. Quien
+  opera un módulo sin `view_dashboard` conserva sus operaciones, pero no los
+  totales agregados.
+  """
+
+  message = 'No tenes permisos para ver los totales del tablero.'
+
+  def has_permission(self, request: Request, view) -> bool:
+    return request_has_permission(request, 'view_dashboard')
+
+
 def request_has_permission(request: Request, permission_code: str) -> bool:
     from .rbac import APPOINTMENTS_OWN_PERMISSIONS
 
@@ -245,7 +265,17 @@ def request_has_permission(request: Request, permission_code: str) -> bool:
         # Permisos efectivos: defaults del rol + RolePermissionOverride del
         # Business de la membership (misma clave con la que escribe el editor
         # de roles; en herencia HQ → sucursal es el HQ, no `request.business`).
-        permission_map = permissions_for_service(context['service'], membership.role, membership.business)
+        # PROD-02C: Leads y agenda se evalúan en el servicio dueño de la
+        # capacidad (service_permissions), el resto en el servicio activo.
+        from apps.accounts.service_permissions import membership_effective_permissions
+
+        permission_map = membership_effective_permissions(
+            membership,
+            service=context['service'],
+            user=getattr(request, 'user', None),
+            business=getattr(request, 'business', None),
+            base=permissions_for_service,
+        )
         request._permission_cache = permission_map
     return bool(permission_map.get(permission_code, False))
 
@@ -355,10 +385,12 @@ class HasEntitlement(BasePermission):
         # Multi-product businesses resolve Gestão and Turnos entitlements from
         # their own subscriptions. This also covers shared Customer entitlements
         # that intentionally accept either product.
+        from apps.business.entitlements import SERVICE_SCOPED_ENTITLEMENT_PREFIXES
+
         entitlement_services = {
             code.partition('.')[0]
             for code in accepted
-            if code.partition('.')[0] in {'appointments', 'gestion'}
+            if code.partition('.')[0] in SERVICE_SCOPED_ENTITLEMENT_PREFIXES
         }
         if entitlement_services:
             from apps.billing.enforcement import get_enforcement_decision

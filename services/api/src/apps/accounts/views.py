@@ -5,8 +5,10 @@ from typing import Dict, List
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.models import update_last_login
 from django.db import IntegrityError, transaction
 from rest_framework import serializers, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -21,9 +23,10 @@ from apps.accounts.access import (
 	select_membership,
 )
 from apps.accounts import auth_rate_limiter
+from apps.accounts.admin_tokens import TOKEN_SCOPE_CLAIM
 from apps.accounts import security_events
 from apps.accounts.models import AccessAuditLog, AccountProfile
-from apps.accounts.rbac import permissions_for_service
+from apps.accounts.service_permissions import membership_effective_permissions
 from apps.accounts.services import EmailService
 from apps.accounts.tasks import send_verification_email_task
 from apps.accounts.throttles import (
@@ -51,6 +54,13 @@ logger = __import__('logging').getLogger(__name__)
 
 User = get_user_model()
 
+def _record_login(user) -> None:
+	"""Registra el ingreso en `last_login`. authenticate() y RefreshToken.for_user()
+	no lo hacen (solo django.contrib.auth.login() o el serializer de SimpleJWT),
+	así que hasta ahora quedaba vacío. Solo ingresos nuevos, no renovaciones."""
+	update_last_login(None, user)
+
+
 def _set_auth_cookies(response: Response, refresh_token: RefreshToken) -> None:
 	access_token = refresh_token.access_token
 	response.set_cookie(
@@ -73,6 +83,15 @@ def _set_auth_cookies(response: Response, refresh_token: RefreshToken) -> None:
 		max_age=settings.AUTH_COOKIE_REFRESH_MAX_AGE,
 		path=settings.AUTH_COOKIE_PATH,
 	)
+
+
+def _is_platform_staff(user) -> bool:
+	"""ADMIN-AUTH-01C (D2): el personal de Platform Admin no obtiene sesiones
+	comerciales; entra solo por /api/v1/platform-admin/auth/ (con MFA).
+	Se lee de la base, nunca de una copia cacheada del perfil."""
+	return bool(getattr(user, 'pk', None)) and AccountProfile.objects.filter(
+		user_id=user.pk, is_platform_staff=True,
+	).exists()
 
 
 def _clear_auth_cookies(response: Response) -> None:
@@ -102,6 +121,20 @@ def _clear_session_cookies(response: Response) -> None:
 	_clear_business_cookie(response)
 
 
+class MembershipInactiveSession(PermissionDenied):
+	"""La cuenta solo tiene membresías suspendidas o inactivas: no hay sesión
+	comercial ni se crea un negocio nuevo. 403 sin cookies de negocio."""
+	default_detail = {'code': 'membership_inactive', 'detail': 'Tu acceso a este negocio está suspendido.'}
+	default_code = 'membership_inactive'
+
+
+class PlatformStaffCommercialSession(PermissionDenied):
+	"""ADMIN-AUTH-01E (W2): el personal de Platform Admin no tiene sesión
+	comercial (D2). 403 sin crear ni tocar negocios, membresías ni cookies."""
+	default_detail = 'El personal de Mi Rubro usa el panel de administración.'
+	default_code = 'platform_staff'
+
+
 @transaction.atomic
 def _ensure_membership(user: User) -> Membership:
 	"""
@@ -118,13 +151,20 @@ def _ensure_membership(user: User) -> Membership:
 	without a Subscription will surface as source='none' via runtime resolver,
 	which correctly sets access_allowed=False until billing completes.
 	"""
+	# ADMIN-AUTH-01E (W2): nunca crea ni devuelve negocios para Platform Admin.
+	if _is_platform_staff(user):
+		raise PlatformStaffCommercialSession()
 	membership = (
 		Membership.objects.select_related('business')
-		.filter(user=user)
+		.filter(user=user, status=Membership.Status.ACTIVE)
 		.first()
 	)
 	if membership:
 		return membership
+	# Suspendida o inactiva en todos sus negocios: sin acceso, y nunca se le
+	# crea un negocio «HQ» nuevo (eso esquivaría la suspensión).
+	if Membership.objects.filter(user=user).exists():
+		raise MembershipInactiveSession()
 
 	# Brand-new user — create business in onboarding state.  No Subscription.
 	business_name = user.get_full_name() or user.email or user.get_username()
@@ -162,7 +202,9 @@ def _business_timezone_name(business) -> str:
 def _session_payload(user: User, membership: Membership, memberships: List[Membership]) -> Dict[str, object]:
 	context = build_business_context(membership.business)
 	service_catalog = serialize_catalog()
-	permissions = permissions_for_service(context['service'], membership.role, membership.business)
+	# PROD-02C: same effective map as request_has_permission (Leads/agenda by
+	# owner service, the rest by the active service).
+	permissions = membership_effective_permissions(membership, service=context['service'], user=user)
 	profile = getattr(user, 'account_profile', None)
 	return {
 		'user': {
@@ -268,12 +310,23 @@ class LoginView(APIView):
 			security_events.login_failed(email=identifier, ip=client_ip, reason='inactive_user')
 			return Response({'detail': 'Credenciales inválidas'}, status=status.HTTP_400_BAD_REQUEST)
 
+		# D2: misma respuesta genérica; sin membership, cookies ni negocio HQ.
+		if _is_platform_staff(authenticated_user):
+			auth_rate_limiter.record_failed_attempt(client_ip, identifier)
+			security_events.login_failed(email=identifier, ip=client_ip, reason='platform_staff')
+			return Response({'detail': 'Credenciales inválidas'}, status=status.HTTP_400_BAD_REQUEST)
+
 		auth_rate_limiter.reset_on_success(client_ip, identifier)
-		membership = _ensure_membership(authenticated_user)
+		try:
+			membership = _ensure_membership(authenticated_user)
+		except MembershipInactiveSession as exc:
+			security_events.login_failed(email=identifier, ip=client_ip, reason='membership_inactive')
+			return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 		refresh = RefreshToken.for_user(authenticated_user)
 		response = Response({'status': 'ok', 'onboarding': membership.business.status == 'onboarding'})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(authenticated_user)
 		security_events.login_success(user_id=authenticated_user.pk, email=authenticated_user.email, ip=client_ip)
 		return response
 
@@ -378,6 +431,19 @@ class RefreshView(APIView):
 			_clear_session_cookies(response)
 			return response
 
+		# ADMIN-AUTH-01C: un refresh de Platform Admin nunca se canjea por una
+		# sesión comercial (7 d, sin MFA). No se blacklistea ni se borran las
+		# cookies: son las de la sesión de admin, que sigue siendo válida.
+		if refresh.get(TOKEN_SCOPE_CLAIM) is not None:
+			security_events.refresh_failed(ip=client_ip, reason='admin_token')
+			return Response({'detail': 'Refresh token inválido'}, status=status.HTTP_401_UNAUTHORIZED)
+		# D2: tokens comerciales legacy de staff tampoco se renuevan.
+		if _is_platform_staff(user):
+			security_events.refresh_failed(ip=client_ip, reason='platform_staff')
+			response = Response({'detail': 'Refresh token inválido'}, status=status.HTTP_401_UNAUTHORIZED)
+			_clear_session_cookies(response)
+			return response
+
 		# Blacklist the old refresh token so it cannot be replayed.
 		# This manual call IS required: our view uses RefreshToken.for_user()
 		# to issue a new token, which bypasses SimpleJWT's native rotation
@@ -400,11 +466,21 @@ class MeView(APIView):
 	permission_classes = [IsAuthenticated]
 
 	def get(self, request: Request) -> Response:
+		if _is_platform_staff(request.user):
+			raise PlatformStaffCommercialSession()
 		memberships = list_user_memberships(request.user)
 		if not memberships:
-			membership = _ensure_membership(request.user)
+			try:
+				membership = _ensure_membership(request.user)
+			except MembershipInactiveSession as exc:
+				response = Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
+				_clear_business_cookie(response)
+				return response
 			memberships = [membership]
 		else:
+			# Si la cookie apunta a un negocio con membresía suspendida, la
+			# sesión pasa explícitamente a un negocio activo (y se reescribe
+			# la cookie); los pedidos con la cookie vieja reciben 403.
 			membership = select_membership(memberships, request.COOKIES.get(BUSINESS_COOKIE_NAME)) or memberships[0]
 		payload = _session_payload(request.user, membership, memberships)
 		response = Response(payload)
@@ -422,15 +498,22 @@ class SwitchBusinessView(APIView):
 	permission_classes = [IsAuthenticated]
 
 	def post(self, request: Request) -> Response:
+		if _is_platform_staff(request.user):
+			raise PlatformStaffCommercialSession()
 		serializer = SwitchBusinessSerializer(data=request.data)
 		serializer.is_valid(raise_exception=True)
 		memberships = list_user_memberships(request.user)
 		if not memberships:
-			membership = _ensure_membership(request.user)
+			try:
+				membership = _ensure_membership(request.user)
+			except MembershipInactiveSession as exc:
+				return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 			memberships = [membership]
 		business_id = serializer.validated_data['business_id']
 		membership = next((member for member in memberships if member.business_id == business_id), None)
 		if membership is None:
+			if Membership.objects.filter(user=request.user, business_id=business_id).exists():
+				return Response(MembershipInactiveSession.default_detail, status=status.HTTP_403_FORBIDDEN)
 			return Response({'detail': 'No perteneces a este negocio.'}, status=status.HTTP_404_NOT_FOUND)
 		payload = _session_payload(request.user, membership, memberships)
 		response = Response(payload)
@@ -570,6 +653,14 @@ class ResendVerificationView(APIView):
 # Google OAuth
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _staff_commercial_login_blocked() -> Response:
+	return Response(
+		{'code': 'platform_staff_commercial_login_blocked',
+		 'detail': 'Esta cuenta ingresa solo por el panel de administración.'},
+		status=status.HTTP_403_FORBIDDEN,
+	)
+
+
 class GoogleAuthView(APIView):
 	"""
 	POST /api/v1/auth/google/
@@ -628,6 +719,8 @@ class GoogleAuthView(APIView):
 		if user is None:
 			try:
 				user = User.objects.get(email__iexact=payload.email)
+				if _is_platform_staff(user):
+					return _staff_commercial_login_blocked()
 				profile, _ = AccountProfile.objects.get_or_create(user=user)
 				if not profile.google_sub:
 					profile.google_sub = payload.sub
@@ -678,8 +771,17 @@ class GoogleAuthView(APIView):
 				status=status.HTTP_403_FORBIDDEN,
 			)
 
+		# D2: staff nunca obtiene una sesión comercial (cubre sub ya vinculado
+		# y la carrera de creación).
+		if _is_platform_staff(user):
+			return _staff_commercial_login_blocked()
+
 		# 5. Common path: ensure membership + emit cookies
-		membership = _ensure_membership(user)
+		try:
+			membership = _ensure_membership(user)
+		except MembershipInactiveSession as exc:
+			security_events.login_failed(email=user.email, ip=client_ip, reason='membership_inactive')
+			return Response(exc.detail, status=status.HTTP_403_FORBIDDEN)
 		refresh = RefreshToken.for_user(user)
 
 		response = Response({
@@ -689,6 +791,7 @@ class GoogleAuthView(APIView):
 		})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(user)
 		security_events.login_success(user_id=user.pk, email=user.email, ip=client_ip)
 		return response
 
@@ -727,9 +830,11 @@ def _parse_positive_int(value):
 
 def _require_preauthorized_user(user):
 	"""Section 3 eligibility: user active and has an AccountProfile. Subscription
-	state is irrelevant and never checked. is_platform_staff/internal_role are
-	irrelevant to this endpoint."""
+	state is irrelevant and never checked. internal_role never authorizes
+	anything here; platform staff is rejected (ADMIN-AUTH-01C, D2)."""
 	if not user.is_active:
+		raise _GooglePreauthorizedRejected()
+	if _is_platform_staff(user):
 		raise _GooglePreauthorizedRejected()
 	if getattr(user, 'account_profile', None) is None:
 		raise _GooglePreauthorizedRejected()
@@ -872,8 +977,8 @@ class GooglePreauthorizedLoginView(APIView):
 
 	Eligibility (checked before any write): user.is_active, has
 	AccountProfile, has an active owner Membership. Subscription state is
-	irrelevant. is_platform_staff/internal_role are never treated as
-	authorization here.
+	irrelevant. internal_role is never treated as authorization here;
+	platform staff is rejected with the same generic 401 (ADMIN-AUTH-01C).
 
 	Every rejection (unknown email, ambiguous email, inactive user, missing
 	profile, missing/inactive owner Membership, sub linked elsewhere, sub
@@ -943,6 +1048,7 @@ class GooglePreauthorizedLoginView(APIView):
 		})
 		_set_auth_cookies(response, refresh)
 		_set_business_cookie(response, membership.business_id)
+		_record_login(user)
 		security_events.login_success(user_id=user.pk, email=user.email, ip=client_ip)
 		return response
 
@@ -1140,9 +1246,10 @@ class ChangePasswordView(APIView):
 			profile.save(update_fields=['must_change_password'])
 
 		# Re-issue tokens so the user stays logged in
-		refresh = RefreshToken.for_user(user)
 		response = Response({'status': 'ok', 'message': 'Contraseña actualizada exitosamente.'})
-		_set_auth_cookies(response, refresh)
+		# D2: staff conserva su sesión de admin; nunca se le emite una comercial.
+		if not _is_platform_staff(user):
+			_set_auth_cookies(response, RefreshToken.for_user(user))
 
 		# Audit
 		try:
@@ -1213,10 +1320,10 @@ class ForceChangePasswordView(APIView):
 		profile.must_change_password = False
 		profile.save(update_fields=['must_change_password'])
 
-		# Re-issue tokens
-		refresh = RefreshToken.for_user(user)
+		# Re-issue tokens (D2: never a commercial session for platform staff)
 		response = Response({'status': 'ok', 'message': 'Contraseña actualizada exitosamente.'})
-		_set_auth_cookies(response, refresh)
+		if not _is_platform_staff(user):
+			_set_auth_cookies(response, RefreshToken.for_user(user))
 
 		# Audit
 		try:

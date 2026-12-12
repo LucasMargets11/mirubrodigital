@@ -14,6 +14,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from apps.accounts.tests.owner_confirmation_helpers import post_confirming_owner
 from apps.accounts.admin_client_provisioning_service import (
     ActiveComplimentarySubscriptionConflictError,
     ComplimentaryGrantFailedError,
@@ -36,6 +37,7 @@ from apps.accounts.models import AccessAuditLog, AccountProfile, Membership
 from apps.billing.complimentary_access_service import ComplimentaryAccessError
 from apps.billing.models import Plan, Subscription, SubscriptionV2
 from apps.business.models import Business
+from apps.accounts.testing import force_admin_authenticate
 
 
 User = get_user_model()
@@ -95,8 +97,14 @@ class AdminClientEndpointTestBase(TestCase):
 
     def post(self, payload=None, *, user=None):
         client = APIClient()
-        client.force_authenticate(user=user or self.superadmin)
+        force_admin_authenticate(client, user or self.superadmin)
         return client.post(URL, payload or self.payload(), format='json')
+
+    def post_confirmed(self, payload, *, user=None):
+        # PROD-02F4: the admin explicitly confirms the identified account.
+        client = APIClient()
+        force_admin_authenticate(client, user or self.superadmin)
+        return post_confirming_owner(client, URL, payload)
 
 
 class AdminClientProvisioningIntegrationTests(AdminClientEndpointTestBase):
@@ -113,7 +121,7 @@ class AdminClientProvisioningIntegrationTests(AdminClientEndpointTestBase):
         email = 'owner.workspace@empresa.example'
         owner = _make_user(email=email)
 
-        response = self.post(self.payload(owner_email=email.upper()))
+        response = self.post_confirmed(self.payload(owner_email=email.upper()))
 
         self.assertEqual(response.status_code, 201)
         self.assertFalse(response.data['owner']['created'])
@@ -188,7 +196,7 @@ class AdminClientProvisioningIntegrationTests(AdminClientEndpointTestBase):
 
     def test_11_operations_keeps_get_access(self):
         client = APIClient()
-        client.force_authenticate(user=self.operations)
+        force_admin_authenticate(client, self.operations)
 
         response = client.get(URL)
 
@@ -197,7 +205,7 @@ class AdminClientProvisioningIntegrationTests(AdminClientEndpointTestBase):
     def test_12_get_list_contract_is_unchanged(self):
         self.post(self.payload(business_slug='cliente-listado'))
         client = APIClient()
-        client.force_authenticate(user=self.operations)
+        force_admin_authenticate(client, self.operations)
 
         response = client.get(URL)
 

@@ -182,7 +182,9 @@ if DEBUG and _BASE_PUBLIC_URL and 'xxxx' not in _BASE_PUBLIC_URL.lower():
     if _cors_origin not in CORS_ALLOWED_ORIGINS:
         CORS_ALLOWED_ORIGINS.append(_cors_origin)
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_HEADERS = ['authorization', 'content-type', 'x-requested-with', 'x-employee-token', 'x-business-id']
+# idempotency-key: cobro de pedidos (la web lo envía en cada intento; sin él el
+# navegador bloquea el POST cuando web y API están en orígenes distintos).
+CORS_ALLOW_HEADERS = ['authorization', 'content-type', 'x-requested-with', 'x-employee-token', 'x-business-id', 'idempotency-key']
 
 CSRF_TRUSTED_ORIGINS = [
   origin.strip()
@@ -233,6 +235,11 @@ AUTH_COOKIE_SAMESITE = os.getenv('COOKIE_SAMESITE', 'Lax')
 AUTH_COOKIE_PATH = '/'
 AUTH_COOKIE_ACCESS_MAX_AGE = int(os.getenv('ACCESS_TOKEN_MAX_AGE_SECONDS', str(ACCESS_TOKEN_MINUTES * 60)))
 AUTH_COOKIE_REFRESH_MAX_AGE = int(os.getenv('REFRESH_TOKEN_MAX_AGE_SECONDS', str(REFRESH_TOKEN_DAYS * 24 * 60 * 60)))
+
+# Coberturas temporales por persona (accounts.member_permissions): duración
+# máxima en horas. Sin valor (por defecto) NO se pueden otorgar coberturas: la
+# duración es una decisión del negocio todavía pendiente (propuesta: 12).
+MEMBER_COVERAGE_MAX_HOURS = os.getenv('MEMBER_COVERAGE_MAX_HOURS') or None
 
 # ── Google OAuth ─────────────────────────────────────────────────────────────
 GOOGLE_OAUTH_CLIENT_ID = os.getenv('GOOGLE_OAUTH_CLIENT_ID', '')
@@ -428,6 +435,10 @@ MP_TOKEN_ENCRYPTION_KEY = os.getenv('MP_TOKEN_ENCRYPTION_KEY', '')
 # provisioning/verifying agent credentials fails closed (never plaintext).
 # Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 AGENT_SECRET_ENCRYPTION_KEY = os.getenv('AGENT_SECRET_ENCRYPTION_KEY', '')
+# PROD-13D: rotation window only. Previous key(s), comma-separated, accepted
+# to decrypt until `provision_agent --reencrypt-secrets` moves every stored
+# secret (AgentCredential, WhatsAppAuthorization) to the current key.
+AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS = os.getenv('AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS', '')
 
 # Fernet key for TusFacturasAPP credentials stored per fiscal point of sale
 # (apps.fiscal). Dedicated key, separate from the others. Empty: credentials
@@ -452,6 +463,8 @@ FISCAL_DEV_EMISSION_ENABLED = DEBUG and os.getenv('FISCAL_DEV_EMISSION_ENABLED',
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY
 # válida → error de system check leads.E001/E002 (falla `check`/`migrate`).
 AGENT_INTEGRATION_ENABLED = os.getenv('AGENT_INTEGRATION_ENABLED', 'False').lower() == 'true'
+# PROD-02E4A: ingesta de telemetría operativa de IA del agente (apagada ⇒ 503 reintentable).
+AGENT_AI_TELEMETRY_ENABLED = os.getenv('AGENT_AI_TELEMETRY_ENABLED', 'False').lower() == 'true'
 AI_USAGE_METERING_ENABLED = os.getenv('AI_USAGE_METERING_ENABLED', 'false').lower() == 'true'
 
 # MIRUBRO TAKEOVER 05A: comandos humanos MiRubro → Agent (pausar/reanudar el bot
@@ -472,6 +485,23 @@ AGENT_TAKEOVER_MAX_ATTEMPTS = int(os.getenv('AGENT_TAKEOVER_MAX_ATTEMPTS', '10')
 # Un intento `delivering` sin resultado después de esto se vuelve a enviar
 # (el agente es idempotente por versión/event_id).
 AGENT_TAKEOVER_DELIVERY_LEASE_SECONDS = 60
+
+# PROD-10B1 — App central de Meta (la misma del bot: mismos nombres que su
+# env). Solo la usa el cliente Graph de servidor (apps.leads.services.
+# meta_graph): sin estas variables esas operaciones fallan cerradas con
+# `meta_not_configured` y el resto de Mi Rubro no se ve afectado. Un único
+# secreto de app, nunca por cliente; nunca se loguea ni se persiste.
+WHATSAPP_APP_ID = os.getenv('WHATSAPP_APP_ID', '').strip()
+WHATSAPP_APP_SECRET = os.getenv('WHATSAPP_APP_SECRET', '')
+# Graph API v23.0 = default del bot; vigente hasta 2027-10-08 según
+# https://developers.facebook.com/docs/graph-api/changelog/versions/
+WHATSAPP_GRAPH_VERSION = os.getenv('WHATSAPP_GRAPH_VERSION', 'v23.0').strip()
+WHATSAPP_GRAPH_TIMEOUT_SECONDS = 10
+# PROD-10B2 — `external_id` de la AgentInstance compartida (la única del
+# despliegue) donde la vinculación crea los canales. Sin valor, o si no
+# existe o está deshabilitada, la vinculación falla cerrada: nunca se elige
+# una instancia arbitraria ni se crea una por comercio.
+WHATSAPP_LINK_AGENT_INSTANCE_ID = os.getenv('WHATSAPP_LINK_AGENT_INSTANCE_ID', '').strip()
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
@@ -700,7 +730,10 @@ MFA_CHALLENGE_TTL_SECONDS = int(os.getenv('MFA_CHALLENGE_TTL_SECONDS', str(5 * 6
 
 # MFA bootstrap: first platform staff user can complete login without MFA
 # to complete initial TOTP enrollment. Disable in production once enrolled.
-MFA_BOOTSTRAP_ENABLED = os.getenv('MFA_BOOTSTRAP_ENABLED', 'true').lower() == 'true'
+# ADMIN-AUTH-01G: fail-closed. Sin la variable, el bootstrap solo existe con
+# DEBUG; en producción hay que habilitarlo explícitamente para el primer
+# enrolamiento y volver a apagarlo (ver apps.accounts.checks, --deploy).
+MFA_BOOTSTRAP_ENABLED = os.getenv('MFA_BOOTSTRAP_ENABLED', str(DEBUG)).lower() == 'true'
 
 # ── IP allowlist for platform admin (optional) ───────────────────────────────
 # Comma-separated list of IPs or CIDR ranges. Empty = disabled (all IPs allowed).
@@ -714,6 +747,8 @@ ADMIN_IP_ALLOWLIST = [
 REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'].update({
     'admin_auth': os.getenv('ADMIN_AUTH_THROTTLE_RATE', '30/minute'),
     'admin_mfa': os.getenv('ADMIN_MFA_THROTTLE_RATE', '10/minute'),
+    # PROD-10C1: POST de vinculación WhatsApp (cada uno hace 3+ lecturas a Meta).
+    'admin_whatsapp_link': os.getenv('ADMIN_WHATSAPP_LINK_THROTTLE_RATE', '10/minute'),
 })
 
 # ── DRF throttle scopes for public auth endpoints ───────────────────────────
@@ -735,6 +770,7 @@ REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'].update({
     'public_appointments_checkout': os.getenv('PUBLIC_APPOINTMENTS_CHECKOUT_THROTTLE_RATE', '10/minute'),
     # AGENT 02B: requests firmadas por AgentInstance (no por IP).
     'agent_leads_sync': os.getenv('AGENT_LEADS_SYNC_THROTTLE_RATE', '600/minute'),
+    'agent_ai_telemetry': os.getenv('AGENT_AI_TELEMETRY_THROTTLE_RATE', '1200/minute'),
 })
 
 # ── Owner/public login 3D rate limiting ──────────────────────────────────────

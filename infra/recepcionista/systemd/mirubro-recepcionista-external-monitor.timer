@@ -1,0 +1,11 @@
+# PROD-13F — EQUIPO EXTERNO: vigía cada 5 min.
+[Unit]
+Description=Mi Rubro Recepcionista: vigía externo cada 5 min (PROD-13F)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

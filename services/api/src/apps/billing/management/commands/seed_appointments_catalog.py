@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 
 from apps.billing.canonical_pricing import get_appointments_catalog, price_to_decimal
+from apps.billing.catalog_seed import upsert_internal_tier_plan
 from apps.billing.models import Bundle, Module, Plan
 
 
@@ -42,10 +43,12 @@ class Command(BaseCommand):
             bundle.modules.set(
                 [automations] if addon['code'] in offer.get('included_addons', []) else []
             )
-            # Plan.price is mandatory: a tier-priced IA plan cannot be represented
-            # here without inventing a fixed checkout amount.
+            # A tier-priced IA plan has no fixed amount (see catalog_seed).
             if offer.get('pricing_mode') == 'usage_tier':
-                Plan.objects.filter(code=offer['code']).update(plan_status='inactive')
+                upsert_internal_tier_plan(offer, vertical='appointments', features={
+                    'professionals_included': offer['professionals_included'],
+                    'secondary_users_included': offer['secondary_users_included'],
+                })
                 continue
             Plan.objects.update_or_create(
                 code=offer['code'],
