@@ -35,7 +35,7 @@ def make_business(name='Negocio fiscal', *, vat_condition='responsable_inscripto
             activity='Pinturería', accounting_group='Ventas', issuer_province_code=2,
             consumer_identification_threshold=threshold,
         )
-        FiscalPointOfSale.objects.create(business=business, number=3)
+        FiscalPointOfSale.objects.create(business=business, number=3, billing_scope='products')
     return business
 
 

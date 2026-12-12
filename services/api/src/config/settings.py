@@ -436,6 +436,17 @@ AGENT_SECRET_ENCRYPTION_KEY = os.getenv('AGENT_SECRET_ENCRYPTION_KEY', '')
 FISCAL_PROVIDER_ENCRYPTION_KEY = os.getenv('FISCAL_PROVIDER_ENCRYPTION_KEY', '')
 FISCAL_PROVIDER_BASE_URL = 'https://www.tusfacturas.app/app/api/v2'
 FISCAL_PROVIDER_TIMEOUT_SECONDS = 30
+# Development only: private file outside the repository with TusFacturasAPP
+# API DEV credentials (apps.fiscal.dev_credentials). Ignored when DEBUG=False,
+# even if the variable is set.
+FISCAL_DEV_CREDENTIALS_FILE = os.getenv('FISCAL_DEV_CREDENTIALS_FILE', '') if DEBUG else ''
+# Development only (forced False when DEBUG=False):
+# - cash sales in the DEV test use payment due date = issue date;
+# - the DEV-only emission path may consume a single persisted authorization;
+# - billing period = issue date (test decision, not a rule for real services).
+FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE = DEBUG and os.getenv('FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE', 'False').lower() == 'true'
+FISCAL_DEV_CASH_SAME_DAY_DUE_DATE = DEBUG and os.getenv('FISCAL_DEV_CASH_SAME_DAY_DUE_DATE', 'False').lower() == 'true'
+FISCAL_DEV_EMISSION_ENABLED = DEBUG and os.getenv('FISCAL_DEV_EMISSION_ENABLED', 'False').lower() == 'true'
 
 # AGENT 02B: habilita el receiver PUT /api/v1/integrations/agent/leads/<uuid>/.
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY

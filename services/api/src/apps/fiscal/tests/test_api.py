@@ -111,7 +111,8 @@ class FiscalApiTests(APITestCase):
         self.assertEqual(body['status'], 'not_configured')
         self.assertFalse(body['emission_available'])
         self.assertEqual(len(body['provider_questions']), 20)
-        self.assertFalse(any(q['answered'] for q in body['provider_questions']))
+        from apps.fiscal.constants import PROVIDER_ANSWERED
+        self.assertEqual({q['code'] for q in body['provider_questions'] if q['answered']}, set(PROVIDER_ANSWERED))
         checks = {c['code']: c['ok'] for c in body['checks']}
         self.assertFalse(checks['encryption_key'])
         # Sin configuración fiscal ni clave, el resto de la API sigue respondiendo.

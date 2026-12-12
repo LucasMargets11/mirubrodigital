@@ -103,10 +103,33 @@ class NumberingTests(TestCase):
 class NoEmissionTests(TestCase):
     def test_client_has_no_emission_operation(self):
         public = {name for name in dir(TusFacturasClient) if not name.startswith('_')}
-        self.assertEqual(public, {'NUMBERING_PATH', 'last_number'})
+        # Solo consultas: numeración y búsqueda por referencia. Ningún envío.
+        self.assertEqual(public, {'NUMBERING_PATH', 'CONSULT_PATH', 'last_number', 'query_numbering',
+                                  'query_by_external_reference'})
         source = inspect.getsource(client_module)
         self.assertNotIn('facturacion/nuevo', source)
         self.assertNotIn('nuevo_encola', source)
+        from apps.fiscal import http_transport
+        transport_source = inspect.getsource(http_transport)
+        self.assertNotIn('facturacion/', transport_source)
+        self.assertNotIn('retry', transport_source.lower())
+
+    def test_query_numbering_single_call_and_no_secrets(self):
+        calls = []
+
+        def transport(url, payload, timeout):
+            calls.append(url)
+            return 200, json.dumps({'error': 'S', 'errores': [f"token {payload['apitoken']} invalido"]})
+
+        query = TusFacturasClient(transport).query_numbering(
+            dict(FAKE_CREDENTIALS), point_of_sale_number=3, voucher_type='FACTURA B')
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith('/facturacion/numeracion'))
+        self.assertEqual(query.outcome, ElectronicVoucherAttempt.Outcome.PROVIDER_ERROR)
+        text = json.dumps(query.response_clean) + ' '.join(query.errors) + json.dumps(query.request_redacted)
+        for value in FAKE_CREDENTIALS.values():
+            self.assertNotIn(value, text)
+        self.assertEqual(ElectronicVoucherAttempt.objects.count(), 0)
 
     def test_no_route_calls_the_provider(self):
         import apps.fiscal.views as views_module

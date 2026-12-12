@@ -66,9 +66,18 @@ class FiscalSettings(models.Model):
 
 
 class FiscalPointOfSale(models.Model):
+    class BillingScope(models.TextChoices):
+        # Configuración del CUIT + PDV en el panel del proveedor. Sin declarar se
+        # trata como «productos y servicios»: se envía el período facturado.
+        UNDECLARED = '', 'Sin declarar'
+        PRODUCTS = 'products', 'Productos'
+        PRODUCTS_SERVICES = 'products_services', 'Productos y servicios'
+        SERVICES = 'services', 'Servicios'
+
     business = models.ForeignKey('business.Business', related_name='fiscal_points_of_sale', on_delete=models.CASCADE)
     number = models.PositiveIntegerField()
     is_active = models.BooleanField(default=True)
+    billing_scope = models.CharField(max_length=24, choices=BillingScope.choices, blank=True, default='')
     # Credenciales cifradas (JSON con apitoken/apikey/usertoken). Nunca se
     # exponen por la API ni se descifran al leer la fila.
     credentials_ciphertext = models.TextField(blank=True, default='', editable=False)
@@ -138,6 +147,7 @@ class ElectronicVoucher(models.Model):
         DRAFT = 'draft', 'Preparado'
         DISCARDED = 'discarded', 'Descartado'
         SENDING = 'sending', 'Enviando'
+        QUEUED = 'queued', 'En cola del proveedor'
         ISSUED = 'issued', 'Emitido'
         REJECTED = 'rejected', 'Rechazado'
         UNCERTAIN = 'uncertain', 'Resultado incierto'
@@ -146,9 +156,11 @@ class ElectronicVoucher(models.Model):
 
     # Estados que ocupan el punto de venta: mientras exista uno, no se puede
     # enviar otro comprobante por ese punto de venta (§5.1).
-    PENDING_RESOLUTION = (Status.SENDING, Status.UNCERTAIN, Status.REVIEW)
+    PENDING_RESOLUTION = (Status.SENDING, Status.QUEUED, Status.UNCERTAIN, Status.REVIEW)
     # Estados que impiden preparar otra factura para la misma venta.
-    ACTIVE_INVOICE = (Status.DRAFT, Status.SENDING, Status.UNCERTAIN, Status.REVIEW, Status.ISSUED)
+    ACTIVE_INVOICE = (
+        Status.DRAFT, Status.SENDING, Status.QUEUED, Status.UNCERTAIN, Status.REVIEW, Status.ISSUED,
+    )
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     business = models.ForeignKey('business.Business', related_name='electronic_vouchers', on_delete=models.CASCADE)
@@ -166,6 +178,24 @@ class ElectronicVoucher(models.Model):
     number = models.PositiveIntegerField(null=True, blank=True)
     cae = models.CharField(max_length=32, blank=True)
     cae_due_date = models.DateField(null=True, blank=True)
+    class FiscalValidity(models.TextChoices):
+        NONE = '', 'Sin resultado fiscal'
+        SIMULATED = 'simulated', 'Simulado (API DEV): sin validez fiscal'
+        VALID = 'valid', 'Con CAE de ARCA'
+
+    # Envío (F2). El ambiente se fija al pasar a `sending` y toda conciliación
+    # posterior exige el mismo ambiente (§5.3). `dispatch_count` cuenta envíos
+    # reales; F2 no reenvía: nunca supera 1.
+    dispatch_environment = models.CharField(max_length=8, blank=True, default='')
+    dispatch_count = models.PositiveSmallIntegerField(default=0)
+    last_dispatch_at = models.DateTimeField(null=True, blank=True)
+    fiscal_validity = models.CharField(max_length=16, choices=FiscalValidity.choices, blank=True, default='')
+    # Un borrador descartado se conserva: motivo, cuándo y, si lo hay, el que lo reemplazó.
+    discard_reason = models.CharField(max_length=255, blank=True, default='')
+    discarded_at = models.DateTimeField(null=True, blank=True)
+    superseded_by = models.ForeignKey(
+        'self', related_name='supersedes', null=True, blank=True, on_delete=models.PROTECT,
+    )
     payment_condition = models.PositiveSmallIntegerField(choices=PAYMENT_CONDITION_CHOICES)
     net_total = models.DecimalField(max_digits=14, decimal_places=2)
     vat_total = models.DecimalField(max_digits=14, decimal_places=2)
@@ -194,12 +224,12 @@ class ElectronicVoucher(models.Model):
             # dejó en `sending` ya se haya confirmado.
             models.UniqueConstraint(
                 fields=['point_of_sale'],
-                condition=Q(status__in=['sending', 'uncertain', 'review']),
+                condition=Q(status__in=['sending', 'queued', 'uncertain', 'review']),
                 name='fiscal_voucher_one_pending_per_pos',
             ),
             models.UniqueConstraint(
                 fields=['sale'],
-                condition=Q(kind='invoice', status__in=['draft', 'sending', 'uncertain', 'review', 'issued']),
+                condition=Q(kind='invoice', status__in=['draft', 'sending', 'queued', 'uncertain', 'review', 'issued']),
                 name='fiscal_voucher_one_active_invoice_per_sale',
             ),
         ]
@@ -213,11 +243,14 @@ class ElectronicVoucherAttempt(models.Model):
 
     class Operation(models.TextChoices):
         NUMBERING = 'numeracion', 'Consulta de numeración'
+        ENQUEUE = 'encolar', 'Envío a la cola (nuevo_encola)'
+        RECONCILE = 'conciliar', 'Consulta por external_reference'
 
     class Outcome(models.TextChoices):
         OK = 'ok', 'Respuesta correcta'
         PROVIDER_ERROR = 'provider_error', 'Error informado por el proveedor'
         UNVERIFIED = 'unverified', 'Sin respuesta verificable'
+        NOT_FOUND = 'not_found', 'Consulta sin coincidencias'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     business = models.ForeignKey('business.Business', related_name='fiscal_attempts', on_delete=models.CASCADE)
@@ -226,6 +259,7 @@ class ElectronicVoucherAttempt(models.Model):
         ElectronicVoucher, related_name='attempts', null=True, blank=True, on_delete=models.PROTECT,
     )
     operation = models.CharField(max_length=32, choices=Operation.choices)
+    environment = models.CharField(max_length=8, blank=True, default='')
     outcome = models.CharField(max_length=16, choices=Outcome.choices)
     http_status = models.PositiveSmallIntegerField(null=True, blank=True)
     request_redacted = models.JSONField(default=dict)
@@ -247,3 +281,72 @@ class ElectronicVoucherAttempt(models.Model):
 
     def delete(self, *args, **kwargs):
         raise RuntimeError('Los intentos fiscales no se borran.')
+
+
+class DevEmissionAuthorization(models.Model):
+    """Autorización persistente para **una** solicitud de emisión simulada en
+    API DEV. Ligada al hash del pedido revisado; se consume en la misma
+    transacción que pasa el comprobante a `sending` y no se reutiliza. No
+    habilita reenvíos. Las confirmaciones del panel son declaraciones del
+    operador: DEBUG=True no prueba que las credenciales sean de API DEV."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='+', on_delete=models.CASCADE)
+    voucher = models.OneToOneField(ElectronicVoucher, related_name='dev_authorization', on_delete=models.PROTECT)
+    environment = models.CharField(max_length=8, default='dev', editable=False)
+    request_sha256 = models.CharField(max_length=64)
+    external_reference = models.CharField(max_length=64)
+    total = models.DecimalField(max_digits=14, decimal_places=2)
+    voucher_type = models.CharField(max_length=32)
+    point_of_sale_number = models.PositiveIntegerField()
+    plan_api_dev_confirmed = models.BooleanField(default=False)
+    arca_not_linked_confirmed = models.BooleanField(default=False)
+    # Configuración del punto de venta en el panel del proveedor, declarada por
+    # el operador (no hay forma de verificarla desde aquí).
+    responsable_inscripto_confirmed = models.BooleanField(default=False)
+    # El operador confirma que la configuración del CUIT+PDV en el panel es la
+    # declarada (`billing_scope`, copiada del borrador).
+    billing_scope_confirmed = models.BooleanField(default=False)
+    billing_scope = models.CharField(max_length=24, blank=True, default='')
+    note = models.CharField(max_length=500, blank=True)
+    authorized_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='+', on_delete=models.PROTECT)
+    authorized_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(check=Q(environment='dev'), name='fiscal_dev_authorization_dev_only'),
+            models.CheckConstraint(
+                check=Q(plan_api_dev_confirmed=True, arca_not_linked_confirmed=True,
+                        responsable_inscripto_confirmed=True, billing_scope_confirmed=True),
+                name='fiscal_dev_authorization_attested',
+            ),
+        ]
+
+
+class FiscalWebhookEvent(models.Model):
+    """Webhook recibido, guardado antes de responder 200. Solo aviso: nunca
+    cambia el estado de un comprobante (hay que conciliar)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    environment = models.CharField(max_length=8)
+    dedupe_key = models.CharField(max_length=128, unique=True)
+    hook_id = models.CharField(max_length=128, blank=True)
+    resource = models.CharField(max_length=32, blank=True)
+    event = models.CharField(max_length=32, blank=True)
+    external_reference = models.CharField(max_length=255, blank=True)
+    attempt_number = models.PositiveIntegerField(null=True, blank=True)
+    voucher = models.ForeignKey(
+        ElectronicVoucher, related_name='webhook_events', null=True, blank=True, on_delete=models.PROTECT,
+    )
+    payload = models.JSONField(null=True, blank=True)
+    raw_excerpt = models.TextField(blank=True)
+    deliveries = models.PositiveIntegerField(default=1)
+    received_at = models.DateTimeField(auto_now_add=True)
+    last_received_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-received_at']
+        indexes = [models.Index(fields=['external_reference'])]
+

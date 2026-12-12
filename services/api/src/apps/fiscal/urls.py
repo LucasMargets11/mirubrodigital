@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.urls import path
 
 from . import views
@@ -13,3 +14,12 @@ urlpatterns = [
     path('sales/<uuid:sale_id>/prepare-invoice/', views.SalePrepareInvoiceView.as_view(), name='sale-prepare-invoice'),
     path('sales/<uuid:sale_id>/vouchers/', views.SaleVoucherListView.as_view(), name='sale-vouchers'),
 ]
+
+# Solo desarrollo: receptor de webhooks de API DEV. Con DEBUG=False la ruta no
+# existe; además la vista responde 404 sin token cargado en el archivo privado.
+if settings.DEBUG:
+    from .dev_webhook import DevTusFacturasWebhookView
+
+    urlpatterns.append(
+        path('dev/webhooks/tusfacturas/', DevTusFacturasWebhookView.as_view(), name='dev-webhook-tusfacturas'),
+    )

@@ -25,7 +25,8 @@ from .constants import (
     PAYMENT_CONDITION_CODES,
     VAT_RATE_FACTORS,
 )
-from .emission_gate import PROVISIONAL_DUE_DATE_RULE, draft_operations
+from .constants import PAYMENT_CONDITION_DAYS
+from .emission_gate import DEV_CASH_SAME_DAY_RULE, PROVISIONAL_DUE_DATE_RULE, draft_operations
 from .models import ElectronicVoucher, FiscalPointOfSale, FiscalSettings, ProductFiscalData
 from .rules import (
     BLOCKING,
@@ -49,6 +50,8 @@ class PreparationResult:
     voucher: ElectronicVoucher | None = None
     voucher_type: str | None = None
     calculation: dict | None = None
+    # Solo con persist=False: lo que se habría guardado (para §13.2.4).
+    preview: dict | None = None
 
     @property
     def blocking(self) -> list[Issue]:
@@ -61,6 +64,16 @@ class PreparationResult:
     @property
     def prepared(self) -> bool:
         return self.voucher is not None
+
+
+ARGENTINA_TZ = 'America/Argentina/Buenos_Aires'
+
+
+def argentina_today(at=None):
+    """Fecha vigente en Argentina (no depende de TIME_ZONE ni del reloj local)."""
+    from zoneinfo import ZoneInfo
+
+    return timezone.localtime(at or timezone.now(), ZoneInfo(ARGENTINA_TZ)).date()
 
 
 def sale_fingerprint(sale: Sale, items) -> str:
@@ -264,7 +277,8 @@ def _product_code(row: dict) -> str:
     return 'P' + uuid.UUID(row['product_id']).hex[:19]
 
 
-def _build_payload(*, letter, issuer, receiver, rows, discount_net, totals, pos, payment_condition, today) -> dict:
+def _build_payload(*, letter, issuer, receiver, rows, discount_net, totals, pos, payment_condition, today,
+                   period_rule='') -> dict:
     voucher_type = f'FACTURA {letter}'
     date = today.strftime('%d/%m/%Y')
     # `vencimiento` del pedido = vencimiento de pago (P13), provisorio: la
@@ -315,11 +329,56 @@ def _build_payload(*, letter, issuer, receiver, rows, discount_net, totals, pos,
     }
     if discount_net:
         comprobante['bonificacion'] = _money(discount_net)
+    if period_rule == DEV_ISSUE_DATE_PERIOD_RULE:
+        # Obligatorio salvo CUIT+PDV configurado solo para productos (referencia de
+        # la API). Solo prueba DEV: período = día de emisión.
+        comprobante['periodo_facturado_desde'] = date
+        comprobante['periodo_facturado_hasta'] = date
     return {'cliente': cliente, 'comprobante': comprobante}
 
 
-def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_id=None) -> PreparationResult:
-    """Valida, calcula y guarda un borrador. Con bloqueos no guarda nada."""
+# Período facturado (obligatorio salvo PDV «Productos»). La única regla
+# implementada es de PRUEBA DEV (período = fecha de emisión); no es regla para
+# servicios reales. Fuera de ella el período queda sin definir y bloquea.
+DEV_ISSUE_DATE_PERIOD_RULE = 'dev_test_issue_date_period'
+PERIOD_UNDEFINED = 'undefined'
+
+
+def billing_period_rule(pos, fiscal) -> str:
+    """'' si el PDV es solo «Productos»; la regla de prueba DEV si está
+    habilitada; si no, `undefined` (bloquea la preparación)."""
+    from django.conf import settings as dj
+
+    if pos.billing_scope == FiscalPointOfSale.BillingScope.PRODUCTS:
+        return ''
+    if (dj.DEBUG and getattr(dj, 'FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE', False)
+            and fiscal.environment == FiscalSettings.Environment.DEV):
+        return DEV_ISSUE_DATE_PERIOD_RULE
+    return PERIOD_UNDEFINED
+
+
+def due_date_rule(fiscal: FiscalSettings, payment_condition) -> str:
+    """Regla del vencimiento de pago. Fuera de la prueba DEV es siempre la
+    provisoria (bloquea el envío). La prueba DEV de contado (vencimiento = fecha
+    de emisión) es configuración de prueba: exige DEBUG, el setting explícito y
+    ambiente DEV; no se extiende a producción."""
+    from django.conf import settings as dj
+
+    if (
+        dj.DEBUG and getattr(dj, 'FISCAL_DEV_CASH_SAME_DAY_DUE_DATE', False)
+        and fiscal.environment == FiscalSettings.Environment.DEV
+        and PAYMENT_CONDITION_DAYS.get(payment_condition) == 0
+    ):
+        return DEV_CASH_SAME_DAY_RULE
+    return PROVISIONAL_DUE_DATE_RULE
+
+
+def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_id=None,
+                    persist: bool = True, replace_reason: str = '') -> PreparationResult:
+    """Valida, calcula y guarda un borrador. Con bloqueos no guarda nada.
+    Con persist=False no escribe nada y devuelve `preview` (§13.2.4).
+    Un borrador anterior de la misma venta no se sobrescribe: queda
+    `discarded`, con motivo y vínculo (`superseded_by`) al nuevo."""
     result = PreparationResult()
     issues = result.issues
     # Siempre desde la base: los importes son los guardados en la venta.
@@ -420,12 +479,30 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
     if result.blocking:
         return result
 
-    today = timezone.localdate()
+    period_rule = billing_period_rule(pos, fiscal)
+    if period_rule == PERIOD_UNDEFINED:
+        issues.append(Issue(
+            'billing_period_undefined',
+            'El punto de venta no está configurado solo para productos: falta definir el período facturado.',
+            detail={'billing_scope': pos.billing_scope},
+        ))
+        return result
+    today = argentina_today()
     payload = _build_payload(
         letter=letter, issuer=issuer, receiver=receiver, rows=rows, discount_net=discount_net,
-        totals=totals, pos=pos, payment_condition=payment_condition, today=today,
+        totals=totals, pos=pos, payment_condition=payment_condition, today=today, period_rule=period_rule,
     )
     result.voucher_type = payload['comprobante']['tipo']
+    rule = due_date_rule(fiscal, payment_condition)
+    if not persist:
+        result.preview = {
+            'issuer': issuer, 'receiver': receiver, 'point_of_sale': pos.number, 'items': rows,
+            'billing_scope': pos.billing_scope, 'billing_period_rule': period_rule,
+            'payment_condition': payment_condition, 'calculation': result.calculation,
+            'payment_due_date_rule': rule, 'payload': payload, 'voucher_type': result.voucher_type,
+            'total': _money(totals.total),
+        }
+        return result
 
     with transaction.atomic():
         locked = Sale.objects.select_for_update().get(pk=sale.pk)
@@ -440,8 +517,12 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
         if any(voucher.status != ElectronicVoucher.Status.DRAFT for voucher in existing):
             issues.append(Issue('invoice_already_in_progress', 'La venta ya tiene una factura enviada, emitida o sin resolver.'))
             return result
-        existing.filter(status=ElectronicVoucher.Status.DRAFT).update(
-            status=ElectronicVoucher.Status.DISCARDED, updated_at=timezone.now(),
+        replaced = list(existing.filter(status=ElectronicVoucher.Status.DRAFT).values_list('pk', flat=True))
+        now = timezone.now()
+        # Primero se descartan (el índice único admite una sola factura activa por venta).
+        ElectronicVoucher.objects.filter(pk__in=replaced).update(
+            status=ElectronicVoucher.Status.DISCARDED, updated_at=now, discarded_at=now,
+            discard_reason=(replace_reason or 'Reemplazado por una nueva preparación.')[:255],
         )
         snapshot = {
             'version': SNAPSHOT_VERSION,
@@ -454,12 +535,14 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
             'issuer': issuer,
             'receiver': receiver,
             'point_of_sale': pos.number,
+            'billing_scope': pos.billing_scope,
+            'billing_period_rule': period_rule,
             'items': rows,
             'payment_condition': payment_condition,
             'issue_date': today.isoformat(),
             'payment_due_date': today.isoformat(),
             # Bloquea el envío (emission_gate) hasta resolver la condición de pago.
-            'payment_due_date_rule': PROVISIONAL_DUE_DATE_RULE,
+            'payment_due_date_rule': rule,
             'calculation': result.calculation,
             'warnings': [issue.as_dict() for issue in result.warnings],
             'payload': payload,
@@ -483,4 +566,6 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
             sale_fingerprint=fingerprint,
             prepared_by=user if getattr(user, 'is_authenticated', False) else None,
         )
+        if replaced:
+            ElectronicVoucher.objects.filter(pk__in=replaced).update(superseded_by=result.voucher)
     return result

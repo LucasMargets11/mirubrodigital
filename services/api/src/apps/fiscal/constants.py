@@ -128,8 +128,9 @@ OP_NUMBERING_CHECK = 'numbering_check'  # prueba de conexión; no es emisión
 PROVIDER_QUESTIONS: tuple[tuple[str, str, str, str | None, str], ...] = (
     ('P01', 'instant_external_reference', QUESTION_GENERAL, None,
      'Si la emisión instantánea guarda «external_reference» y se puede consultar.'),
-    ('P02', 'duplicate_and_non_emission', QUESTION_GENERAL, None,
-     'Envíos duplicados y criterio concluyente de no emisión.'),
+    ('P02', 'duplicate_and_non_emission', QUESTION_INTERNAL, None,
+     'Criterio concluyente de no emisión. Regla propia: no existe; nunca hay reenvío. Un '
+     'resultado incierto va a revisión manual y una autorización no prueba la no emisión.'),
     ('P03', 'test_environment', QUESTION_GENERAL, None,
      'Comportamiento del plan API DEV (ARCA, CAE, CUIT de prueba, límites).'),
     ('P04', 'credential_scope', QUESTION_GENERAL, None,
@@ -171,4 +172,13 @@ PROVIDER_QUESTIONS: tuple[tuple[str, str, str, str | None, str], ...] = (
 # Códigos con respuesta escrita registrada en el documento. Vacío: ninguna
 # respondida. Agregar un código aquí exige registrar la respuesta (fecha,
 # canal, texto) en PREGUNTAS_PROVEEDOR_TUSFACTURAS.md en el mismo commit.
-PROVIDER_ANSWERED: frozenset[str] = frozenset()
+PROVIDER_ANSWERED: frozenset[str] = frozenset({
+    # 2026-12-11, documentación oficial (ver PREGUNTAS_PROVEEDOR_TUSFACTURAS.md):
+    'instant_external_reference',  # P01: F2 usa nuevo_encola; EXT_REF devuelve emitidos o en cola
+    'test_environment',            # P03: API DEV simula, CAE vacío, sin validaciones ARCA adicionales
+    'credential_scope',            # P04: credenciales por punto de venta; consulta limitada a ese PV
+    'consult_fields',              # P05: estructura de la consulta simple (sin CUIT del emisor)
+    'product_period',              # P08: período opcional con config. «productos» del CUIT+PV
+    # 2026-12-11, observación (numeracion real en API DEV, tipo texto) + FAQ de numeración:
+    'numbering_type',              # P11
+})

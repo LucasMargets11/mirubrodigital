@@ -58,7 +58,9 @@ class ProviderQuestionsTests(TestCase):
             by_category.setdefault(category, []).append(qid)
             # Solo las de operación declaran a qué operación afectan.
             self.assertEqual(scope is not None, category == 'operation', qid)
-        self.assertEqual(by_category['general'], ['P01', 'P02', 'P03', 'P04', 'P05', 'P08'])
+        self.assertEqual(by_category['general'], ['P01', 'P03', 'P04', 'P05', 'P08'])
         self.assertEqual(by_category['operation'], ['P06', 'P07', 'P09', 'P10', 'P11', 'P12', 'P13', 'P15', 'P18'])
-        self.assertEqual(by_category['internal'], ['P14', 'P16', 'P17', 'P19', 'P20'])
-        self.assertEqual(PROVIDER_ANSWERED, frozenset())
+        self.assertEqual(by_category['internal'], ['P02', 'P14', 'P16', 'P17', 'P19', 'P20'])
+        # Respondidas por documentación/observación el 2026-12-11 (todas las generales y P11).
+        codes = {q[0]: q[1] for q in PROVIDER_QUESTIONS}
+        self.assertEqual(PROVIDER_ANSWERED, frozenset(codes[q] for q in ('P01', 'P03', 'P04', 'P05', 'P08', 'P11')))

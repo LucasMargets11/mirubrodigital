@@ -27,6 +27,9 @@ from .constants import (
 from .rules import Issue
 
 PROVISIONAL_DUE_DATE_RULE = 'provisional_issue_date'
+# Solo prueba DEV de contado: vencimiento = fecha de emisión. No vale en
+# producción (presend lo bloquea fuera de DEV).
+DEV_CASH_SAME_DAY_RULE = 'dev_test_cash_same_day'
 
 
 def pending_questions(answered: frozenset[str] | None = None) -> list[tuple[str, str, str, str | None, str]]:

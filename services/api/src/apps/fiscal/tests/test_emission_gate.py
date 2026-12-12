@@ -11,7 +11,9 @@ from apps.fiscal.preparation import prepare_invoice
 from .factories import make_business, make_customer, make_product, make_sale
 
 ALL_CODES = frozenset(q[1] for q in PROVIDER_QUESTIONS)
-GENERAL = {'P01', 'P02', 'P03', 'P04', 'P05', 'P08'}
+# P02 pasó a decisión interna (2026-12-11): regla conservadora propia.
+GENERAL = {'P01', 'P03', 'P04', 'P05', 'P08'}
+NONE = frozenset()
 
 
 def question_ids(issues):
@@ -36,7 +38,7 @@ class SendBlockersTests(TestCase):
     def test_simple_b_sale_needs_only_general_questions(self):
         voucher = self.draft(make_sale(self.business, [(self.product, '2', '2420.00')], customer=self.customer))
         self.assertEqual(draft_operations(voucher.snapshot), set())
-        blockers = send_blockers(voucher)
+        blockers = send_blockers(voucher, answered=NONE)
         # Operaciones ajenas (C, anónimo, descuento, A a monotributo, plazo,
         # recargo, nota de crédito, numeración) no exigen respuesta.
         self.assertEqual(question_ids(blockers), GENERAL)
@@ -51,18 +53,18 @@ class SendBlockersTests(TestCase):
         for lines, customer, discount, condition, expected in cases:
             voucher = self.draft(make_sale(self.business, lines, customer=customer, discount=discount), condition)
             with self.subTest(expected=expected):
-                self.assertEqual(question_ids(send_blockers(voucher)) - GENERAL, expected)
+                self.assertEqual(question_ids(send_blockers(voucher, answered=NONE)) - GENERAL, expected)
 
     def test_a_to_monotributo_and_invoice_c(self):
         mono = make_customer(self.business, tax_condition='monotax', doc_number='20123456786')
         voucher = self.draft(make_sale(self.business, [(self.product, '1', '1210.00')], customer=mono))
-        self.assertEqual(question_ids(send_blockers(voucher)) - GENERAL, {'P12'})
+        self.assertEqual(question_ids(send_blockers(voucher, answered=NONE)) - GENERAL, {'P12'})
 
         business_c = make_business('Mono', vat_condition='monotributo', prices_include_vat=None, class_a='')
         product_c = make_product(business_c, 'Rodillo lana', vat_rate=None)
         customer_c = make_customer(business_c, tax_condition='consumer', doc_type='dni', doc_number='30111222')
         voucher_c = self.draft(make_sale(business_c, [(product_c, '1', '150.00')], customer=customer_c))
-        self.assertEqual(question_ids(send_blockers(voucher_c)) - GENERAL, {'P06'})
+        self.assertEqual(question_ids(send_blockers(voucher_c, answered=NONE)) - GENERAL, {'P06'})
 
     def test_validated_operation_does_not_wait_for_out_of_scope_answers(self):
         voucher = self.draft(make_sale(self.business, [(self.product, '2', '2420.00')], customer=self.customer))
@@ -72,6 +74,14 @@ class SendBlockersTests(TestCase):
         self.assertEqual(question_ids(blockers), set())
         # Aun así no se envía: F1 no emite y el vencimiento de pago es provisorio.
         self.assertEqual(other_codes(blockers), {'emission_not_implemented', 'payment_due_date_provisional'})
+
+    def test_registered_answers_leave_simple_b_without_questions(self):
+        # Respuestas documentadas registradas en PROVIDER_ANSWERED: una Factura B
+        # simple ya no espera preguntas, pero sigue sin poder enviarse.
+        voucher = self.draft(make_sale(self.business, [(self.product, '2', '2420.00')], customer=self.customer))
+        blockers = send_blockers(voucher)
+        self.assertEqual(question_ids(blockers), set())
+        self.assertIn('emission_not_implemented', other_codes(blockers))
 
     def test_never_empty_even_with_every_answer(self):
         voucher = self.draft(make_sale(self.business, [(self.product, '1', '1210.00')], customer=self.customer))

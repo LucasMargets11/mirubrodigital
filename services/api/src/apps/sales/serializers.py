@@ -507,6 +507,14 @@ class SaleCancelSerializer(serializers.Serializer):
     if sale.status == Sale.Status.CANCELLED:
       return sale
 
+    # §13.1.3: con comprobante fiscal enviado, emitido o sin resolver no se
+    # anula; un borrador se descarta en esta misma transacción.
+    from apps.fiscal.sale_guard import SaleFiscallyLocked, guard_sale_change
+    try:
+      guard_sale_change(sale, action='cancel')
+    except SaleFiscallyLocked as exc:
+      raise serializers.ValidationError({'detail': exc.messages[0]}, code='sale_fiscally_locked') from exc
+
     user = self.context.get('user')
     reason = (self.validated_data.get('reason') or '').strip()
 
