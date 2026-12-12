@@ -12,6 +12,8 @@ import ssl
 import urllib.error
 import urllib.request
 
+from django.conf import settings
+
 from .client import TransportError, TransportTimeout
 
 
@@ -33,6 +35,11 @@ def https_post_json(url: str, payload: dict, timeout: float) -> tuple[int, str]:
     )
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    # Solo desarrollo y pruebas: confiar además en la CA del proveedor falso
+    # local. Con DEBUG=False se ignora.
+    dev_ca = getattr(settings, 'FISCAL_DEV_PROVIDER_CA_FILE', '') if settings.DEBUG else ''
+    if dev_ca:
+        context.load_verify_locations(cafile=dev_ca)
     # Sin redirecciones automáticas que reenvíen el cuerpo a otro destino.
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirect())
     try:

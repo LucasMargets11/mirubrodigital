@@ -196,6 +196,17 @@ class ElectronicVoucher(models.Model):
     superseded_by = models.ForeignKey(
         'self', related_name='supersedes', null=True, blank=True, on_delete=models.PROTECT,
     )
+    # Conciliación (incremento 3). Automática: acotada en cantidad
+    # (`auto_reconcile_count`), con espera creciente (`next_reconcile_at`); al
+    # agotarse sin resolver pasa a `review`. Manual: `reconcile_requested_at`.
+    # `reconcile_claimed_until` impide que dos procesos concilien a la vez.
+    # Nada de esto habilita un reenvío.
+    review_reason = models.CharField(max_length=64, blank=True, default='')
+    auto_reconcile_count = models.PositiveSmallIntegerField(default=0)
+    next_reconcile_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    reconcile_requested_at = models.DateTimeField(null=True, blank=True)
+    reconcile_claimed_until = models.DateTimeField(null=True, blank=True)
+    last_reconcile_at = models.DateTimeField(null=True, blank=True)
     payment_condition = models.PositiveSmallIntegerField(choices=PAYMENT_CONDITION_CHOICES)
     net_total = models.DecimalField(max_digits=14, decimal_places=2)
     vat_total = models.DecimalField(max_digits=14, decimal_places=2)
@@ -321,6 +332,71 @@ class DevEmissionAuthorization(models.Model):
                 check=Q(plan_api_dev_confirmed=True, arca_not_linked_confirmed=True,
                         responsable_inscripto_confirmed=True, billing_scope_confirmed=True),
                 name='fiscal_dev_authorization_attested',
+            ),
+        ]
+
+
+class DevEmissionRequest(models.Model):
+    """Solicitud durable de **una** emisión simulada en API DEV (incremento 3).
+
+    La crea el request web y la ejecuta un proceso aparte (`fiscal_dev_worker`
+    o la tarea de Celery), nunca el request. El trabajo pendiente vive aquí, en
+    PostgreSQL. Estados:
+
+    - `pending`: registrada, sin tomar.
+    - `processing`: tomada por un proceso (`claimed_at`).
+    - `completed`: `dispatch` terminó; `result_status` es el estado del comprobante.
+    - `blocked`: rechazada antes de cualquier llamada (códigos en `result_codes`).
+    - `interrupted`: el proceso cayó y la llamada pudo haber salido; no se
+      repite: el comprobante queda `uncertain` y se concilia.
+
+    Solo vuelve a `pending` una solicitud tomada cuyo proceso cayó **antes** de
+    confirmar `sending` (comprobante en borrador y autorización sin consumir):
+    ahí es seguro que no hubo llamada.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pendiente'
+        PROCESSING = 'processing', 'En proceso'
+        COMPLETED = 'completed', 'Terminada'
+        BLOCKED = 'blocked', 'Bloqueada (sin envío)'
+        INTERRUPTED = 'interrupted', 'Interrumpida (resultado a conciliar)'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='+', on_delete=models.CASCADE)
+    voucher = models.ForeignKey(ElectronicVoucher, related_name='dev_emission_requests', on_delete=models.PROTECT)
+    authorization = models.ForeignKey(DevEmissionAuthorization, related_name='requests', on_delete=models.PROTECT)
+    membership = models.ForeignKey(
+        'accounts.Membership', related_name='+', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='+', on_delete=models.PROTECT)
+    idempotency_key = models.CharField(max_length=128)
+    request_sha256 = models.CharField(max_length=64)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    claim_count = models.PositiveSmallIntegerField(default=0)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    claimed_by = models.CharField(max_length=64, blank=True, default='')
+    finished_at = models.DateTimeField(null=True, blank=True)
+    result_status = models.CharField(max_length=16, blank=True, default='')
+    result_codes = models.JSONField(default=list, blank=True)
+    attempt = models.ForeignKey(
+        ElectronicVoucherAttempt, related_name='+', null=True, blank=True, on_delete=models.PROTECT,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['status', 'created_at'])]
+        constraints = [
+            models.UniqueConstraint(fields=['business', 'idempotency_key'], name='fiscal_dev_request_idempotency'),
+            # Una sola solicitud viva o con posible envío por comprobante; una
+            # bloqueada (sin llamada) no cuenta.
+            models.UniqueConstraint(
+                fields=['voucher'], condition=~Q(status='blocked'), name='fiscal_dev_request_one_per_voucher',
+            ),
+            models.UniqueConstraint(
+                fields=['authorization'], condition=~Q(status='blocked'), name='fiscal_dev_request_one_per_authorization',
             ),
         ]
 

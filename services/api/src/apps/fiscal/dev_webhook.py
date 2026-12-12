@@ -81,6 +81,13 @@ class DevTusFacturasWebhookView(View):
             created = False
         except Exception:  # noqa: BLE001 — sin guardar no se confirma: el proveedor reintenta.
             return HttpResponse(status=500)
+        if created and voucher is not None and event.event in ('emitido', 'error'):
+            # Solo adelanta la próxima conciliación; el estado no cambia.
+            try:
+                from .dev_operations import note_webhook
+                note_webhook(voucher.pk)
+            except Exception:  # noqa: BLE001 — el evento ya está guardado.
+                pass
         return JsonResponse({'ok': True, 'duplicate': not created})
 
 

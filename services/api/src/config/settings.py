@@ -458,6 +458,13 @@ FISCAL_DEV_CREDENTIALS_FILE = os.getenv('FISCAL_DEV_CREDENTIALS_FILE', '') if DE
 FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE = DEBUG and os.getenv('FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE', 'False').lower() == 'true'
 FISCAL_DEV_CASH_SAME_DAY_DUE_DATE = DEBUG and os.getenv('FISCAL_DEV_CASH_SAME_DAY_DUE_DATE', 'False').lower() == 'true'
 FISCAL_DEV_EMISSION_ENABLED = DEBUG and os.getenv('FISCAL_DEV_EMISSION_ENABLED', 'False').lower() == 'true'
+# CA adicional del proveedor falso local (pruebas); ignorada con DEBUG=False.
+FISCAL_DEV_PROVIDER_CA_FILE = os.getenv('FISCAL_DEV_PROVIDER_CA_FILE', '') if DEBUG else ''
+FISCAL_ENQUEUE_TIMEOUT_SECONDS = 30
+# Proceso aparte de la emisión DEV: solo se agenda con el interruptor encendido
+# (que exige DEBUG). En otro caso, `python manage.py fiscal_dev_worker`.
+if FISCAL_DEV_EMISSION_ENABLED:
+    CELERY_BEAT_SCHEDULE['fiscal-dev-queue'] = {'task': 'fiscal.process_dev_queue', 'schedule': 30.0}
 
 # AGENT 02B: habilita el receiver PUT /api/v1/integrations/agent/leads/<uuid>/.
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY

@@ -65,6 +65,7 @@ PERMISSION_ENTITLEMENTS: Dict[str, Dict[str, str]] = {
         'view_invoices': 'gestion.invoices',
         'issue_invoices': 'gestion.invoices',
         'void_invoices': 'gestion.invoices',
+        'emit_dev_invoices': 'gestion.invoices',
         'view_reports': 'gestion.reports',
         'view_reports_sales': 'gestion.reports',
         'view_reports_products': 'gestion.reports',

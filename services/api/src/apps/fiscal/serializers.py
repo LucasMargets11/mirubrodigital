@@ -69,6 +69,28 @@ class PrepareInvoiceSerializer(serializers.Serializer):
     point_of_sale_id = serializers.IntegerField(required=False, allow_null=True)
 
 
+class DevAuthorizationInputSerializer(serializers.Serializer):
+    """Las cuatro confirmaciones son obligatorias y deben ser `true`: las
+    declara la persona después de revisar el panel del proveedor."""
+    request_sha256 = serializers.RegexField(r'^[0-9a-f]{64}$')
+    plan_api_dev_confirmed = serializers.BooleanField()
+    arca_not_linked_confirmed = serializers.BooleanField()
+    responsable_inscripto_confirmed = serializers.BooleanField()
+    billing_scope_confirmed = serializers.BooleanField()
+    note = serializers.CharField(required=False, allow_blank=True, max_length=500)
+
+    def validate(self, attrs):
+        missing = [k for k in ('plan_api_dev_confirmed', 'arca_not_linked_confirmed',
+                               'responsable_inscripto_confirmed', 'billing_scope_confirmed') if not attrs.get(k)]
+        if missing:
+            raise serializers.ValidationError({k: 'Confirmación obligatoria.' for k in missing})
+        return attrs
+
+
+class DevEmissionRequestInputSerializer(serializers.Serializer):
+    authorization_id = serializers.UUIDField()
+
+
 class ElectronicVoucherSerializer(serializers.ModelSerializer):
     point_of_sale_number = serializers.IntegerField(source='point_of_sale.number', read_only=True, default=None)
 

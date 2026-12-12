@@ -55,6 +55,10 @@ GESTION_PERMISSIONS: Set[str] = {
   # Facturación electrónica (fiscal F1): credenciales del proveedor, datos del
   # emisor y alícuotas/unidades por producto. Solo owner/admin.
   'manage_fiscal_settings',
+  # Solicitar emisiones SIMULADAS en API DEV (incremento 3). No habilita
+  # producción: las rutas exigen ambiente DEV, DEBUG y el interruptor, y además
+  # `issue_invoices`. Solo owner/admin por defecto.
+  'emit_dev_invoices',
   'view_finance',
   'manage_finance',
 
@@ -175,7 +179,7 @@ SERVICE_ROLE_PERMISSIONS: Dict[str, Dict[str, Set[str]]] = {
   'gestion': {
     'owner': set(GESTION_PERMISSIONS),
     'admin': set(GESTION_PERMISSIONS),
-    'manager': GESTION_PERMISSIONS - {'manage_users', 'manage_fiscal_settings'},
+    'manager': GESTION_PERMISSIONS - {'manage_users', 'manage_fiscal_settings', 'emit_dev_invoices'},
     'cashier': {
       'view_dashboard',
       'view_sales',

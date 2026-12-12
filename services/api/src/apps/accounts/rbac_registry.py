@@ -400,6 +400,13 @@ def _register_gestion_capabilities():
         'Configuración',
         'gestion'
     )
+    register_capability(
+        'emit_dev_invoices',
+        'Emisión de prueba (API DEV)',
+        'Autorizar y solicitar emisiones simuladas, sin validez fiscal, en el ambiente de prueba',
+        'Finanzas',
+        'gestion'
+    )
     
     # Orders (Pedidos)
     register_capability(
