@@ -9,6 +9,10 @@
   la exclusión entre procesos pasa a estado persistido; matriz fiscal con fuentes de ARCA
   (RI → monotributista = A); precios con IVA, alícuotas y unidades sin valores por defecto;
   cálculo desde los importes guardados en la venta.
+- Revisión 3 (2026-12-11, F2 incremento 2): se elimina toda regla de reenvío (un resultado
+  incierto va a revisión manual); aislamiento por coincidencia estricta y no por credenciales;
+  lista de IP permitidas; modo asíncrono como decisión de diseño; resultado DEV simulado y sin
+  validez fiscal.
 
 ## 1. Qué existe hoy en el código
 
@@ -49,7 +53,8 @@ ayuda (`ayuda.tusfacturas.app`). Leído el 2026-12-05.
 | Precios | A y B: `precio_unitario_sin_iva`; C: precio final sin IVA discriminado. Alícuotas: 27, 21, 10.5, 0, −1 (exento), −2 (no gravado). | `referencia-api-afip-arca`, `parametros/tablas-de-referencia` |
 | Descuentos | `bonificacion_porcentaje` por ítem; `bonificacion` global en importe sin IVA sobre el primer subtotal. | `referencia-api-afip-arca` |
 | Redondeo | Recalcula totales desde los ítems; precio unitario hasta 3 decimales; IVA por alícuota sobre el subtotal, no por ítem; medio a par (*round half even*). Tolerancia: «hasta $0,03» hoy; 0,01 en cuentas API DEV desde 14/11/2026 y para todas desde 01/02/2027. No valida sumatorias: las valida el integrador. | `redondeos`, `referencia-api-afip-arca` |
-| Webhooks | Por punto de venta; cabecera `TF-WebhookToken` (token fijo, sin firma HMAC); eventos `encolado`, `emitido`, `error`, `eliminado`, `cambio_fecha`; reintentos hasta ~12 h. | `webhooks-notificaciones` |
+| Webhooks | Por punto de venta; cabecera `TF-WebhookToken` (token fijo, sin firma HMAC); eventos `encolado`, `emitido`, `error`, `eliminado`, `cambio_fecha`; reintentos a los 5 min, 30 min, 3 h, 6 h y 12 h; hay que responder 200 (20 s la primera vez, 5 s después), la URL no debe redirigir y se ignora tras 24 h de fallas. También se envían para ventas **instantáneas** que llevan `external_reference`, una vez emitido el comprobante. | `webhooks-notificaciones` |
+| IP permitidas | Lista de IP por espacio de trabajo («Configurar éste espacio de trabajo» > «Configuraciones API») y por punto de venta (editar el punto de venta, sección API). IPv4/IPv6 fija o comodín `*`. Desde otra IP el proveedor rechaza con «La apikey y el apitoken enviando no concuerdan con la IP…». | centro de ayuda, artículos 11647900 y 10512613 |
 | ARCA | Certificado de enlace para el CUIT de la sesión; punto de venta habilitado para web service (RECE); «Recuperar numeración desde ARCA» una vez; error conocido «El comprobante existe en ARCA pero no en TusFacturasAPP» tras caídas de ARCA. | `mi-cuenta/solicitar-certificado-de-enlace-con-afip`, `errores-comunes-de-arca-en-tusfacturasapp` |
 | Plan API DEV | Existe; una cuenta enlazada con ARCA ya no puede usarlo (sugieren otra cuenta). | `como-paso-a-produccion` |
 | Tope consumidor final | `/facturacion/topecf` devuelve el monto. | `…consulta-de-tope-para-ventas-a-consumidor-final` |
@@ -60,7 +65,11 @@ ayuda (`ayuda.tusfacturas.app`). Leído el 2026-12-05.
 **Antecedente confirmado por el proveedor (no documentado públicamente):** dentro de un mismo
 espacio de TusFacturasAPP se comparten clientes y productos. El diseño lo toma como dato (§3).
 
-**No confirmado.** Las preguntas formales, con su impacto, están en
+**Actualización 2026-12-11.** La revisión documental (`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`,
+«Revisión documental») resolvió los puntos 2 (idempotencia: no existe, ahora regla interna), 3
+(API DEV), 5, 8 y 12 de la lista siguiente. Se conservan como antecedente.
+
+**No confirmado (al 2026-12-05).** Las preguntas formales, con su impacto, están en
 [`PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`](PREGUNTAS_PROVEEDOR_TUSFACTURAS.md) (P01–P20). En el
 código figuran en `PROVIDER_QUESTIONS`, clasificadas en **bloqueantes generales** (P01–P05,
 P08), **bloqueantes por operación** (P06, P07, P09–P13, P15, P18) y **decisiones internas** (P14,
@@ -93,6 +102,15 @@ P16, P17, P19, P20, que no bloquean). No se supone su respuesta. Resumen:
   podría actualizar los de otro. El alta exige un espacio dedicado por negocio.
 - Un punto de venta **no** aísla datos: solo separa la numeración y las credenciales. Dos
   negocios nunca comparten espacio aunque usen puntos de venta distintos.
+- **Las credenciales por punto de venta no son una garantía de separación.** Dentro de un
+  espacio compartido, unas credenciales podrían ver o afectar datos de otro punto de venta, y la
+  consulta no devuelve el CUIT del emisor. Mi Rubro no da por bueno un resultado por haber usado
+  «las credenciales correctas»: exige **coincidencia estricta** de referencia, tipo, punto de
+  venta, importe y documento del receptor (§5.3). Cualquier respuesta ambigua o incompleta va a
+  revisión manual.
+- **IP permitidas.** El proveedor restringe por IP a nivel de espacio y de punto de venta. La IP
+  de salida de cada ambiente debe cargarse ahí; Mi Rubro nunca amplía la lista ni usa el comodín
+  `*` por su cuenta. Un rechazo por IP se clasifica como tal y no se reintenta.
 - Las credenciales se guardan **por negocio y por punto de venta** (`FiscalPointOfSale`),
   cifradas con una clave propia (`FISCAL_PROVIDER_ENCRYPTION_KEY`). No vuelven por la API ni van a
   logs ni a los intentos registrados. Sin la clave no se pueden guardar ni leer.
@@ -148,48 +166,73 @@ persistido:
 1. En una transacción corta se bloquea la fila del punto de venta y se crea (o pasa) el
    comprobante a `sending`. Se confirma **antes** de llamar al proveedor.
 2. Un índice único parcial de la base impide que exista más de un comprobante en `sending`,
-   `uncertain` o `review` por punto de venta (ya está en el modelo de F1). Un segundo proceso falla
+   `queued`, `uncertain` o `review` por punto de venta (ya está en el modelo de F1). Un segundo proceso falla
    al intentar pasar a `sending` aunque el primero haya terminado su transacción.
 3. Si el proceso muere durante la llamada, el comprobante queda en `sending`. Pasado el tiempo
    máximo de la llamada se trata como `uncertain`; **nunca** se libera solo.
 4. Mientras exista ese comprobante, el punto de venta no admite otro envío, la venta no admite
    otro comprobante y no se puede anular.
 
-### 5.2 Envío y resultado
+### 5.2 Envío y resultado (corregido 2026-12-11)
 
-- Envío instantáneo (`/facturacion/nuevo`) sin `numero`. Antes se guarda el último número de
-  `numeracion` (N0) solo como dato de auditoría: **no prueba nada por sí mismo**.
-- Respuesta legible con `error = "N"` y CAE: se verifica (5.3) antes de marcar `issued`.
-- Respuesta legible con `error = "S"`: `rejected`, con los errores. Sin catálogo de errores (P17)
-  no se distingue un rechazo de una falla transitoria, así que la regla interna es conservadora:
-  un `rejected` **no** habilita otro comprobante para esa venta hasta la confirmación concluyente
-  de no emisión (P02) o una resolución manual registrada. Corregir implica **otro** comprobante
-  con otra referencia.
-- Timeout, error de red, 5xx, 429, mantenimiento o respuesta ilegible: **`uncertain`**, sin
-  reintento automático. Se conservan el comprobante, su `external_reference` y su pedido.
+**Corrección.** La versión del 2026-12-05 enviaba por el modo instantáneo y condicionaba la
+conciliación a P01. Evidencia: en el modo asíncrono (`nuevo_encola`) `external_reference` es
+obligatorio y la consulta `EXT_REF` devuelve los comprobantes emitidos **o en cola** con esa
+referencia (fuentes en la revisión documental, P01).
 
-### 5.3 Conciliación de un comprobante incierto
+**Modo asíncrono: decisión de diseño, no imposición.** El modo instantáneo también acepta
+`external_reference` y dispara webhooks cuando la lleva, pero solo una vez emitido el
+comprobante: un pedido instantáneo perdido no deja rastro en cola. Se elige el asíncrono porque
+(1) exige la referencia, (2) `EXT_REF` encuentra el comprobante también mientras está en cola y
+(3) los errores de validación vuelven en la misma respuesta y no se encolan. Costo aceptado: el
+punto de venta necesita URL de webhook y el resultado final llega después.
 
-- Se consulta `consulta_avanzada` con `EXT_REF` (mismas credenciales del punto de venta),
-  **solo si** el proveedor confirma que la emisión instantánea guarda la referencia (P01). Sin esa
-  confirmación, este paso no existe y F2 no se habilita.
-- **Encontrar la referencia no implica emisión.** Para marcar `issued`, la coincidencia debe ser
-  **única** y cumplir todo:
-  - estado emitido y CAE presente;
-  - CUIT del emisor, punto de venta y tipo iguales a los guardados;
-  - documento del receptor igual;
-  - total (y neto/IVA por alícuota, si vienen) iguales a los calculados.
-- Más de una coincidencia o cualquier diferencia: **`review`** (revisión manual). No se envía
-  nada.
-- Sin coincidencias: **sigue `uncertain`**. Que la numeración no haya avanzado, o varias consultas
-  vacías, **no** prueban que no se emitió (puede existir en ARCA y no en el proveedor).
-- Solo una **confirmación concluyente de no emisión** pasa a `not_issued` y habilita otro
-  intento, con una referencia nueva. Qué cuenta como concluyente queda pendiente con el proveedor
-  (B3). Hasta entonces, únicamente una resolución manual de un usuario autorizado, con la evidencia
-  registrada (respuesta escrita del proveedor o consulta en ARCA del rango de números del punto de
-  venta).
-- El modo asíncrono (`nuevo_encola`) no resuelve la idempotencia y agrega un webhook con token
-  fijo; no va en los primeros bloques.
+- Envío por `POST /facturacion/nuevo_encola` con `numero = 0` y la `external_reference` del
+  comprobante (`MR-<uuid>`, creada al preparar y **estable**: nunca se regenera para el mismo
+  comprobante). El punto de venta debe tener URL de webhook
+  configurada (requisito del proveedor) y consume un comprobante del cupo por llamada.
+- `error = "N"`: **`queued`** (aceptado en cola). **No** es emisión; el punto de venta sigue
+  ocupado hasta conciliar.
+- `error = "S"` sin `mantenimiento`: `rejected` (los errores de validación no entran a la cola).
+  La regla P17 se mantiene: corregir implica **otro** comprobante con otra referencia.
+- Timeout, error de red, HTTP distinto de 200, mantenimiento o respuesta ilegible: **`uncertain`**,
+  sin reintento automático.
+- La idempotencia es **local** y no depende del proveedor (que no valida la unicidad de la
+  referencia): índices únicos parciales por punto de venta y por venta, el paso a `sending`
+  confirmado antes de llamar, y **ningún reenvío** del mismo comprobante. El estado vive en
+  PostgreSQL; Redis o una cola no guardan trabajo pendiente.
+
+### 5.3 Conciliación (corregido 2026-12-11)
+
+- Se consulta `consulta_avanzada` con `EXT_REF` (credenciales del punto de venta del mismo
+  negocio y el **mismo ambiente** del envío). Esta consulta no consume cupo.
+- **Corrección.** La versión anterior exigía «CAE presente» y «CUIT del emisor» en la
+  coincidencia. Evidencia: en API DEV la respuesta trae CAE vacío (`como-empiezo`), y `cae` y
+  `vencimiento_cae` solo existen con el CUIT enlazado a ARCA; la consulta no devuelve el CUIT del
+  emisor (`…consulta-de-comprobantes`, P05). Nueva condición para `issued`, con coincidencia
+  **única**:
+  - `status = EMITIDO`;
+  - **coincidencia estricta**: exactamente un resultado, con `external_reference`, `tipo`,
+    `punto_venta`, `total` (tolerancia 0,01) y `documento_tipo` + `documento_nro` del receptor
+    iguales a los enviados. Si falta cualquiera de esos campos, el caso no coincide;
+  - en producción, además, CAE presente (se guarda sin el espacio final) → `fiscal_validity =
+    valid`;
+  - en DEV, CAE vacío → `issued` con `fiscal_validity = simulated` («Simulado (API DEV): sin
+    validez fiscal»). Un CAE **no vacío** en DEV pasa a `review`: sugiere credenciales que no son
+    de API DEV.
+  - Las credenciales usadas no prueban el emisor (§3); por eso se exige la coincidencia completa.
+- `status` en cola: sigue `queued`. `status` con error, desconocido, más de una coincidencia,
+  campos faltantes o cualquier diferencia: **`review`**. No se envía nada.
+- Sin coincidencias: un comprobante `uncertain` pasa a **`review`**; uno `queued` sigue `queued`.
+- **No hay reenvío** (P02, decisión interna). El proveedor no documenta ninguna garantía de que
+  un pedido no se procesó, así que ninguna cantidad de consultas vacías ni el paso del tiempo
+  prueban la no emisión, y **una autorización humana tampoco convierte una ausencia en prueba**.
+  Un resultado incierto queda en revisión manual; la persona resuelve con el panel del proveedor
+  y, si corresponde emitir, lo hace con un comprobante nuevo después de cerrar el anterior.
+- Un comprobante en `sending` más viejo que el tiempo máximo de la llamada pasa a `uncertain`
+  (proceso caído); nunca se libera solo.
+- Webhooks: aviso para conciliar, nunca prueba (token fijo, sin firma). Se guardan y no cambian
+  el estado de ningún comprobante (§15).
 
 ## 6. Reglas fiscales: tipo de comprobante
 
@@ -481,11 +524,164 @@ y hay que preparar uno nuevo (con otra `external_reference`). El borrador nunca 
 
 ### 13.3 Qué falta para habilitar F2
 
-- Respuestas generales P01–P05 y P08 (referencia en emisión instantánea, duplicados y no
-  emisión, API DEV, alcance de credenciales, datos de la consulta, período facturado).
+- ~~Respuestas generales P01–P05 y P08~~: resueltas por documentación el 2026-12-11 (P02 como
+  decisión interna). Ver `PREGUNTAS_PROVEEDOR_TUSFACTURAS.md`, «Revisión documental».
 - Para cada operación que se quiera habilitar, solo las preguntas de esa operación. Ejemplo:
   Factura B a cliente identificado, de contado, sin descuento y con precios de dos decimales no
   requiere ninguna pregunta por operación.
 - Las decisiones internas (P14, P16, P17, P19, P20) no esperan respuesta.
 - Cuenta de pruebas propia (B2) y datos fiscales del comercio (B5, B6).
 - Decisiones §9.1 y §9.2.
+
+## 14. F2, incremento 1 (2026-12-11): envío persistente y conciliación, sin emisión real
+
+Implementado en `apps/fiscal/emission.py` (migración `fiscal.0002`), con pruebas sin red en
+`tests/test_emission.py`:
+
+- **Solicitud persistente:** el propio `ElectronicVoucher`; se agrega el estado `queued` (ocupa el
+  punto de venta y la venta) y los datos del envío: `dispatch_environment`, `dispatch_count`,
+  `last_dispatch_at` (los campos de reenvío se quitaron en el incremento 2).
+- **Referencia estable:** `MR-<uuid>` creada al preparar; nunca se regenera.
+- **Envío en tres fases:** (1) transacción que valida y confirma `sending`; (2) una sola llamada,
+  sin reintentos, con un `sender` inyectado; (3) transacción que registra el intento y fija el
+  estado solo si nadie lo cambió. Resultado: `queued`, `rejected`, `uncertain` o `review` (§5.2).
+- **Intentos saneados:** `ElectronicVoucherAttempt` con operación `encolar` o `conciliar`, ambiente,
+  HTTP, duración, pedido sin credenciales y respuesta sin valores de credenciales.
+- **Resultado desconocido:** `uncertain`; `expire_stale_sending` pasa a `uncertain` un `sending`
+  abandonado. Conciliación por `EXT_REF` (§5.3). La regla de reenvío de este incremento
+  (`authorize_resend`) **se eliminó** en el incremento 2.
+- **Aislamiento:** todo se resuelve con el negocio del comprobante; la conciliación exige el
+  mismo ambiente del envío; producción no está en `ENABLED_ENVIRONMENTS`.
+- **Sigue cerrado:** `send_blockers` incluye siempre `emission_not_implemented`; no existe ningún
+  `sender` real ni ruta `/facturacion/nuevo*` en el código (hay una prueba que lo verifica).
+
+Pendiente de este diseño, fuera del incremento: §13.1.3–4 (bloquear anulación y cambios de venta
+con comprobante pendiente), §13.2.3–5 (huella, repetición de la preparación y fecha del día al
+enviar), webhook como aviso, y la regla P17 sobre `rejected` en la preparación.
+
+## 15. F2, incremento 2 (2026-12-11): comprobación previa, protección de ventas y envío DEV único
+
+Sigue sin emisión. Implementado (migración `fiscal.0002`, regenerada; nunca aplicada fuera de la
+base de pruebas descartable):
+
+- **Comprobación previa (§13.2)** en `presend.py`, dentro de la fase 1 del envío y con la venta y
+  el punto de venta bloqueados: borrador vigente; venta completada y sin otro comprobante en
+  curso; huella de la venta; repetición de la preparación sin guardar (emisor, receptor, punto de
+  venta, ítems, condición de pago, regla de vencimiento, cálculo, tipo y payload salvo fechas);
+  fecha del día; configuración habilitada, punto de venta activo y con el mismo número,
+  credenciales disponibles, punto de venta libre. Si cambió la venta, los datos fiscales o el día,
+  el borrador pasa a `discarded` (no se edita) y hay que preparar otro.
+- **Protección de ventas (§13.1.3 y §13.1.4)** en `sale_guard.py`: con la venta bloqueada, un
+  comprobante `sending`, `queued`, `uncertain`, `review` o `issued` impide anularla
+  (`SaleCancelSerializer`) o cambiar su descuento o total (`orders` → `_update_existing_sale`,
+  que ahora bloquea la fila de la venta). Un borrador no la impide: se descarta en la misma
+  transacción.
+- **Sin reenvío:** `uncertain` sin coincidencias → `review` (§5.3). No existe operación de reenvío.
+- **Vencimiento de contado en DEV (solo prueba):** con `DEBUG`,
+  `FISCAL_DEV_CASH_SAME_DAY_DUE_DATE=true`, ambiente DEV y condición de pago de 0 días, el
+  vencimiento es la fecha de emisión y la regla queda guardada como `dev_test_cash_same_day`. La
+  comprobación previa la rechaza fuera de DEV. **No es la regla de producción**, que sigue
+  pendiente (§7.1).
+- **Transporte DEV y autorización única:** `dev_emission.py` es el único módulo con la ruta
+  `nuevo_encola` (hay una prueba que lo verifica). Su `sender` exige `DEBUG`,
+  `FISCAL_DEV_EMISSION_ENABLED=true` y ambiente DEV del negocio. El envío además exige una
+  `DevEmissionAuthorization`: un registro por comprobante, ambiente `dev` (restricción de base),
+  confirmaciones del operador de «plan API DEV activo» y «sin enlace ARCA» (restricción de base),
+  usuario, vencimiento de 2 h, y el SHA-256 del pedido exacto revisado más referencia, importe,
+  tipo y punto de venta. Se consume (`consumed_at`) en la misma transacción que pasa a `sending`;
+  sin ella `emission_not_implemented` sigue bloqueando. No hay reintentos.
+- **DEBUG no prueba API DEV.** Ninguna llamada distingue credenciales DEV de producción. Las
+  salvaguardas son la confirmación registrada del operador y el canario de la conciliación (CAE no
+  vacío en DEV → `review`). Todo comprobante DEV queda `fiscal_validity = simulated`.
+- **Webhook de desarrollo:** `POST /api/v1/fiscal/dev/webhooks/tusfacturas/`, registrado solo con
+  `DEBUG`; responde 404 si no hay `TUSFACTURAS_DEV_WEBHOOK_TOKEN` en el archivo privado. Compara
+  `TF-WebhookToken` en tiempo constante (401 sin guardar si no coincide), limita el cuerpo a 64 KB,
+  guarda en `FiscalWebhookEvent` dentro de una transacción **antes** de responder 200 (500 si no
+  pudo, para que el proveedor reintente), deduplica por `hook_id` o por hash del cuerpo
+  (`deliveries` cuenta las repeticiones), quita el token si aparece en el cuerpo y vincula el
+  comprobante por referencia sin cambiar su estado.
+
+## 16. Hito API DEV cerrado (2026-12-11) y propuesta del incremento 3
+
+### 16.1 Hito cerrado
+
+- Emisión simulada de punta a punta en API DEV: preparación → revisión → autorización única →
+  `nuevo_encola` → webhooks `encolado`/`emitido` → conciliación `EXT_REF` → `issued` con
+  `fiscal_validity = simulated`. Detalle en `DIAGNOSTICO_ENVIO_DEV_2026-12-11.md`; reproducción en
+  `PRUEBA_EMISION_DEV.md`.
+- Hubo un primer envío rechazado (`TFC-8002`, `TFC-6001`), que se conserva. Su causa individual no
+  quedó aislada.
+- Configuración real del PDV DEV: «Productos y servicios». `FiscalPointOfSale.billing_scope`
+  decide si va el período facturado:
+  - con «Productos» se omite;
+  - en otro caso, la única regla implementada es de **prueba DEV** (período = fecha de emisión,
+    `FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE`);
+  - sin esa regla, la preparación se bloquea (`billing_period_undefined`). Falta la regla real
+    para servicios (decisión de negocio, §9).
+
+### 16.2 Incremento 3: operar la emisión DEV desde Mi Rubro
+
+Objetivo: que un usuario con permiso prepare, revise, pida la emisión DEV y siga su estado desde
+la venta, sin scripts. **Sigue DEV únicamente**:
+- emisión apagada por defecto (`FISCAL_DEV_EMISSION_ENABLED`);
+- producción fuera de `ENABLED_ENVIRONMENTS`;
+- ARCA sin enlazar.
+
+Se reutilizan sin cambios de contrato:
+- `prepare_invoice` y el índice de una factura activa por venta;
+- `presend_issues` (§13.2);
+- `dispatch` en tres fases y la exclusión por PDV (§5.1);
+- `DevEmissionAuthorization` (hash, cuatro confirmaciones, un solo uso);
+- `reconcile` con coincidencia estricta;
+- `sale_guard`;
+- el receptor de webhooks;
+- los intentos saneados.
+
+**API** (bajo `/api/v1/fiscal/`, negocio activo y permisos existentes):
+
+| Método y ruta | Permiso | Qué hace |
+|---|---|---|
+| `POST sales/<id>/prepare-invoice/` (existe) | `issue_invoices` | Prepara el borrador. La respuesta agrega el paquete de revisión: pedido sin credenciales, cálculo, reglas, `pedido_sha256`, comprobación previa y puerta. |
+| `GET vouchers/<id>/` | `view_invoices` | Detalle y **historial**: estados, intentos saneados (operación, HTTP, duración, resultado funcional, errores del proveedor), webhooks (evento, intento, entregas), borrador reemplazado o descartado y su motivo, autorización (sin credenciales). |
+| `POST vouchers/<id>/dev-authorization/` | nuevo `emit_dev_invoices` (dueño/admin) | Cuerpo: `pedido_sha256` + las cuatro confirmaciones. Rechaza si el hash no coincide, falta una confirmación, el ambiente no es DEV o falla la comprobación previa. |
+| `POST vouchers/<id>/dev-dispatch/` | `emit_dev_invoices` | Cuerpo: `authorization_id` + `Idempotency-Key`. Llama a `dispatch` con el sender DEV (una llamada, 30 s) y devuelve el estado. Repetir la solicitud nunca hace un segundo envío. |
+| `POST vouchers/<id>/reconcile/` | `issue_invoices` | Una consulta `EXT_REF` (no consume cupo). Límite: una por minuto por comprobante. |
+
+**Conciliación automática acotada:**
+- un comando `fiscal_reconcile_pending` (cron o manual) concilia `queued`/`uncertain`/`review`
+  del ambiente DEV, con espera creciente, a lo sumo N veces y luego solo a mano;
+- un webhook `emitido`/`error` marca el comprobante para conciliar pronto;
+- el webhook **nunca** cambia el estado.
+
+**Pantalla (detalle de venta):**
+- tarjeta «Factura electrónica» con estado y la marca **«Simulado (API DEV): sin validez
+  fiscal»**;
+- botones según el estado: preparar → revisar paquete → autorizar (cuatro casillas) → emitir;
+- historial;
+- en `uncertain`/`review`: aviso de revisión manual, sin botón de reenvío.
+
+**Verificación, toda con pruebas locales y sin emisiones al proveedor:**
+
+| Caso | Cómo se provoca | Esperado |
+|---|---|---|
+| Duplicado: doble clic o reintento HTTP | Dos `dev-dispatch` con la misma autorización (secuencial y en hilos con conexiones propias) | Una sola llamada al sender; la segunda recibe `voucher_not_sendable` o `authorization_consumed` |
+| Duplicado entre comprobantes | Dos borradores del mismo PDV en paralelo | Uno pasa; el otro `point_of_sale_busy`, sin llamada |
+| Error funcional con HTTP 200 | Sender falso `200` + `error: "S"` con `TFC-*` | `rejected`, errores guardados, sin reintento |
+| Mantenimiento | `200` + `error: "S"` + `mantenimiento` | `uncertain` → revisión, sin reenvío |
+| Timeout o red | El sender lanza `TransportTimeout`/`TransportError` | `uncertain`; conciliar sin resultados → `review`; nunca reenvía |
+| Respuesta ambigua | `error: "N"` sin eco de la referencia | `review` |
+| Webhooks duplicados | Mismo `hook_id` repetido | Un evento con `deliveries` > 1, 200 |
+| Webhooks fuera de orden | `emitido` antes que `encolado` | Se guardan ambos; el estado no cambia; la conciliación decide (`WebhookOrderTests`) |
+| CAE en DEV | Conciliación con CAE no vacío | `review` (posible credencial no DEV) |
+| Cambio de venta o configuración | Editar venta, alícuota o `billing_scope` tras preparar | Borrador descartado con motivo; hay que preparar otro |
+
+Además, un **proveedor falso local** (servidor HTTP en `127.0.0.1` con escenarios: ok, error `S`,
+demora mayor que el timeout, 5xx, respuesta ilegible) prueba de punta a punta la API y el
+`http_transport` real sin salir a internet. Las pruebas existentes ya cubren la mayoría a nivel de
+servicio. El incremento las repite a nivel de API.
+
+**Fuera de alcance:**
+- producción y ARCA;
+- regla real del período facturado y del vencimiento de pago (§7.1, §9);
+- notas de crédito (F3);
+- PDF.
