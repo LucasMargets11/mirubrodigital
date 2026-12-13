@@ -21,6 +21,9 @@ FISCAL_DEV_CREDENTIALS_FILE = os.getenv('FISCAL_DEV_CREDENTIALS_FILE', '')
 FISCAL_DEV_EMISSION_ENABLED = False
 FISCAL_DEV_CASH_SAME_DAY_DUE_DATE = False
 FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE = False
+# Este proceso no llama al proveedor: sin URL ni CA del proveedor falso.
+FISCAL_DEV_PROVIDER_CA_FILE = ''
+FISCAL_PROVIDER_BASE_URL = 'https://www.tusfacturas.app/app/api/v2'
 
 # Solo lo necesario para recibir y guardar: ni CORS, ni sesiones, ni CSRF, ni auth.
 MIDDLEWARE = ['django.middleware.security.SecurityMiddleware']

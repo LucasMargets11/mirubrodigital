@@ -86,6 +86,10 @@ El servidor vuelve a decidir en cada llamada.
   - `FISCAL_DEV_RECONCILE_CLAIM_TTL_SECONDS = 120`.
 - **`FISCAL_DEV_PROVIDER_BASE_URL`**, solo con DEBUG: apunta el cliente al proveedor falso. Acepta
   únicamente `https` en `127.0.0.1`/`localhost`; cualquier otro valor detiene el arranque.
+- **Protección de la demo** (`apps/fiscal/demo_guard.py`, agregada al cerrar la rama): las
+  credenciales de demo llevan el prefijo `demo-local-`. Si falta el proveedor falso, el envío falla
+  con `demo_requires_fake_provider` antes de consumir la autorización, la conciliación se rechaza
+  sin cambiar estado y el transporte HTTPS se niega. Nunca pasa a TusFacturasAPP en silencio.
 
 No se ampliaron permisos por defecto: `emit_dev_invoices` sigue fuera del encargado.
 
@@ -122,8 +126,8 @@ FISCAL_DEV_UI_ENABLED=true npx next dev -H localhost -p 3000
 ```
 
 **Datos de demo:**
-- `seed` ya corrió: negocios «Demo pantalla fiscal A» y «B», con credenciales ficticias cifradas
-  con la clave de demo, que no descifra las reales del espacio DEV.
+- `seed` ya corrió: negocios «Demo pantalla fiscal A» y «B», con credenciales ficticias con
+  prefijo de demo, cifradas con la clave de demo, que no descifra las reales del espacio DEV.
 - Usuarios:
   - dueño A: todos los permisos;
   - encargado A: sin `emit_dev_invoices`;
@@ -153,8 +157,10 @@ FISCAL_DEV_UI_ENABLED=true npx next dev -H localhost -p 3000
     autorización de otro hash, bloqueo al preparar, incierto con 429, intervalo mínimo, sondeo de
     5 s y pausa a los 2 min, aviso de `pending`, permisos, 403/404, emisión apagada, historial con
     webhooks duplicados y ausencia de credenciales.
-- **`tsc --noEmit`:** sin errores. **ESLint** sobre los archivos nuevos: 0 errores y 5 advertencias
-  (`set-state-in-effect`) en el hook de seguimiento.
+- **`tsc --noEmit`:** sin errores. **ESLint** sobre los archivos nuevos: 0 errores y 0
+  advertencias (las 5 `set-state-in-effect` se corrigieron al cerrar la rama: el hook de
+  seguimiento y el panel ajustan estado durante el render o desde temporizadores, con los mismos
+  intervalos, pausa y recuperación).
 
 ### Recorrido en navegador (Next + API + proceso aparte + proveedor falso)
 
@@ -178,8 +184,8 @@ FISCAL_DEV_UI_ENABLED=true npx next dev -H localhost -p 3000
    prueba (API DEV)» y los mensajes de error.
 3. **Accesibilidad:** las casillas están dentro de su `<label>`, pero conviene revisarlas con un
    lector de pantalla.
-4. **Advertencias de ESLint** (`set-state-in-effect`) en `features/fiscal/tracking.ts`: funcionan,
-   pero se pueden reescribir sin efectos.
+4. ~~Advertencias de ESLint en `features/fiscal/tracking.ts`~~: corregidas (ver
+   `REVISION_RAMA_FISCAL.md`).
 5. **Prueba en otro ambiente:** requiere el proceso aparte corriendo
    (`fiscal_dev_worker` o Celery beat con el interruptor) y `FISCAL_DEV_UI_ENABLED=true` solo ahí.
 6. **Antes de cualquier uso real:** la regla de período/vencimiento fuera de DEV y la decisión de

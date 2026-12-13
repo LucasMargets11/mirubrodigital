@@ -284,6 +284,18 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         voucher.refresh_from_db()
         self.assertEqual(voucher.status, V.Status.DRAFT)
 
+    def test_subscription_suspended_before_execution_blocks_without_call(self):
+        from apps.business.models import Subscription
+
+        voucher, auth, req = self.requested(self.business, self.owner)
+        Subscription.objects.filter(business=self.business).update(status='suspended')
+        self.run_worker()
+        req.refresh_from_db()
+        self.assertEqual((req.status, req.result_codes), (R.Status.BLOCKED, ['requester_not_allowed']))
+        self.assertEqual(self.provider.enqueue_calls, 0)
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, V.Status.DRAFT)
+
     def test_business_isolation(self):
         voucher, auth, req = self.requested(self.business, self.owner)
         other = self.new_business('Otro negocio', cuit=OTHER_ISSUER_CUIT)
@@ -355,6 +367,70 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         auth.refresh_from_db()
         self.assertIsNone(auth.consumed_at)
 
+    # ---- demo local: sus credenciales solo viajan al proveedor falso
+
+    REAL_URL = 'https://www.tusfacturas.app/app/api/v2'
+
+    def use_demo_credentials(self, business):
+        from apps.fiscal.demo_guard import DEMO_CREDENTIAL_PREFIX
+
+        FiscalPointOfSale.objects.get(business=business).set_credentials(
+            {name: f'{DEMO_CREDENTIAL_PREFIX}{name}' for name in FAKE_CREDENTIALS})
+
+    def test_demo_credentials_work_against_the_local_fake_provider(self):
+        self.use_demo_credentials(self.business)
+        voucher, auth, req = self.requested(self.business, self.owner)
+        self.run_worker()
+        req.refresh_from_db()
+        self.assertEqual(req.status, R.Status.COMPLETED)
+        self.assertEqual(self.provider.enqueue_calls, 1)
+
+    def test_demo_credentials_without_fake_provider_fail_explicitly_before_sending(self):
+        self.use_demo_credentials(self.business)
+        voucher, auth, req = self.requested(self.business, self.owner)
+        with override_settings(FISCAL_PROVIDER_BASE_URL=self.REAL_URL):
+            self.run_worker()
+        req.refresh_from_db()
+        self.assertEqual((req.status, req.result_codes), (R.Status.BLOCKED, ['demo_requires_fake_provider']))
+        self.assertEqual(self.provider.enqueue_calls, 0)
+        auth.refresh_from_db()
+        self.assertIsNone(auth.consumed_at)
+        voucher.refresh_from_db()
+        self.assertEqual((voucher.status, voucher.dispatch_count), (V.Status.DRAFT, 0))
+
+    def test_demo_reconcile_without_fake_provider_is_refused_and_keeps_state(self):
+        voucher, auth, req = self.requested(self.business, self.owner)
+        self.run_worker()
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, V.Status.QUEUED)
+        before = (voucher.auto_reconcile_count, voucher.next_reconcile_at)
+        self.use_demo_credentials(self.business)
+        later = timezone.now() + timedelta(hours=1)
+        with override_settings(FISCAL_PROVIDER_BASE_URL=self.REAL_URL), self.assertLogs('apps.fiscal', 'ERROR'):
+            self.assertEqual(ops.reconcile_due(now=later, transport=_https()), 0)
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, V.Status.QUEUED)
+        self.assertEqual((voucher.auto_reconcile_count, voucher.next_reconcile_at), before)
+        self.assertIsNone(voucher.reconcile_claimed_until)
+        self.assertEqual(self.provider.consult_calls, 0)
+
+    def test_transport_refuses_demo_credentials_to_a_non_local_host(self):
+        from apps.fiscal.demo_guard import DEMO_CREDENTIAL_PREFIX
+        from apps.fiscal.http_transport import DemoProviderRequired, https_post_json
+
+        payload = {name: f'{DEMO_CREDENTIAL_PREFIX}x' for name in FAKE_CREDENTIALS}
+        with self.assertRaises(DemoProviderRequired):
+            https_post_json(self.REAL_URL + '/facturacion/nuevo_encola', payload, 1)
+
+    def test_switch_off_sends_no_reconcile_queries(self):
+        voucher, auth, req = self.requested(self.business, self.owner)
+        self.run_worker()
+        consults = self.provider.consult_calls
+        with override_settings(FISCAL_DEV_EMISSION_ENABLED=False):
+            report = self.run_worker(timezone.now() + timedelta(hours=1))
+        self.assertEqual(report.reconciled, 0)
+        self.assertEqual(self.provider.consult_calls, consults)
+
     def test_rejection_with_http_200_is_final_and_never_resent(self):
         self.provider.enqueue_mode = 'reject'
         voucher, auth, req = self.requested(self.business, self.owner)
@@ -425,8 +501,11 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         at = t0
         for wait in ops.RECONCILE_BACKOFF:
             # La espera se cuenta desde que terminó el envío o la consulta
-            # anterior (milisegundos después de `at`): 1 s de margen.
-            at = at + wait + timedelta(seconds=1)
+            # anterior: se avanza hasta la hora programada (nunca antes de
+            # `at + wait`), sin depender de cuánto tardó la pasada.
+            voucher.refresh_from_db()
+            self.assertGreaterEqual(voucher.next_reconcile_at, at + wait)
+            at = voucher.next_reconcile_at
             self.run_worker(at)
         voucher.refresh_from_db()
         self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'reconcile_exhausted'))

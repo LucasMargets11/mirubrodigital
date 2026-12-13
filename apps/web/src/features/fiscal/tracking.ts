@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 
 import { fetchVoucherHistory } from './api';
@@ -43,9 +43,11 @@ export type TrackingState = {
 };
 
 export function useVoucherTracking(voucherId: string | null, now: () => number = Date.now): TrackingState {
-    const [startedAt, setStartedAt] = useState<number | null>(null);
-    const [paused, setPaused] = useState(false);
-    const autoStarted = useRef<string | null>(null);
+    // Sesión de seguimiento: cuándo empezó y si ya se cumplieron los 2 minutos.
+    const [session, setSession] = useState<{ startedAt: number; expired: boolean } | null>(null);
+    // Comprobante para el que ya se decidió el seguimiento inicial (tras cargar).
+    const [initialFor, setInitialFor] = useState<string | null>(null);
+    const startedAt = session && !session.expired ? session.startedAt : null;
 
     const query = useQuery({
         queryKey: voucherHistoryKey(voucherId ?? 'none'),
@@ -62,43 +64,32 @@ export function useVoucherTracking(voucherId: string | null, now: () => number =
     const history = query.data;
     const active = needsTracking(history);
 
-    const startTracking = useCallback(() => {
-        setStartedAt(now());
-        setPaused(false);
-        void query.refetch();
-    }, [now, query]);
+    // Ajustes de estado durante el render (sin efectos):
+    // - tras recargar la página, si hay una solicitud o un resultado en curso, se
+    //   retoma el seguimiento (una vez por comprobante) en vez de ofrecer otra emisión;
+    // - con un resultado estable, la sesión termina.
+    if (voucherId && history && initialFor !== voucherId) {
+        setInitialFor(voucherId);
+        setSession(needsTracking(history) ? { startedAt: now(), expired: false } : null);
+    } else if (session && history && !active) {
+        setSession(null);
+    }
 
-    // Tras recargar la página: si hay una solicitud o un resultado en curso, se
-    // retoma el seguimiento (una vez por comprobante) en vez de ofrecer otra emisión.
-    useEffect(() => {
-        if (!voucherId || !history || autoStarted.current === voucherId) return;
-        autoStarted.current = voucherId;
-        if (needsTracking(history)) {
-            setStartedAt(now());
-            setPaused(false);
-        }
-    }, [voucherId, history, now]);
-
-    // Fin de la sesión: resultado estable, o 2 minutos cumplidos → «pausado».
+    // A los 2 minutos la sesión queda «pausada» (el cambio llega desde el temporizador).
     useEffect(() => {
         if (startedAt === null) return;
-        if (!active) {
-            setStartedAt(null);
-            setPaused(false);
-            return;
-        }
-        const remaining = TRACKING_MAX_MS - (now() - startedAt);
-        if (remaining <= 0) {
-            setStartedAt(null);
-            setPaused(true);
-            return;
-        }
+        const remaining = Math.max(0, TRACKING_MAX_MS - (now() - startedAt));
         const timer = setTimeout(() => {
-            setStartedAt(null);
-            setPaused(true);
+            setSession((current) => (current && current.startedAt === startedAt ? { ...current, expired: true } : current));
         }, remaining);
         return () => clearTimeout(timer);
-    }, [startedAt, active, now]);
+    }, [startedAt, now]);
+
+    const { refetch } = query;
+    const startTracking = useCallback(() => {
+        setSession({ startedAt: now(), expired: false });
+        void refetch();
+    }, [now, refetch]);
 
     return {
         history,
@@ -106,8 +97,8 @@ export function useVoucherTracking(voucherId: string | null, now: () => number =
         isError: query.isError,
         error: query.error,
         tracking: startedAt !== null && active,
-        paused: paused && active,
+        paused: Boolean(session?.expired) && active,
         startTracking,
-        refresh: query.refetch,
+        refresh: refetch,
     };
 }

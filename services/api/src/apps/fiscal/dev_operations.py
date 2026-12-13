@@ -30,7 +30,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import emission
+from . import demo_guard, emission
 from .emission_gate import send_blockers
 from .models import (
     DevEmissionAuthorization,
@@ -240,12 +240,16 @@ def process_dev_queue(*, now: datetime | None = None, worker: str = '', max_requ
     report.expired_sending, report.requeued, report.interrupted = recover_stale(now=at)
     factory = sender_factory or dev_enqueue_sender
     for _ in range(max_requests):
-        req = _claim_next_request(at, worker)
+        # Cada toma usa la hora real del momento: una pasada puede durar
+        # minutos (varios envíos de hasta 30 s) y `at` es su inicio.
+        req = _claim_next_request(_later(at), worker)
         if req is None:
             break
         _execute(req, factory, at=at, timeout=timeout)
         report.processed += 1
-    report.reconciled = reconcile_due(now=at, transport=transport or https_post_json, limit=max_reconciles)
+    # Con el interruptor apagado no sale ninguna consulta al proveedor.
+    if emission.dev_emission_switch_on():
+        report.reconciled = reconcile_due(now=at, transport=transport or https_post_json, limit=max_reconciles)
     return report
 
 
@@ -302,15 +306,33 @@ def _claim_next_request(at: datetime, worker: str) -> DevEmissionRequest | None:
     return req
 
 
+REQUIRED_ENTITLEMENT = 'gestion.invoices'
+
+
+def business_entitled(business) -> bool:
+    """Plan y estado de la suscripción, con la misma regla que las vistas
+    (`HasEntitlement`: bloqueo por suscripción y entitlement del plan)."""
+    from types import SimpleNamespace
+
+    from apps.accounts.permissions import HasEntitlement
+
+    request = SimpleNamespace(business=business)
+    view = SimpleNamespace(required_entitlement=REQUIRED_ENTITLEMENT)
+    return bool(HasEntitlement().has_permission(request, view))
+
+
 def requester_allowed(req: DevEmissionRequest) -> bool:
-    """Permisos efectivos de quien pidió, evaluados al ejecutar (rol, cambios
-    del rol en el negocio, permisos individuales y estado de la membresía)."""
+    """Se evalúa al ejecutar: permisos efectivos de quien pidió (rol, cambios
+    del rol en el negocio, permisos individuales y estado de la membresía) y
+    que el negocio siga con el plan y la suscripción habilitados."""
     if req.membership_id is None:
         return False
     from apps.accounts.service_permissions import membership_effective_permissions
 
     perms = membership_effective_permissions(req.membership, user=req.requested_by, business=req.business)
-    return all(perms.get(code, False) for code in REQUIRED_PERMISSIONS)
+    if not all(perms.get(code, False) for code in REQUIRED_PERMISSIONS):
+        return False
+    return business_entitled(req.business)
 
 
 def _finish(req: DevEmissionRequest, status: str, *, at, result_status='', codes=(), attempt_id=None):
@@ -381,12 +403,21 @@ def note_webhook(voucher_id, *, now: datetime | None = None) -> bool:
     ).filter(Q(next_reconcile_at__isnull=True) | Q(next_reconcile_at__gt=at)).update(next_reconcile_at=at))
 
 
-def _claim_reconcile(voucher_id, at: datetime) -> bool:
+def _later(at: datetime) -> datetime:
+    """La hora real si ya pasó `at` (pasadas largas); `at` si es posterior
+    (reloj inyectado en pruebas)."""
+    return max(at, timezone.now())
+
+
+def _claim_reconcile(voucher_id, at: datetime) -> datetime | None:
     """Toma el comprobante para conciliar. Un UPDATE condicional: entre
-    procesos, solo uno gana."""
-    return bool(V.objects.filter(pk=voucher_id).filter(
+    procesos, solo uno gana. Devuelve el vencimiento escrito (para liberar
+    solo la toma propia) o None."""
+    until = at + RECONCILE_CLAIM_TTL
+    taken = V.objects.filter(pk=voucher_id).filter(
         Q(reconcile_claimed_until__isnull=True) | Q(reconcile_claimed_until__lt=at),
-    ).update(reconcile_claimed_until=at + RECONCILE_CLAIM_TTL))
+    ).update(reconcile_claimed_until=until)
+    return until if taken else None
 
 
 def reconcile_due(*, now: datetime | None = None, transport, limit: int = 20) -> int:
@@ -397,29 +428,40 @@ def reconcile_due(*, now: datetime | None = None, transport, limit: int = 20) ->
            .order_by('next_reconcile_at').values_list('pk', flat=True)[:limit])
     done = 0
     for voucher_id in list(due):
-        if not _claim_reconcile(voucher_id, at):
+        claim_at = _later(at)
+        until = _claim_reconcile(voucher_id, claim_at)
+        if until is None:
             continue
         try:
-            _reconcile_one(voucher_id, at=at, transport=transport)
-            done += 1
+            if _reconcile_one(voucher_id, at=claim_at, transport=transport):
+                done += 1
         finally:
-            V.objects.filter(pk=voucher_id).update(reconcile_claimed_until=None)
+            # Solo se libera la toma propia: si venció y la tomó otro proceso, sigue suya.
+            V.objects.filter(pk=voucher_id, reconcile_claimed_until=until).update(reconcile_claimed_until=None)
     return done
 
 
-def _reconcile_one(voucher_id, *, at: datetime, transport):
+def _reconcile_one(voucher_id, *, at: datetime, transport) -> bool:
+    """True si se registró una conciliación (manual o automática)."""
     voucher = V.objects.select_related('business').get(pk=voucher_id)
     manual = voucher.reconcile_requested_at is not None
     auto = (not manual and voucher.status in AUTO_RECONCILE_STATUSES
             and voucher.next_reconcile_at is not None and voucher.next_reconcile_at <= at)
     if not (manual or auto):
-        return
+        return False
     try:
         emission.reconcile(voucher.pk, business=voucher.business, transport=transport)
     except emission.EmissionError as exc:
+        if demo_guard.CODE in exc.codes:
+            # Demo sin su proveedor falso: error explícito y sin tocar el
+            # estado (no consume el cupo de consultas ni pasa a revisión).
+            logger.error('fiscal reconcile %s refused: %s', voucher.pk, demo_guard.CODE)
+            return False
         logger.warning('fiscal reconcile %s not run: %s', voucher.pk, ','.join(exc.codes) or exc.code)
     except Exception:  # noqa: BLE001
         logger.exception('fiscal reconcile %s failed', voucher.pk)
+    # La consulta pudo tardar: la próxima espera se cuenta desde que terminó.
+    at = _later(at)
     with transaction.atomic():
         locked = V.objects.select_for_update().get(pk=voucher.pk)
         fields = ['last_reconcile_at', 'updated_at']
@@ -444,6 +486,7 @@ def _reconcile_one(voucher_id, *, at: datetime, transport):
             locked.next_reconcile_at = at + RECONCILE_BACKOFF[locked.auto_reconcile_count]
         fields.append('next_reconcile_at')
         locked.save(update_fields=list(dict.fromkeys(fields)))
+    return True
 
 
 # ---------------------------------------------------------------- historial

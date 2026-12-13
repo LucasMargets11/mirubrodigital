@@ -25,9 +25,19 @@ class TransportConnectionError(TransportError):
     """DNS, conexión rechazada o cortada."""
 
 
+class DemoProviderRequired(TransportError):
+    """Credenciales de la demo local hacia un destino que no es el proveedor falso."""
+
+
 def https_post_json(url: str, payload: dict, timeout: float) -> tuple[int, str]:
     if not url.startswith('https://'):
         raise TransportError('Solo se admite HTTPS.')
+    # Segunda barrera (cubre también los scripts): las credenciales de la demo
+    # local nunca viajan a un destino que no sea el proveedor falso.
+    from .demo_guard import issues as demo_issues
+
+    if demo_issues(payload, url):
+        raise DemoProviderRequired()
     data = json.dumps(payload).encode('utf-8')
     request = urllib.request.Request(
         url, data=data, method='POST',

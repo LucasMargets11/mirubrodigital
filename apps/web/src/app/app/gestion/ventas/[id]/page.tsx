@@ -60,7 +60,7 @@ export default async function SaleDetailPage({ params }: PageProps) {
     let sale: Sale | null = null;
     try {
         sale = await serverApiFetch<Sale>(`/api/v1/sales/${id}/`);
-    } catch (error) {
+    } catch {
         notFound();
     }
 

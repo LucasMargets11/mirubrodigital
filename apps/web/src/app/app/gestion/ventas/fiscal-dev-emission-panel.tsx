@@ -70,12 +70,16 @@ const btnSecondary =
     'rounded-full border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600 transition hover:border-slate-900 hover:text-slate-900 disabled:cursor-not-allowed disabled:border-slate-100 disabled:text-slate-300';
 
 function useTicker(active: boolean, now: () => number, everyMs = 5_000) {
-    const [tick, setTick] = useState(now());
+    const [tick, setTick] = useState(now);
     useEffect(() => {
         if (!active) return;
-        setTick(now());
+        // Las actualizaciones llegan desde los temporizadores, no del efecto.
+        const first = setTimeout(() => setTick(now()), 0);
         const timer = setInterval(() => setTick(now()), everyMs);
-        return () => clearInterval(timer);
+        return () => {
+            clearTimeout(first);
+            clearInterval(timer);
+        };
     }, [active, now, everyMs]);
     return tick;
 }
@@ -144,15 +148,14 @@ export function FiscalDevEmissionPanel({ saleId, canIssue, canEmitDev, now = Dat
     const checks = confirm.key === reviewKey ? confirm.checks : EMPTY_CONFIRMATIONS;
     const allChecked = Object.values(checks).every(Boolean);
     const [reviewChanged, setReviewChanged] = useState(false);
-    const lastReviewKey = useRef<string | null>(null);
-    useEffect(() => {
-        if (!reviewKey) return;
-        if (lastReviewKey.current && lastReviewKey.current !== reviewKey) {
-            setReviewChanged(true);
-            setConfirm({ key: null, checks: EMPTY_CONFIRMATIONS });
-        }
-        lastReviewKey.current = reviewKey;
-    }, [reviewKey]);
+    // Última revisión vista. Si cambia el borrador o su hash, se avisa (ajuste
+    // durante el render). Las confirmaciones ya quedan vacías porque están
+    // atadas a `reviewKey`.
+    const [seenReviewKey, setSeenReviewKey] = useState<string | null>(null);
+    if (reviewKey && reviewKey !== seenReviewKey) {
+        if (seenReviewKey) setReviewChanged(true);
+        setSeenReviewKey(reviewKey);
+    }
 
     const nowMs = useTicker(Boolean(active) || Boolean(auth && !authConsumed), now);
     const authExpired = Boolean(auth?.expires_at && new Date(auth.expires_at).getTime() <= nowMs);
@@ -176,7 +179,7 @@ export function FiscalDevEmissionPanel({ saleId, canIssue, canEmitDev, now = Dat
         onSuccess: async () => {
             setMessage(null);
             setReviewChanged(false);
-            lastReviewKey.current = null;
+            setSeenReviewKey(null);
             setConfirm({ key: null, checks: EMPTY_CONFIRMATIONS });
             await refreshAll();
         },

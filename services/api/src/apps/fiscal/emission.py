@@ -31,6 +31,7 @@ from django.conf import settings as dj_settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from . import demo_guard
 from .client import TransportError, TransportTimeout, TusFacturasClient, _strip_secrets
 from .emission_gate import send_blockers
 from .models import (
@@ -178,12 +179,17 @@ def dispatch(voucher_id, *, business, sender: Sender, authorization_id=None, use
     discard, discard_codes = False, []
     try:
         with transaction.atomic():
+            # Orden de bloqueo: venta, comprobante, punto de venta. Es el mismo
+            # orden que la preparación y el guard de la venta (venta y después
+            # comprobantes); el inverso podía terminar en deadlock.
+            from apps.sales.models import Sale
+            sale_id = V.objects.filter(pk=voucher_id, business=business).values_list('sale_id', flat=True).first()
+            if sale_id is None:
+                raise V.DoesNotExist('El comprobante no existe en este negocio.')
+            Sale.objects.select_for_update().get(pk=sale_id)
             voucher = V.objects.select_for_update().get(pk=voucher_id, business=business)
             if voucher.point_of_sale_id is None:
                 raise EmissionBlocked('El comprobante no tiene punto de venta.', codes=('no_point_of_sale',))
-            # Orden de bloqueo: venta, punto de venta.
-            from apps.sales.models import Sale
-            Sale.objects.select_for_update().get(pk=voucher.sale_id)
             pos = FiscalPointOfSale.objects.select_for_update().get(
                 pk=voucher.point_of_sale_id, business_id=voucher.business_id,
             )
@@ -221,6 +227,11 @@ def dispatch(voucher_id, *, business, sender: Sender, authorization_id=None, use
                 discard_codes = [c for c in presend if c in DISCARD_CODES]
                 raise EmissionBlocked('El comprobante no puede enviarse.', codes=tuple(dict.fromkeys(codes)))
             credentials = pos.get_credentials()
+            # Credenciales de la demo local: solo contra el proveedor falso.
+            # Falla antes de consumir la autorización o marcar `sending`.
+            demo_codes = demo_guard.issues(credentials)
+            if demo_codes:
+                raise EmissionBlocked('La demo local requiere su proveedor falso.', codes=tuple(demo_codes))
             if auth is not None:
                 auth.consumed_at = at
                 auth.save(update_fields=['consumed_at'])
@@ -328,6 +339,9 @@ def reconcile(voucher_id, *, business, transport, user=None, now: datetime | Non
         raise EnvironmentMismatch('El ambiente actual no es el del envío.', codes=('environment_mismatch',))
     pos = FiscalPointOfSale.objects.get(pk=voucher.point_of_sale_id, business_id=voucher.business_id)
     credentials = pos.get_credentials()
+    demo_codes = demo_guard.issues(credentials)
+    if demo_codes:
+        raise EmissionBlocked('La demo local requiere su proveedor falso.', codes=tuple(demo_codes))
 
     query = TusFacturasClient(transport).query_by_external_reference(credentials, voucher.external_reference)
     new_status, detail, fields = _evaluate(voucher, query)

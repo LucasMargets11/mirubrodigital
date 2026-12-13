@@ -20,8 +20,10 @@ Comandos (desde services/api):
   python scripts/fiscal_dev_demo.py key --out DIR
       Crea DIR/clave-demo.key (Fernet) si no existe. No la imprime.
 
-Las credenciales de los puntos de venta de demo son ficticias y la clave de
-demo no descifra las credenciales reales del espacio DEV.
+Las credenciales de los puntos de venta de demo son ficticias, llevan el
+prefijo de demo (apps/fiscal/demo_guard.py: sin el proveedor falso local, el
+envío y la conciliación fallan con `demo_requires_fake_provider`) y la clave
+de demo no descifra las credenciales reales del espacio DEV.
 """
 from __future__ import annotations
 
@@ -143,6 +145,11 @@ def cmd_seed(out: Path) -> None:
     from apps.fiscal.tests.factories import (
         FAKE_CREDENTIALS, ISSUER_CUIT, OTHER_ISSUER_CUIT, make_business, make_customer, make_product, make_sale,
     )
+    from apps.fiscal.demo_guard import DEMO_CREDENTIAL_PREFIX
+
+    # Con el prefijo de demo: el sistema rechaza usarlas contra cualquier
+    # proveedor que no sea el falso local (apps/fiscal/demo_guard.py).
+    DEMO_CREDENTIALS = {name: f'{DEMO_CREDENTIAL_PREFIX}{name}' for name in FAKE_CREDENTIALS}
 
     out.mkdir(parents=True, exist_ok=True)
     users_file = out / 'usuarios-demo.txt'
@@ -173,7 +180,7 @@ def cmd_seed(out: Path) -> None:
             pos = FiscalPointOfSale.objects.get(business=business)
             pos.billing_scope = 'products_services'
             pos.save(update_fields=['billing_scope'])
-            pos.set_credentials(FAKE_CREDENTIALS)  # ficticias, cifradas con la clave de demo
+            pos.set_credentials(DEMO_CREDENTIALS)  # ficticias, cifradas con la clave de demo
         member(a, 'owner', 'duenio-a@demo.local')
         member(a, 'manager', 'encargado-a@demo.local')
         member(b, 'owner', 'duenio-b@demo.local')
