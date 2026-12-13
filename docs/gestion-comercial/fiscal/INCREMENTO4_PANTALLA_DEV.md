@@ -89,7 +89,7 @@ El servidor vuelve a decidir en cada llamada.
 - **Protección de la demo** (`apps/fiscal/demo_guard.py`, agregada al cerrar la rama): las
   credenciales de demo llevan el prefijo `demo-local-`. Si falta el proveedor falso, el envío falla
   con `demo_requires_fake_provider` antes de consumir la autorización, la conciliación se rechaza
-  sin cambiar estado y el transporte HTTPS se niega. Nunca pasa a TusFacturasAPP en silencio.
+  sin cambiar estado y el transporte HTTPS se niega a enviarlas a un host que no sea local (cubierto por pruebas).
 
 No se ampliaron permisos por defecto: `emit_dev_invoices` sigue fuera del encargado.
 
