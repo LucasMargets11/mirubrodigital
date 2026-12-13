@@ -306,4 +306,4 @@ class VoucherReconcileView(DevOnlyMixin, APIView):
             voucher = ops.request_manual_reconcile(voucher.pk, business=request.business)
         except EmissionError as exc:
             return _operation_error(exc)
-        return Response(ops.voucher_history(voucher)['reconciliation'], status=status.HTTP_202_ACCEPTED)
+        return Response(ops.reconciliation_summary(voucher), status=status.HTTP_202_ACCEPTED)

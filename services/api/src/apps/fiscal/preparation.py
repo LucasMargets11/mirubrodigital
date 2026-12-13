@@ -27,7 +27,10 @@ from .constants import (
 )
 from .constants import PAYMENT_CONDITION_DAYS
 from .emission_gate import DEV_CASH_SAME_DAY_RULE, PROVISIONAL_DUE_DATE_RULE, draft_operations
-from .models import ElectronicVoucher, FiscalPointOfSale, FiscalSettings, ProductFiscalData
+from .models import (
+    DevEmissionAuthorization, DevEmissionRequest, ElectronicVoucher, FiscalPointOfSale, FiscalSettings,
+    ProductFiscalData,
+)
 from .rules import (
     BLOCKING,
     RECEIVER_CONDITION,
@@ -518,6 +521,18 @@ def prepare_invoice(sale: Sale, *, payment_condition, user=None, point_of_sale_i
             issues.append(Issue('invoice_already_in_progress', 'La venta ya tiene una factura enviada, emitida o sin resolver.'))
             return result
         replaced = list(existing.filter(status=ElectronicVoucher.Status.DRAFT).values_list('pk', flat=True))
+        # Un borrador con una emisión DEV pedida o con la autorización ya usada
+        # no se reemplaza: la solicitud podría estar por salir al proveedor.
+        busy = DevEmissionRequest.objects.filter(
+            voucher_id__in=replaced,
+            status__in=(DevEmissionRequest.Status.PENDING, DevEmissionRequest.Status.PROCESSING),
+        ).exists() or DevEmissionAuthorization.objects.filter(
+            voucher_id__in=replaced, consumed_at__isnull=False,
+        ).exists()
+        if busy:
+            issues.append(Issue('emission_request_in_progress',
+                                'El borrador tiene una emisión pedida en curso: esperá su resultado.'))
+            return result
         now = timezone.now()
         # Primero se descartan (el índice único admite una sola factura activa por venta).
         ElectronicVoucher.objects.filter(pk__in=replaced).update(

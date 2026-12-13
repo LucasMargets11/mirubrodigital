@@ -460,7 +460,24 @@ FISCAL_DEV_CASH_SAME_DAY_DUE_DATE = DEBUG and os.getenv('FISCAL_DEV_CASH_SAME_DA
 FISCAL_DEV_EMISSION_ENABLED = DEBUG and os.getenv('FISCAL_DEV_EMISSION_ENABLED', 'False').lower() == 'true'
 # CA adicional del proveedor falso local (pruebas); ignorada con DEBUG=False.
 FISCAL_DEV_PROVIDER_CA_FILE = os.getenv('FISCAL_DEV_PROVIDER_CA_FILE', '') if DEBUG else ''
+# Solo desarrollo: apunta el cliente al proveedor FALSO local (demo de la
+# pantalla). Se acepta únicamente https en 127.0.0.1/localhost; cualquier otro
+# valor detiene el arranque. Sin DEBUG se ignora y queda la URL oficial.
+_FISCAL_DEV_PROVIDER_BASE_URL = os.getenv('FISCAL_DEV_PROVIDER_BASE_URL', '') if DEBUG else ''
+if _FISCAL_DEV_PROVIDER_BASE_URL:
+  from urllib.parse import urlsplit as _urlsplit
+  _parts = _urlsplit(_FISCAL_DEV_PROVIDER_BASE_URL)
+  if _parts.scheme != 'https' or _parts.hostname not in ('127.0.0.1', 'localhost'):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured('FISCAL_DEV_PROVIDER_BASE_URL solo admite https en 127.0.0.1 o localhost.')
+  FISCAL_PROVIDER_BASE_URL = _FISCAL_DEV_PROVIDER_BASE_URL.rstrip('/')
 FISCAL_ENQUEUE_TIMEOUT_SECONDS = 30
+# Conciliación de la emisión DEV (incremento 3). Configuración DEV: la espera
+# antes de cada consulta automática (su cantidad es el máximo de consultas), el
+# intervalo mínimo entre conciliaciones manuales y el bloqueo de un proceso.
+FISCAL_DEV_RECONCILE_BACKOFF_MINUTES = (1, 2, 5, 10, 30)
+FISCAL_DEV_RECONCILE_MANUAL_MIN_INTERVAL_SECONDS = 60
+FISCAL_DEV_RECONCILE_CLAIM_TTL_SECONDS = 120
 # Proceso aparte de la emisión DEV: solo se agenda con el interruptor encendido
 # (que exige DEBUG). En otro caso, `python manage.py fiscal_dev_worker`.
 if FISCAL_DEV_EMISSION_ENABLED:

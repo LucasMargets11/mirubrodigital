@@ -71,7 +71,7 @@ class FakeProvider:
     - `consult`: auto (devuelve lo recibido como `consult_status`) | not_found
     """
 
-    def __init__(self):
+    def __init__(self, port: int = 0):
         self._dir = tempfile.TemporaryDirectory()
         self.ca_file, cert, key = _certificates(Path(self._dir.name))
         self.enqueue_mode = 'ok'
@@ -111,7 +111,7 @@ class FakeProvider:
                 except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
                     pass  # el cliente ya cortó por timeout
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
         self.server.daemon_threads = True
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)

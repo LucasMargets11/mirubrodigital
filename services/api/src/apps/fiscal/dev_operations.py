@@ -52,18 +52,17 @@ REQUIRED_PERMISSIONS = ('issue_invoices', 'emit_dev_invoices')
 
 # Espera antes de cada conciliación automática; su largo es el máximo de
 # consultas automáticas. Después solo se concilia a pedido de una persona.
-RECONCILE_BACKOFF = (
-    timedelta(minutes=1), timedelta(minutes=2), timedelta(minutes=5),
-    timedelta(minutes=10), timedelta(minutes=30),
-)
-RECONCILE_CLAIM_TTL = timedelta(minutes=2)
-MANUAL_RECONCILE_MIN_INTERVAL = timedelta(minutes=1)
+# Límites de configuración DEV (`config/settings.py`, FISCAL_DEV_RECONCILE_*).
+RECONCILE_BACKOFF = tuple(timedelta(minutes=m) for m in dj_settings.FISCAL_DEV_RECONCILE_BACKOFF_MINUTES)
+RECONCILE_CLAIM_TTL = timedelta(seconds=dj_settings.FISCAL_DEV_RECONCILE_CLAIM_TTL_SECONDS)
+MANUAL_RECONCILE_MIN_INTERVAL = timedelta(seconds=dj_settings.FISCAL_DEV_RECONCILE_MANUAL_MIN_INTERVAL_SECONDS)
 # Una solicitud `processing` más vieja que esto tuvo el proceso caído. Mayor
 # que `STALE_SENDING_AFTER`, para que antes el comprobante pase a `uncertain`.
 STALE_PROCESSING_AFTER = emission.STALE_SENDING_AFTER + timedelta(minutes=1)
 # Veces que una solicitud puede volver a `pending` (solo si es seguro que no
 # hubo llamada).
 MAX_CLAIMS = 3
+ACTIVE_REQUEST_STATUSES = (R.Status.PENDING, R.Status.PROCESSING)
 AUTO_RECONCILE_STATUSES = (V.Status.QUEUED, V.Status.UNCERTAIN)
 
 IDEMPOTENCY_KEY_RE = re.compile(r'^[A-Za-z0-9_\-]{8,128}$')
@@ -342,11 +341,14 @@ def _execute(req: DevEmissionRequest, sender_factory, *, at: datetime, timeout: 
         # con el estado persistido (nunca se repite si pudo haber salido).
         logger.exception('fiscal dev request %s failed during execution', req.pk)
         return
+    # El envío pudo tardar (hasta el timeout): el fin y la primera conciliación
+    # se cuentan desde que terminó, no desde el inicio de la pasada.
+    done = max(at, timezone.now())
     if result.status in AUTO_RECONCILE_STATUSES:
         V.objects.filter(pk=req.voucher_id, next_reconcile_at__isnull=True).update(
-            next_reconcile_at=at + RECONCILE_BACKOFF[0], updated_at=timezone.now(),
+            next_reconcile_at=done + RECONCILE_BACKOFF[0], updated_at=timezone.now(),
         )
-    _finish(req, R.Status.COMPLETED, at=at, result_status=result.status, attempt_id=result.attempt_id)
+    _finish(req, R.Status.COMPLETED, at=done, result_status=result.status, attempt_id=result.attempt_id)
 
 
 # ---------------------------------------------------------------- conciliación
@@ -480,18 +482,19 @@ def voucher_summary(voucher: ElectronicVoucher) -> dict:
 
 def voucher_history(voucher: ElectronicVoucher) -> dict:
     auth = DevEmissionAuthorization.objects.filter(voucher=voucher).select_related('authorized_by').first()
+    requests = list(voucher.dev_emission_requests.select_related('requested_by').order_by('created_at'))
+    active = next((r for r in requests if r.status in ACTIVE_REQUEST_STATUSES), None)
     return {
         'voucher': voucher_summary(voucher),
+        'fiscal_validity_notice': 'Simulado (API DEV): sin validez fiscal',
+        'dev_emission_available': dev_emission_available(voucher.business_id),
         'supersedes': [str(pk) for pk in voucher.supersedes.values_list('pk', flat=True)],
-        'reconciliation': {
-            'auto_count': voucher.auto_reconcile_count,
-            'auto_max': len(RECONCILE_BACKOFF),
-            'next_at': _iso(voucher.next_reconcile_at),
-            'manual_requested_at': _iso(voucher.reconcile_requested_at),
-            'last_at': _iso(voucher.last_reconcile_at),
-        },
+        'reconciliation': reconciliation_summary(voucher),
         'authorization': authorization_summary(auth) if auth else None,
-        'emission_requests': [emission_request_summary(r) for r in voucher.dev_emission_requests.all()],
+        # La solicitud que todavía no terminó (pending/processing), si hay.
+        # La pantalla la retoma tras recargar en vez de ofrecer otra emisión.
+        'active_emission_request': str(active.pk) if active else None,
+        'emission_requests': [emission_request_summary(r) for r in requests],
         'attempts': [attempt_summary(a) for a in voucher.attempts.order_by('created_at')],
         'webhook_events': [
             {
@@ -501,6 +504,26 @@ def voucher_history(voucher: ElectronicVoucher) -> dict:
             }
             for e in voucher.webhook_events.order_by('received_at')
         ],
+    }
+
+
+def reconciliation_summary(voucher: ElectronicVoucher) -> dict:
+    """Estado de la conciliación y sus límites (configuración DEV)."""
+    reconcilable = voucher.status in emission.RECONCILABLE and voucher.dispatch_environment == ENV.DEV
+    manual_at = None
+    if reconcilable and voucher.reconcile_requested_at is None:
+        manual_at = (voucher.last_reconcile_at + MANUAL_RECONCILE_MIN_INTERVAL) if voucher.last_reconcile_at else None
+    return {
+        'reconcilable': reconcilable,
+        'auto_count': voucher.auto_reconcile_count,
+        'auto_max': len(RECONCILE_BACKOFF),
+        'next_at': _iso(voucher.next_reconcile_at),
+        'manual_requested_at': _iso(voucher.reconcile_requested_at),
+        'last_at': _iso(voucher.last_reconcile_at),
+        'manual_min_interval_seconds': int(MANUAL_RECONCILE_MIN_INTERVAL.total_seconds()),
+        # Desde cuándo el servidor aceptaría una conciliación manual (None:
+        # ya, o no aplica). El 429 del servidor sigue siendo la regla.
+        'manual_available_at': _iso(manual_at),
     }
 
 

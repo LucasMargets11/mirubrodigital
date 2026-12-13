@@ -424,7 +424,9 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         self.assertEqual(voucher.status, V.Status.QUEUED)
         at = t0
         for wait in ops.RECONCILE_BACKOFF:
-            at = at + wait
+            # La espera se cuenta desde que terminó el envío o la consulta
+            # anterior (milisegundos después de `at`): 1 s de margen.
+            at = at + wait + timedelta(seconds=1)
             self.run_worker(at)
         voucher.refresh_from_db()
         self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'reconcile_exhausted'))
@@ -526,6 +528,59 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         self.assertEqual((self.provider.enqueue_calls, self.provider.consult_calls), (1, 1))
         # Un webhook tardío sobre un comprobante resuelto no reprograma nada.
         self.assertFalse(ops.note_webhook(voucher.pk))
+
+    # -- pantalla (incremento 4)
+    def test_history_exposes_active_request_and_reconcile_limits_for_the_screen(self):
+        self.login(self.owner)
+        voucher, auth, req = self.requested(self.business, self.owner, key='pantalla-0001')
+        detail = self.call('get', f'/vouchers/{voucher.pk}/').json()
+        self.assertEqual(detail['active_emission_request'], str(req.pk))
+        self.assertEqual(detail['fiscal_validity_notice'], 'Simulado (API DEV): sin validez fiscal')
+        self.assertFalse(detail['reconciliation']['reconcilable'])
+        self.assertEqual(detail['reconciliation']['auto_max'], 5)
+        self.assertEqual(detail['reconciliation']['manual_min_interval_seconds'], 60)
+
+        t0 = timezone.now()
+        self.provider.enqueue_mode = 'slow'
+        self.run_worker(t0, timeout=1)  # timeout: queda uncertain
+        detail = self.call('get', f'/vouchers/{voucher.pk}/').json()
+        self.assertIsNone(detail['active_emission_request'])
+        self.assertEqual(detail['voucher']['status'], 'uncertain')
+        self.assertTrue(detail['reconciliation']['reconcilable'])
+        self.assertIsNone(detail['reconciliation']['manual_available_at'])
+        first = self.call('post', f'/vouchers/{voucher.pk}/reconcile/')
+        self.assertEqual(first.status_code, 202, first.content)
+        self.assertIsNotNone(first.json()['manual_requested_at'])
+        self.assertIsNone(first.json()['manual_available_at'])
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 429)
+        self.assertEqual(self.provider.enqueue_calls, 1)
+        self.assert_no_secrets()
+
+    def test_prepare_again_is_refused_while_emission_is_pending(self):
+        self.login(self.owner)
+        voucher, auth, req = self.requested(self.business, self.owner, key='pantalla-0002')
+        again = self.call('post', f'/sales/{voucher.sale_id}/prepare-invoice/', {'payment_condition': 201})
+        self.assertEqual(again.status_code, 422, again.content)
+        self.assertIn('emission_request_in_progress', [b['code'] for b in again.json()['blocking']])
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, 'draft')
+        self.run_worker()
+        self.assertEqual(self.provider.enqueue_calls, 1)
+
+    def test_prepare_again_replaces_draft_with_unused_authorization(self):
+        self.login(self.owner)
+        voucher, auth = self.authorized(self.business, self.owner)
+        again = self.call('post', f'/sales/{voucher.sale_id}/prepare-invoice/', {'payment_condition': 201})
+        self.assertEqual(again.status_code, 201, again.content)
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, 'discarded')
+        new_id = again.json()['voucher']['id']
+        self.assertNotEqual(new_id, str(voucher.pk))
+        # La autorización vieja no sirve para el borrador nuevo.
+        req = self.call('post', f'/vouchers/{new_id}/dev-emission-requests/', {'authorization_id': str(auth.pk)},
+                        key='pantalla-0003')
+        self.assertEqual(req.status_code, 409, req.content)
+        self.assertEqual(self.provider.enqueue_calls, 0)
 
 
 # ============================================================ concurrencia
