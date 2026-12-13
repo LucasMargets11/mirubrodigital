@@ -42,6 +42,10 @@ Solo la app `fiscal` agrega migraciones; ninguna es de datos (sin `RunPython` ni
 las dependencias forzadas `accounts` 0035–0037 y `business.0029`. Las demás migraciones de develop
 (`billing`, `appointments`, `leads`) siguen sin aplicar allí. No es evidencia de instalación.
 
+**`fiscal.0007`** (auditoría de la conciliación manual): en una base descartable con 0001–0006 y
+datos cargados, aplicar → revertir → reaplicar conserva idénticas las 175 tablas existentes (huella
+por filas) y el esquema fiscal previo. Detalle en `PR_BORRADOR_FISCAL.md`.
+
 ## 3. Qué se probó contra API DEV y qué con el proveedor falso
 
 **Contra TusFacturasAPP API DEV (real, 2026-12-11).** Son las únicas llamadas reales de la rama:
@@ -51,9 +55,17 @@ las dependencias forzadas `accounts` 0035–0037 y `business.0029`. Las demás m
 - envío 2: `queued`, webhooks `encolado` y `emitido`, conciliado `issued`, número 1,
   `fiscal_validity = simulated`, sin CAE.
 
-**Esa es la única emisión simulada verificada contra API DEV.** Se hizo con el script de los
-incrementos de F2, antes del incremento 3. **El proceso aparte, la API del incremento 3, la
-pantalla, la conciliación acotada y el seguimiento nunca se ejecutaron contra API DEV.**
+Esa emisión se hizo con el script de los incrementos de F2, antes del incremento 3.
+
+**Desde la pantalla (real, 2026-12-13)**, detalle en `PRUEBA_PANTALLA_API_DEV_2026-12-13.md`:
+pantalla → autorización con las cuatro confirmaciones → solicitud durable → proceso aparte →
+**un único envío** (`queued`) → webhook `encolado` → conciliación automática con un estado no
+documentado («PROGRAMADO Y APROBADO. SE EMITE EL 13/12/2026») → `review` → webhook `emitido`
+(sin efecto en `review`, por diseño) → **conciliación manual auditada** → `EMITIDO` → emitido
+simulado **número 2**, `dispatch_count = 1`. La recuperación se ejecutó con un **proceso aislado de
+una sola vez** (pedido manual + conciliación de ese comprobante), **no desde el botón de la
+pantalla** ni con el proceso aparte en marcha. No se probaron contra API DEV: el botón «Conciliar»,
+la conciliación automática agotada ni los casos de error del proveedor.
 
 **Con el proveedor falso local** (`apps/fiscal/tests/fake_provider.py`, HTTPS en 127.0.0.1):
 todas las pruebas automáticas y el recorrido de la demo en el navegador (éxito, rechazo, timeout,

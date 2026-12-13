@@ -87,8 +87,17 @@ Verificado en una base PostgreSQL 16 vacía y descartable:
 - `fiscal` se revierte a cero y se vuelve a aplicar sin errores;
 - `makemigrations --check` no detecta cambios.
 
-(La verificación en base vacía corresponde a 0001–0006; `0007` solo crea una tabla y se aplicó en
-la base de pruebas y en la base de la prueba DEV.)
+`fiscal.0007` verificada aparte (2026-12-13, código `017bbe6`) en otra base PostgreSQL 16
+descartable (tmpfs, eliminada al terminar):
+- `migrate` completo: **294 migraciones**; luego `fiscal` revertida a 0006 (293 `[X]`, 1 `[ ]`);
+- con 0006 se cargaron datos fiscales en todas las tablas que toca el flujo (comprobantes,
+  autorización, solicitud, intentos, webhooks, configuración y punto de venta con credenciales
+  ficticias), sin red;
+- **aplicar 0007 → revertir a 0006 → reaplicar 0007**: la huella (`count` + `md5` de cada fila) de
+  las 175 tablas existentes y el esquema de las tablas `fiscal_*` previas son idénticos en cada paso;
+  la tabla nueva aparece, se elimina al revertir y vuelve vacía al reaplicar; un pedido manual creado
+  en ella no altera ninguna otra tabla;
+- `makemigrations --check`: sin cambios.
 
 Un conteo previo de «292» contaba líneas `Applying … OK` del log: `business.0012` imprime un
 mensaje en medio de su línea y su `OK` quedó en la línea siguiente.
@@ -106,9 +115,17 @@ mensaje en medio de su línea y su `OK` quedó en la línea siguiente.
   ESLint en los archivos nuevos: 0.
 - Recorrido en navegador con el proveedor falso: éxito, rechazo, timeout, doble clic, recarga
   durante el envío, pendiente > 1 min, permisos, aislamiento entre negocios.
-- **Contra API DEV real** (2026-12-11, script de F2): un envío rechazado (conservado) y **una
-  única emisión simulada verificada** (número 1, sin CAE). El proceso aparte, la API del
-  incremento 3 y la pantalla **solo se probaron con el proveedor falso**.
+- **Contra API DEV real** (2026-12-11, script de F2): un envío rechazado (conservado) y una
+  emisión simulada verificada (número 1, sin CAE).
+- **Contra API DEV real desde la pantalla** (2026-12-13, detalle en
+  `docs/gestion-comercial/fiscal/PRUEBA_PANTALLA_API_DEV_2026-12-13.md`): pantalla → envío único →
+  webhook `encolado` → conciliación automática con estado no documentado → revisión
+  (`unknown_status`) → webhook `emitido` → conciliación manual auditada → **emitido simulado número
+  2**, sin validez fiscal, `dispatch_count = 1`, todos los intentos conservados. La recuperación se
+  ejecutó con un **proceso aislado de una sola vez** (`request_manual_reconcile` + `_reconcile_one`
+  para ese comprobante), **no desde el botón de la pantalla** ni con el proceso aparte en marcha.
+  No se probaron contra API DEV el botón «Conciliar», la conciliación agotada ni errores del
+  proveedor.
 
 ## Limitaciones conocidas
 
@@ -122,6 +139,8 @@ mensaje en medio de su línea y su `OK` quedó en la línea siguiente.
 
 Emisión real y homologación; ARCA; reglas de período y vencimiento fuera de DEV; causa del primer
 rechazo DEV; webhook en ambiente compartido; operación del proceso aparte (monitoreo de
-`review`); decisión sobre otorgar `emit_dev_invoices` por persona; textos y accesibilidad.
+`review`); decisión sobre otorgar `emit_dev_invoices` por persona; textos y accesibilidad;
+confirmación del proveedor sobre «PROGRAMADO Y APROBADO. SE EMITE EL dd/mm/aaaa» (consulta
+preparada, no enviada: `docs/gestion-comercial/fiscal/CONSULTA_SOPORTE_ESTADO_PROGRAMADO.md`).
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
