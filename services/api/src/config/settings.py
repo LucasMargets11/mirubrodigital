@@ -69,6 +69,7 @@ INSTALLED_APPS = [
   'apps.notifications',
   'apps.leads',
   'apps.imports',
+  'apps.fiscal',
 ]
 
 MIDDLEWARE = [
@@ -438,6 +439,49 @@ AGENT_SECRET_ENCRYPTION_KEY = os.getenv('AGENT_SECRET_ENCRYPTION_KEY', '')
 # to decrypt until `provision_agent --reencrypt-secrets` moves every stored
 # secret (AgentCredential, WhatsAppAuthorization) to the current key.
 AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS = os.getenv('AGENT_SECRET_ENCRYPTION_KEY_PREVIOUS', '')
+
+# Fernet key for TusFacturasAPP credentials stored per fiscal point of sale
+# (apps.fiscal). Dedicated key, separate from the others. Empty: credentials
+# cannot be saved or used, and the rest of the app keeps working. Present but
+# invalid: system check fiscal.E001. F1 has no emission; no setting enables it.
+FISCAL_PROVIDER_ENCRYPTION_KEY = os.getenv('FISCAL_PROVIDER_ENCRYPTION_KEY', '')
+FISCAL_PROVIDER_BASE_URL = 'https://www.tusfacturas.app/app/api/v2'
+FISCAL_PROVIDER_TIMEOUT_SECONDS = 30
+# Development only: private file outside the repository with TusFacturasAPP
+# API DEV credentials (apps.fiscal.dev_credentials). Ignored when DEBUG=False,
+# even if the variable is set.
+FISCAL_DEV_CREDENTIALS_FILE = os.getenv('FISCAL_DEV_CREDENTIALS_FILE', '') if DEBUG else ''
+# Development only (forced False when DEBUG=False):
+# - cash sales in the DEV test use payment due date = issue date;
+# - the DEV-only emission path may consume a single persisted authorization;
+# - billing period = issue date (test decision, not a rule for real services).
+FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE = DEBUG and os.getenv('FISCAL_DEV_BILLING_PERIOD_ISSUE_DATE', 'False').lower() == 'true'
+FISCAL_DEV_CASH_SAME_DAY_DUE_DATE = DEBUG and os.getenv('FISCAL_DEV_CASH_SAME_DAY_DUE_DATE', 'False').lower() == 'true'
+FISCAL_DEV_EMISSION_ENABLED = DEBUG and os.getenv('FISCAL_DEV_EMISSION_ENABLED', 'False').lower() == 'true'
+# CA adicional del proveedor falso local (pruebas); ignorada con DEBUG=False.
+FISCAL_DEV_PROVIDER_CA_FILE = os.getenv('FISCAL_DEV_PROVIDER_CA_FILE', '') if DEBUG else ''
+# Solo desarrollo: apunta el cliente al proveedor FALSO local (demo de la
+# pantalla). Se acepta únicamente https en 127.0.0.1/localhost; cualquier otro
+# valor detiene el arranque. Sin DEBUG se ignora y queda la URL oficial.
+_FISCAL_DEV_PROVIDER_BASE_URL = os.getenv('FISCAL_DEV_PROVIDER_BASE_URL', '') if DEBUG else ''
+if _FISCAL_DEV_PROVIDER_BASE_URL:
+  from urllib.parse import urlsplit as _urlsplit
+  _parts = _urlsplit(_FISCAL_DEV_PROVIDER_BASE_URL)
+  if _parts.scheme != 'https' or _parts.hostname not in ('127.0.0.1', 'localhost'):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured('FISCAL_DEV_PROVIDER_BASE_URL solo admite https en 127.0.0.1 o localhost.')
+  FISCAL_PROVIDER_BASE_URL = _FISCAL_DEV_PROVIDER_BASE_URL.rstrip('/')
+FISCAL_ENQUEUE_TIMEOUT_SECONDS = 30
+# Conciliación de la emisión DEV (incremento 3). Configuración DEV: la espera
+# antes de cada consulta automática (su cantidad es el máximo de consultas), el
+# intervalo mínimo entre conciliaciones manuales y el bloqueo de un proceso.
+FISCAL_DEV_RECONCILE_BACKOFF_MINUTES = (1, 2, 5, 10, 30)
+FISCAL_DEV_RECONCILE_MANUAL_MIN_INTERVAL_SECONDS = 60
+FISCAL_DEV_RECONCILE_CLAIM_TTL_SECONDS = 120
+# Proceso aparte de la emisión DEV: solo se agenda con el interruptor encendido
+# (que exige DEBUG). En otro caso, `python manage.py fiscal_dev_worker`.
+if FISCAL_DEV_EMISSION_ENABLED:
+    CELERY_BEAT_SCHEDULE['fiscal-dev-queue'] = {'task': 'fiscal.process_dev_queue', 'schedule': 30.0}
 
 # AGENT 02B: habilita el receiver PUT /api/v1/integrations/agent/leads/<uuid>/.
 # Default false: apagado responde 503. Encendido sin AGENT_SECRET_ENCRYPTION_KEY

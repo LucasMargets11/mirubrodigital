@@ -6,6 +6,7 @@ import { serverApiFetch } from '@/lib/api/server';
 import { getSession } from '@/lib/auth';
 import type { Sale } from '@/features/gestion/types';
 
+import { FiscalDevEmissionPanel } from '../fiscal-dev-emission-panel';
 import { InvoiceActions } from '../invoice-actions';
 
 function formatCurrency(value: string | number) {
@@ -42,6 +43,11 @@ export default async function SaleDetailPage({ params }: PageProps) {
     const invoicesFeatureEnabled = session.features?.invoices !== false;
     const canViewInvoices = session.permissions?.view_invoices ?? false;
     const canIssueInvoices = session.permissions?.issue_invoices ?? false;
+    // Emisión simulada (API DEV): solo con el interruptor del servidor web
+    // encendido (apagado por defecto). Los permisos son los efectivos de la
+    // sesión; el servidor de la API vuelve a comprobarlos en cada acción.
+    const fiscalDevUiEnabled = process.env.FISCAL_DEV_UI_ENABLED === 'true';
+    const canEmitDevInvoices = canIssueInvoices && (session.permissions?.emit_dev_invoices ?? false);
 
     if (!featureEnabled) {
         return <AccessMessage title="Tu plan no incluye Ventas" description="Actualizá el plan para ver esta venta." />;
@@ -54,7 +60,7 @@ export default async function SaleDetailPage({ params }: PageProps) {
     let sale: Sale | null = null;
     try {
         sale = await serverApiFetch<Sale>(`/api/v1/sales/${id}/`);
-    } catch (error) {
+    } catch {
         notFound();
     }
 
@@ -119,6 +125,9 @@ export default async function SaleDetailPage({ params }: PageProps) {
                 canIssue={canIssueInvoices}
                 canViewInvoices={canViewInvoices}
             />
+            {fiscalDevUiEnabled && invoicesFeatureEnabled && canViewInvoices ? (
+                <FiscalDevEmissionPanel saleId={sale.id} canIssue={canIssueInvoices} canEmitDev={canEmitDevInvoices} />
+            ) : null}
             <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="flex items-center justify-between">
                     <h2 className="text-lg font-semibold text-slate-900">Detalle de items</h2>

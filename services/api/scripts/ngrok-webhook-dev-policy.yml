@@ -1,0 +1,10 @@
+# Política del túnel ngrok para el webhook DEV (sin secretos).
+# Solo deja pasar POST a la ruta exacta; todo lo demás se corta en ngrok con 404
+# antes de llegar a la PC. El proceso local, además, solo tiene esa ruta.
+on_http_request:
+  - expressions:
+      - "!(req.method == 'POST' && req.url.path == '/api/v1/fiscal/dev/webhooks/tusfacturas/')"
+    actions:
+      - type: deny
+        config:
+          status_code: 404

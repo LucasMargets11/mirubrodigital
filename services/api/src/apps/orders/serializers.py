@@ -1327,8 +1327,18 @@ class OrderSaleMixin(serializers.Serializer):
     discount: Decimal,
     notes: Optional[str],
   ) -> Sale:
+    # §13.1.4: la venta se bloquea antes de decidir; si cambian descuento o
+    # total y hay comprobante fiscal enviado, emitido o sin resolver, se
+    # rechaza; un borrador se descarta en esta transacción.
+    sale = Sale.objects.select_for_update().get(pk=sale.pk)
     subtotal = sale.subtotal or Decimal('0')
     total = self._validate_totals(subtotal=subtotal, discount=discount)
+    if sale.discount != discount or sale.total != total:
+      from apps.fiscal.sale_guard import SaleFiscallyLocked, guard_sale_change
+      try:
+        guard_sale_change(sale, action='update')
+      except SaleFiscallyLocked as exc:
+        raise serializers.ValidationError({'detail': exc.messages[0]}, code='sale_fiscally_locked') from exc
     dirty_fields: list[str] = []
     if payment_method and sale.payment_method != payment_method:
       sale.payment_method = payment_method
