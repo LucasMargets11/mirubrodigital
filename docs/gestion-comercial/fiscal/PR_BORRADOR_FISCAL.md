@@ -73,6 +73,18 @@ Detalle: `docs/gestion-comercial/fiscal/REVISION_RAMA_FISCAL.md`.
   se anota el estado posterior. Si no se llegó a consultar, queda `not_run` con sus códigos y sin
   intento. Visible en el historial (`reconcile_requests`, `requested_by` y `reconcile_request` por
   intento) y en la línea de tiempo de la pantalla.
+- **B1 (revisión final), resuelto:** el cierre del pedido manual se confirmaba en una transacción
+  aparte, después de liberar el comprobante. Una caída entre ambas dejaba el pedido `pending` para
+  siempre y el siguiente pedido fallaba con `IntegrityError` (HTTP 500) por
+  `fiscal_dev_reconcile_one_pending`. Ahora el cierre del pedido va dentro de la misma transacción
+  que actualiza y libera el comprobante (fila bloqueada); la consulta al proveedor sigue fuera. Una
+  caída antes del commit revierte las dos escrituras y el pedido se retoma en el próximo paso. Un
+  pedido pendiente (p. ej. de datos previos) responde 429 `reconcile_too_soon`, como el contrato, en
+  vez de 500. Pruebas permanentes: caída antes del commit, contrato tras una conciliación, pedido
+  pendiente sin marca y dos procesos concurrentes (una consulta, un cierre, un intento vinculado);
+  en todas, ningún envío nuevo. Las de caída y pedido pendiente fallan con el código anterior.
+  Caso residual aceptado: si el proceso cae después de registrar el intento y antes de ese commit,
+  el pedido sigue pendiente y el próximo paso hace otra consulta (no un envío) y se vincula con ella.
 - **Sin cambios en el evaluador:** el estado «PROGRAMADO Y APROBADO. SE EMITE EL dd/mm/aaaa» que
   devolvió API DEV no figura en la documentación oficial; sigue yendo a revisión como cualquier
   estado desconocido hasta que el proveedor lo confirme.
@@ -104,8 +116,8 @@ mensaje en medio de su línea y su `OK` quedó en la línea siguiente.
 
 ## Pruebas
 
-- Backend `apps.fiscal`: **183 OK** (incluye 4 pruebas nuevas de motivo de revisión y auditoría de
-  conciliación manual, una con el estado real no documentado).
+- Backend `apps.fiscal`: **187 OK** (incluye 4 pruebas de motivo de revisión y auditoría de
+  conciliación manual, una con el estado real no documentado, y 4 de regresión de B1).
 - `apps.accounts` + `apps.leads`: 2391 pruebas, **43 fallas preexistentes**. Son las mismas 43,
   comparadas una por una, que en `origin/develop` (`11bbcfe`) sin cambios. Motivos ajenos a fiscal:
   límite de 2 usuarios del plan, falta de suscripción activa, `FieldError 'membership'`, 403 en

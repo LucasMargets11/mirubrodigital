@@ -388,7 +388,8 @@ def request_manual_reconcile(voucher_id, *, business, user, now: datetime | None
         if voucher.dispatch_environment != ENV.DEV:
             raise OperationError('Solo se concilian envíos DEV desde aquí.', codes=('environment_not_dev',))
         recent = voucher.last_reconcile_at and voucher.last_reconcile_at > at - MANUAL_RECONCILE_MIN_INTERVAL
-        if recent or voucher.reconcile_requested_at is not None:
+        pending = DevReconcileRequest.objects.filter(voucher=voucher, status=DevReconcileRequest.Status.PENDING)
+        if recent or voucher.reconcile_requested_at is not None or pending.exists():
             raise TooSoon('Ya hay una conciliación reciente o pendiente.', codes=('reconcile_too_soon',))
         voucher.reconcile_requested_at = at
         voucher.save(update_fields=['reconcile_requested_at', 'updated_at'])
@@ -399,13 +400,16 @@ def request_manual_reconcile(voucher_id, *, business, user, now: datetime | None
     return voucher
 
 
-def _finish_reconcile_request(req: DevReconcileRequest | None, *, at, attempt_id=None, codes=()):
+def _finish_reconcile_request(req: DevReconcileRequest | None, *, voucher_status: str, at, attempt_id=None,
+                              codes=()) -> None:
+    """Cierra el pedido manual. Se llama dentro de la transacción que libera
+    el comprobante (con su fila bloqueada): o se confirman las dos escrituras o
+    ninguna. Solo cierra un pedido todavía pendiente."""
     if req is None:
         return
-    status = V.objects.filter(pk=req.voucher_id).values_list('status', flat=True).first() or ''
     DevReconcileRequest.objects.filter(pk=req.pk, status=DevReconcileRequest.Status.PENDING).update(
         status=DevReconcileRequest.Status.COMPLETED if attempt_id else DevReconcileRequest.Status.NOT_RUN,
-        attempt_id=attempt_id, finished_at=at, result_codes=list(codes), voucher_status_after=status,
+        attempt_id=attempt_id, finished_at=at, result_codes=list(codes), voucher_status_after=voucher_status,
         updated_at=timezone.now(),
     )
 
@@ -513,7 +517,10 @@ def _reconcile_one(voucher_id, *, at: datetime, transport) -> bool:
             locked.next_reconcile_at = at + RECONCILE_BACKOFF[locked.auto_reconcile_count]
         fields.append('next_reconcile_at')
         locked.save(update_fields=list(dict.fromkeys(fields)))
-    _finish_reconcile_request(manual_req, at=at, attempt_id=attempt_id, codes=codes)
+        # Misma transacción que la liberación del comprobante: una caída antes
+        # del commit revierte las dos y el pedido sigue pendiente (se retoma).
+        _finish_reconcile_request(manual_req, voucher_status=locked.status, at=at, attempt_id=attempt_id,
+                                  codes=codes)
     return True
 
 

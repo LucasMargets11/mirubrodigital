@@ -8,6 +8,7 @@ import tempfile
 import threading
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 from django.conf import settings
 from django.db import connection
@@ -22,7 +23,7 @@ from apps.fiscal.dev_emission import dev_enqueue_sender
 from apps.fiscal.dev_webhook import DevTusFacturasWebhookView
 from apps.fiscal.models import DevEmissionAuthorization, DevEmissionRequest as R, DevReconcileRequest
 from apps.fiscal.models import ElectronicVoucher as V
-from apps.fiscal.models import FiscalPointOfSale, FiscalSettings, FiscalWebhookEvent
+from apps.fiscal.models import ElectronicVoucherAttempt, FiscalPointOfSale, FiscalSettings, FiscalWebhookEvent
 from apps.fiscal.preparation import prepare_invoice
 
 from .factories import FAKE_CREDENTIALS, OTHER_ISSUER_CUIT, TEST_KEY, make_business, make_customer, make_member
@@ -459,6 +460,66 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'unknown_status'))
         self.assertEqual(self.provider.consult_calls, consults)
 
+    # ---- B1: el pedido manual se cierra en la misma transacción que libera el comprobante
+
+    def manual_request_in_review(self):
+        voucher = self.voucher_in_review()
+        V.objects.filter(pk=voucher.pk).update(last_reconcile_at=timezone.now() - timedelta(minutes=2))
+        self.login(self.owner)
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 202)
+        return voucher, DevReconcileRequest.objects.get(voucher=voucher)
+
+    def test_crash_before_commit_rolls_back_request_close_and_voucher_release_together(self):
+        voucher, manual = self.manual_request_in_review()
+        before = V.objects.get(pk=voucher.pk)
+        with mock.patch.object(ops, '_finish_reconcile_request', side_effect=RuntimeError('caída antes del commit')):
+            with self.assertRaises(RuntimeError):
+                self.run_worker(timezone.now())
+        voucher.refresh_from_db()
+        manual.refresh_from_db()
+        # Ninguna de las dos escrituras quedó: el comprobante sigue con el pedido
+        # marcado y sin la última conciliación; el pedido, pendiente y sin intento.
+        self.assertEqual((voucher.reconcile_requested_at, voucher.last_reconcile_at),
+                         (before.reconcile_requested_at, before.last_reconcile_at))
+        self.assertEqual((manual.status, manual.attempt_id), (DevReconcileRequest.Status.PENDING, None))
+        # La toma se liberó: el próximo paso lo retoma y lo cierra una sola vez.
+        self.provider.consult_status = 'EMITIDO'
+        self.run_worker(timezone.now())
+        voucher.refresh_from_db()
+        manual.refresh_from_db()
+        self.assertEqual(manual.status, DevReconcileRequest.Status.COMPLETED)
+        self.assertEqual(manual.attempt.reconcile_request, manual)
+        self.assertEqual((voucher.status, voucher.reconcile_requested_at), (V.Status.ISSUED, None))
+        # Sin emisión nueva: un solo envío.
+        self.assertEqual((voucher.dispatch_count, self.provider.enqueue_calls), (1, 1))
+        self.assertEqual(R.objects.filter(voucher=voucher).count(), 1)
+
+    def test_after_manual_reconcile_a_new_request_follows_the_contract(self):
+        voucher, manual = self.manual_request_in_review()
+        self.run_worker(timezone.now())
+        manual.refresh_from_db()
+        self.assertEqual(manual.status, DevReconcileRequest.Status.COMPLETED)
+        self.assertIsNotNone(manual.attempt_id)
+        # Enseguida: 429 por el intervalo mínimo, nunca 500.
+        resp = self.call('post', f'/vouchers/{voucher.pk}/reconcile/')
+        self.assertEqual((resp.status_code, resp.json()['codes']), (429, ['reconcile_too_soon']))
+        # Pasado el intervalo: 202 y un pedido nuevo.
+        V.objects.filter(pk=voucher.pk).update(last_reconcile_at=timezone.now() - timedelta(minutes=2))
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 202)
+        self.assertEqual(DevReconcileRequest.objects.filter(voucher=voucher).count(), 2)
+        self.assertEqual(self.provider.enqueue_calls, 1)
+
+    def test_orphan_pending_request_answers_429_not_500(self):
+        voucher = self.voucher_in_review()
+        # Pedido pendiente sin marca en el comprobante (datos previos a la corrección).
+        DevReconcileRequest.objects.create(business=self.business, voucher=voucher, requested_by=self.owner,
+                                           requested_at=timezone.now(), voucher_status_before=voucher.status)
+        V.objects.filter(pk=voucher.pk).update(last_reconcile_at=timezone.now() - timedelta(minutes=2))
+        self.login(self.owner)
+        resp = self.call('post', f'/vouchers/{voucher.pk}/reconcile/')
+        self.assertEqual((resp.status_code, resp.json()['codes']), (429, ['reconcile_too_soon']))
+        self.assertEqual(DevReconcileRequest.objects.filter(voucher=voucher).count(), 1)
+
     # ---- demo local: sus credenciales solo viajan al proveedor falso
 
     REAL_URL = 'https://www.tusfacturas.app/app/api/v2'
@@ -852,6 +913,32 @@ class DevOperationsConcurrencyTests(ProviderMixin, TransactionTestCase):
         self.assertEqual(self.provider.consult_calls, 1)
         voucher.refresh_from_db()
         self.assertEqual(voucher.auto_reconcile_count, 1)
+
+
+    def test_concurrent_workers_execute_and_close_a_manual_request_once(self):
+        self.provider.consult_status = 'PROGRAMADO Y APROBADO. SE EMITE EL 13/12/2026'
+        voucher, auth, req = self.requested(self.business, self.owner)
+        t0 = timezone.now()
+        self.run_worker(t0)
+        voucher.refresh_from_db()
+        self.run_worker(voucher.next_reconcile_at)
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, V.Status.REVIEW)
+        at = timezone.now() + timedelta(minutes=2)
+        ops.request_manual_reconcile(voucher.pk, business=self.business, user=self.owner, now=at)
+        self.provider.consult_status = 'EMITIDO'
+        consults = self.provider.consult_calls
+        results, errors = self.in_parallel(lambda: ops.reconcile_due(now=at, transport=_https()),
+                                           lambda: ops.reconcile_due(now=at, transport=_https()))
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [0, 1])
+        self.assertEqual(self.provider.consult_calls, consults + 1)
+        [manual] = DevReconcileRequest.objects.filter(voucher=voucher)
+        self.assertEqual(manual.status, DevReconcileRequest.Status.COMPLETED)
+        linked = ElectronicVoucherAttempt.objects.filter(voucher=voucher, reconcile_request__isnull=False)
+        self.assertEqual(list(linked.values_list('pk', flat=True)), [manual.attempt_id])
+        voucher.refresh_from_db()
+        self.assertEqual((voucher.status, voucher.dispatch_count, self.provider.enqueue_calls), (V.Status.ISSUED, 1, 1))
 
 
 def _https():
