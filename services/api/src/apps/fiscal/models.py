@@ -401,6 +401,49 @@ class DevEmissionRequest(models.Model):
         ]
 
 
+class DevReconcileRequest(models.Model):
+    """Conciliación manual pedida por una persona (auditoría).
+
+    La pide el request web y la ejecuta el proceso aparte; queda vinculada con
+    el intento que generó (`attempt`) y el intento lleva como autor a quien la
+    pidió. Nunca reenvía: solo consulta por la referencia del comprobante.
+
+    - `pending`: pedida, sin ejecutar.
+    - `completed`: se consultó al proveedor; ver `attempt`.
+    - `not_run`: el proceso no consultó (códigos en `result_codes`).
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pendiente'
+        COMPLETED = 'completed', 'Consultada'
+        NOT_RUN = 'not_run', 'Sin consulta'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='+', on_delete=models.CASCADE)
+    voucher = models.ForeignKey(ElectronicVoucher, related_name='reconcile_requests', on_delete=models.PROTECT)
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='+', on_delete=models.PROTECT)
+    requested_at = models.DateTimeField()
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    voucher_status_before = models.CharField(max_length=16, blank=True, default='')
+    voucher_status_after = models.CharField(max_length=16, blank=True, default='')
+    attempt = models.OneToOneField(
+        ElectronicVoucherAttempt, related_name='reconcile_request', null=True, blank=True, on_delete=models.PROTECT,
+    )
+    finished_at = models.DateTimeField(null=True, blank=True)
+    result_codes = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-requested_at']
+        constraints = [
+            # Una sola conciliación manual pendiente por comprobante.
+            models.UniqueConstraint(
+                fields=['voucher'], condition=Q(status='pending'), name='fiscal_dev_reconcile_one_pending',
+            ),
+        ]
+
+
 class FiscalWebhookEvent(models.Model):
     """Webhook recibido, guardado antes de responder 200. Solo aviso: nunca
     cambia el estado de un comprobante (hay que conciliar)."""

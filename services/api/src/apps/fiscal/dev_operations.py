@@ -35,6 +35,7 @@ from .emission_gate import send_blockers
 from .models import (
     DevEmissionAuthorization,
     DevEmissionRequest,
+    DevReconcileRequest,
     ElectronicVoucher,
     ElectronicVoucherAttempt,
     FiscalSettings,
@@ -375,9 +376,10 @@ def _execute(req: DevEmissionRequest, sender_factory, *, at: datetime, timeout: 
 
 # ---------------------------------------------------------------- conciliación
 
-def request_manual_reconcile(voucher_id, *, business, now: datetime | None = None) -> ElectronicVoucher:
+def request_manual_reconcile(voucher_id, *, business, user, now: datetime | None = None) -> ElectronicVoucher:
     """Pide una conciliación (la hace el proceso aparte). Vale también agotada
-    la automática o en revisión; nunca reenvía."""
+    la automática o en revisión; nunca reenvía. Queda registrado quién la pidió
+    (`DevReconcileRequest`), y el intento que genere se vincula con el pedido."""
     at = _now(now)
     with transaction.atomic():
         voucher = V.objects.select_for_update().get(pk=voucher_id, business=business)
@@ -390,7 +392,22 @@ def request_manual_reconcile(voucher_id, *, business, now: datetime | None = Non
             raise TooSoon('Ya hay una conciliación reciente o pendiente.', codes=('reconcile_too_soon',))
         voucher.reconcile_requested_at = at
         voucher.save(update_fields=['reconcile_requested_at', 'updated_at'])
+        DevReconcileRequest.objects.create(
+            business_id=voucher.business_id, voucher=voucher, requested_by=user, requested_at=at,
+            voucher_status_before=voucher.status,
+        )
     return voucher
+
+
+def _finish_reconcile_request(req: DevReconcileRequest | None, *, at, attempt_id=None, codes=()):
+    if req is None:
+        return
+    status = V.objects.filter(pk=req.voucher_id).values_list('status', flat=True).first() or ''
+    DevReconcileRequest.objects.filter(pk=req.pk, status=DevReconcileRequest.Status.PENDING).update(
+        status=DevReconcileRequest.Status.COMPLETED if attempt_id else DevReconcileRequest.Status.NOT_RUN,
+        attempt_id=attempt_id, finished_at=at, result_codes=list(codes), voucher_status_after=status,
+        updated_at=timezone.now(),
+    )
 
 
 def note_webhook(voucher_id, *, now: datetime | None = None) -> bool:
@@ -449,16 +466,26 @@ def _reconcile_one(voucher_id, *, at: datetime, transport) -> bool:
             and voucher.next_reconcile_at is not None and voucher.next_reconcile_at <= at)
     if not (manual or auto):
         return False
+    # Conciliación manual: el pedido registrado (quién y cuándo). El intento
+    # lleva como autor a quien la pidió, aunque la ejecute este proceso.
+    manual_req = (DevReconcileRequest.objects.select_related('requested_by')
+                  .filter(voucher_id=voucher.pk, status=DevReconcileRequest.Status.PENDING).first()
+                  if manual else None)
+    attempt_id, codes = None, ()
     try:
-        emission.reconcile(voucher.pk, business=voucher.business, transport=transport)
+        result = emission.reconcile(voucher.pk, business=voucher.business, transport=transport,
+                                    user=manual_req.requested_by if manual_req else None)
+        attempt_id = result.attempt_id
     except emission.EmissionError as exc:
         if demo_guard.CODE in exc.codes:
             # Demo sin su proveedor falso: error explícito y sin tocar el
             # estado (no consume el cupo de consultas ni pasa a revisión).
             logger.error('fiscal reconcile %s refused: %s', voucher.pk, demo_guard.CODE)
             return False
-        logger.warning('fiscal reconcile %s not run: %s', voucher.pk, ','.join(exc.codes) or exc.code)
+        codes = tuple(exc.codes) or (exc.code,)
+        logger.warning('fiscal reconcile %s not run: %s', voucher.pk, ','.join(codes))
     except Exception:  # noqa: BLE001
+        codes = ('reconcile_failed',)
         logger.exception('fiscal reconcile %s failed', voucher.pk)
     # La consulta pudo tardar: la próxima espera se cuenta desde que terminó.
     at = _later(at)
@@ -486,6 +513,7 @@ def _reconcile_one(voucher_id, *, at: datetime, transport) -> bool:
             locked.next_reconcile_at = at + RECONCILE_BACKOFF[locked.auto_reconcile_count]
         fields.append('next_reconcile_at')
         locked.save(update_fields=list(dict.fromkeys(fields)))
+    _finish_reconcile_request(manual_req, at=at, attempt_id=attempt_id, codes=codes)
     return True
 
 
@@ -538,7 +566,13 @@ def voucher_history(voucher: ElectronicVoucher) -> dict:
         # La pantalla la retoma tras recargar en vez de ofrecer otra emisión.
         'active_emission_request': str(active.pk) if active else None,
         'emission_requests': [emission_request_summary(r) for r in requests],
-        'attempts': [attempt_summary(a) for a in voucher.attempts.order_by('created_at')],
+        'attempts': [attempt_summary(a) for a in
+                     voucher.attempts.select_related('created_by', 'reconcile_request').order_by('created_at')],
+        # Conciliaciones manuales: quién las pidió y qué intento generaron.
+        'reconcile_requests': [
+            reconcile_request_summary(r)
+            for r in voucher.reconcile_requests.select_related('requested_by').order_by('requested_at')
+        ],
         'webhook_events': [
             {
                 'event': e.event, 'resource': e.resource, 'attempt_number': e.attempt_number,
@@ -547,6 +581,21 @@ def voucher_history(voucher: ElectronicVoucher) -> dict:
             }
             for e in voucher.webhook_events.order_by('received_at')
         ],
+    }
+
+
+def reconcile_request_summary(req: DevReconcileRequest) -> dict:
+    return {
+        'id': str(req.pk),
+        'status': req.status,
+        'status_label': req.get_status_display(),
+        'requested_by': _user_label(req.requested_by),
+        'requested_at': _iso(req.requested_at),
+        'voucher_status_before': req.voucher_status_before,
+        'voucher_status_after': req.voucher_status_after,
+        'attempt': str(req.attempt_id) if req.attempt_id else None,
+        'finished_at': _iso(req.finished_at),
+        'result_codes': list(req.result_codes or []),
     }
 
 
@@ -622,6 +671,10 @@ def attempt_summary(attempt: ElectronicVoucherAttempt) -> dict:
         'duration_ms': attempt.duration_ms,
         'error_detail': attempt.error_detail,
         'created_at': _iso(attempt.created_at),
+        # Autor: quien pidió la operación (en conciliaciones manuales, quien la
+        # solicitó aunque la ejecute el proceso aparte). Vacío si fue automática.
+        'requested_by': _user_label(attempt.created_by) if attempt.created_by_id else '',
+        'reconcile_request': _reconcile_request_id(attempt),
     }
     if attempt.operation == A.Operation.ENQUEUE:
         summary = {k: _short(body.get(k)) for k in ENQUEUE_SUMMARY_KEYS if k in body}
@@ -647,6 +700,13 @@ def _short(value, limit: int = 300) -> str:
 
 def _iso(value) -> str | None:
     return value.isoformat() if value else None
+
+
+def _reconcile_request_id(attempt) -> str | None:
+    try:
+        return str(attempt.reconcile_request.pk)
+    except DevReconcileRequest.DoesNotExist:
+        return None
 
 
 def _user_label(user) -> str:

@@ -286,7 +286,11 @@ def dispatch(voucher_id, *, business, sender: Sender, authorization_id=None, use
         )
         if locked.status == V.Status.SENDING and locked.dispatch_count == dispatch_number:
             locked.status = new_status
-            locked.save(update_fields=['status', 'updated_at'])
+            update = ['status', 'updated_at']
+            if new_status == V.Status.REVIEW:
+                locked.review_reason = detail[:64]
+                update.append('review_reason')
+            locked.save(update_fields=update)
     return DispatchResult(str(locked.pk), locked.status, str(attempt.pk))
 
 
@@ -359,6 +363,13 @@ def reconcile(voucher_id, *, business, transport, user=None, now: datetime | Non
         if now is not None:
             A.objects.filter(pk=attempt.pk).update(created_at=at)
         if new_status and locked.status in RECONCILABLE and new_status != locked.status:
+            fields = dict(fields)
+            # El motivo queda en el comprobante al pasar a revisión (y en el
+            # intento siempre); al salir de revisión se limpia.
+            if new_status == V.Status.REVIEW:
+                fields['review_reason'] = detail[:64]
+            elif locked.status == V.Status.REVIEW:
+                fields['review_reason'] = ''
             locked.status = new_status
             for name, value in fields.items():
                 setattr(locked, name, value)

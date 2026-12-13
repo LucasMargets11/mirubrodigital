@@ -111,6 +111,10 @@ export type AttemptSummary = {
     duration_ms: number | null;
     error_detail: string;
     created_at: string | null;
+    /** Quien pidió la operación (vacío en conciliaciones automáticas). */
+    requested_by?: string;
+    /** Conciliación manual que generó este intento, si hubo. */
+    reconcile_request?: string | null;
     provider?: {
         errors?: string[];
         reference_echoed?: boolean;
@@ -145,7 +149,21 @@ export type VoucherHistory = {
     active_emission_request: string | null;
     emission_requests: EmissionRequestSummary[];
     attempts: AttemptSummary[];
+    reconcile_requests?: ReconcileRequestSummary[];
     webhook_events: WebhookEventSummary[];
+};
+
+export type ReconcileRequestSummary = {
+    id: string;
+    status: 'pending' | 'completed' | 'not_run' | string;
+    status_label: string;
+    requested_by: string;
+    requested_at: string | null;
+    voucher_status_before: string;
+    voucher_status_after: string;
+    attempt: string | null;
+    finished_at: string | null;
+    result_codes: string[];
 };
 
 export type EnqueueRequestPreview = {

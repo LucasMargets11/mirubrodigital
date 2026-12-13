@@ -20,7 +20,7 @@ from apps.fiscal import dev_operations as ops
 from apps.fiscal import emission
 from apps.fiscal.dev_emission import dev_enqueue_sender
 from apps.fiscal.dev_webhook import DevTusFacturasWebhookView
-from apps.fiscal.models import DevEmissionAuthorization, DevEmissionRequest as R
+from apps.fiscal.models import DevEmissionAuthorization, DevEmissionRequest as R, DevReconcileRequest
 from apps.fiscal.models import ElectronicVoucher as V
 from apps.fiscal.models import FiscalPointOfSale, FiscalSettings, FiscalWebhookEvent
 from apps.fiscal.preparation import prepare_invoice
@@ -366,6 +366,98 @@ class DevOperationsApiTests(ProviderMixin, TestCase):
         self.assertEqual(self.provider.enqueue_calls, 0)
         auth.refresh_from_db()
         self.assertIsNone(auth.consumed_at)
+
+    # ---- motivo de revisión y auditoría de la conciliación manual
+
+    # Estado real observado en API DEV (2026-12-13), sin documentar: sigue en revisión.
+    UNDOCUMENTED_STATUS = 'PROGRAMADO Y APROBADO. SE EMITE EL 13/12/2026'
+
+    def voucher_in_review(self):
+        """Envío único → en cola → conciliación automática con un estado
+        desconocido → revisión."""
+        self.provider.consult_status = self.UNDOCUMENTED_STATUS
+        voucher, auth, req = self.requested(self.business, self.owner)
+        t0 = timezone.now()
+        self.run_worker(t0)
+        voucher.refresh_from_db()
+        self.assertEqual(voucher.status, V.Status.QUEUED)
+        self.run_worker(voucher.next_reconcile_at)
+        voucher.refresh_from_db()
+        return voucher
+
+    def test_unknown_provider_status_goes_to_review_and_keeps_the_reason(self):
+        voucher = self.voucher_in_review()
+        self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'unknown_status'))
+        self.assertEqual((voucher.dispatch_count, self.provider.enqueue_calls, self.provider.consult_calls), (1, 1, 1))
+        self.login(self.owner)
+        history = self.call('get', f'/vouchers/{voucher.pk}/').json()
+        self.assertEqual(history['voucher']['review_reason'], 'unknown_status')
+        self.assertEqual([a['error_detail'] for a in history['attempts']], ['', 'unknown_status'])
+        # El envío lleva como autor a quien pidió la emisión; la conciliación
+        # automática no tiene autor.
+        self.assertEqual([bool(a['requested_by']) for a in history['attempts']], [True, False])
+        self.assertEqual(history['reconcile_requests'], [])
+
+    def test_enqueue_without_reference_echo_goes_to_review_and_keeps_the_reason(self):
+        self.provider.enqueue_mode = 'no_echo'
+        voucher, auth, req = self.requested(self.business, self.owner)
+        self.run_worker()
+        voucher.refresh_from_db()
+        self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'reference_not_echoed'))
+        self.assertEqual(self.provider.enqueue_calls, 1)
+
+    def test_manual_reconcile_records_requester_and_links_its_attempt(self):
+        voucher = self.voucher_in_review()
+        admin = make_member(self.business, 'admin')
+        self.provider.consult_status = 'EMITIDO'
+        V.objects.filter(pk=voucher.pk).update(last_reconcile_at=timezone.now() - timedelta(minutes=2))
+        self.login(admin)
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 202)
+        manual = DevReconcileRequest.objects.get(voucher=voucher)
+        self.assertEqual((manual.status, manual.requested_by, manual.voucher_status_before),
+                         (DevReconcileRequest.Status.PENDING, admin, V.Status.REVIEW))
+        # Un segundo pedido mientras hay uno pendiente: 429, sin otro registro.
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 429)
+        self.assertEqual(DevReconcileRequest.objects.filter(voucher=voucher).count(), 1)
+
+        self.run_worker(timezone.now())  # lo ejecuta el proceso aparte, no la persona
+        manual.refresh_from_db()
+        voucher.refresh_from_db()
+        self.assertEqual(manual.status, DevReconcileRequest.Status.COMPLETED)
+        self.assertIsNotNone(manual.attempt_id)
+        self.assertEqual(manual.attempt.created_by, admin)
+        self.assertEqual(manual.attempt.operation, 'conciliar')
+        self.assertEqual(manual.voucher_status_after, V.Status.ISSUED)
+        self.assertEqual((voucher.status, voucher.review_reason, voucher.fiscal_validity),
+                         (V.Status.ISSUED, '', V.FiscalValidity.SIMULATED))
+        # Sin reenvío: un solo envío; las consultas, la automática y la manual.
+        self.assertEqual((voucher.dispatch_count, self.provider.enqueue_calls, self.provider.consult_calls), (1, 1, 2))
+
+        history = self.call('get', f'/vouchers/{voucher.pk}/').json()
+        [row] = history['reconcile_requests']
+        self.assertEqual((row['status'], row['attempt'], row['voucher_status_before'], row['voucher_status_after']),
+                         ('completed', str(manual.attempt_id), 'review', 'issued'))
+        self.assertTrue(row['requested_by'])
+        linked = [a for a in history['attempts'] if a['reconcile_request']]
+        self.assertEqual([(a['id'], a['reconcile_request'], a['requested_by']) for a in linked],
+                         [(str(manual.attempt_id), row['id'], row['requested_by'])])
+        self.assertEqual(len(history['attempts']), 3)  # envío + automática + manual, todos conservados
+
+    def test_manual_reconcile_not_run_keeps_its_trace_without_attempt(self):
+        voucher = self.voucher_in_review()
+        V.objects.filter(pk=voucher.pk).update(last_reconcile_at=timezone.now() - timedelta(minutes=2))
+        self.login(self.owner)
+        self.assertEqual(self.call('post', f'/vouchers/{voucher.pk}/reconcile/').status_code, 202)
+        FiscalSettings.objects.filter(business=self.business).update(environment='prod')
+        consults = self.provider.consult_calls
+        self.run_worker(timezone.now())
+        manual = DevReconcileRequest.objects.get(voucher=voucher)
+        voucher.refresh_from_db()
+        self.assertEqual((manual.status, manual.attempt_id, manual.result_codes),
+                         (DevReconcileRequest.Status.NOT_RUN, None, ['environment_mismatch']))
+        self.assertEqual(manual.requested_by, self.owner)
+        self.assertEqual((voucher.status, voucher.review_reason), (V.Status.REVIEW, 'unknown_status'))
+        self.assertEqual(self.provider.consult_calls, consults)
 
     # ---- demo local: sus credenciales solo viajan al proveedor falso
 

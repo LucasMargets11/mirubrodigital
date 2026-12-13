@@ -62,9 +62,24 @@ Detalle: `docs/gestion-comercial/fiscal/REVISION_RAMA_FISCAL.md`.
 - Protección de la demo (`apps/fiscal/demo_guard.py`) en envío, conciliación y transporte.
 - Hook de seguimiento y panel sin `setState` dentro de efectos (0 advertencias de ESLint).
 
+## Correcciones tras la prueba contra API DEV (2026-12-13)
+
+- **Motivo de revisión en el comprobante:** al pasar a `review` (por el envío o por una
+  conciliación) se guarda `review_reason` (p. ej. `unknown_status`, `reference_not_echoed`); antes
+  quedaba vacío y el motivo solo estaba en el intento. Al salir de revisión se limpia.
+- **Auditoría de la conciliación manual** (`DevReconcileRequest`, migración `fiscal.0007`): cada
+  pedido registra quién lo hizo, cuándo y el estado previo. Cuando el proceso aparte lo ejecuta, el
+  pedido queda vinculado con su intento (uno a uno), el intento lleva como autor a quien lo pidió y
+  se anota el estado posterior. Si no se llegó a consultar, queda `not_run` con sus códigos y sin
+  intento. Visible en el historial (`reconcile_requests`, `requested_by` y `reconcile_request` por
+  intento) y en la línea de tiempo de la pantalla.
+- **Sin cambios en el evaluador:** el estado «PROGRAMADO Y APROBADO. SE EMITE EL dd/mm/aaaa» que
+  devolvió API DEV no figura en la documentación oficial; sigue yendo a revisión como cualquier
+  estado desconocido hasta que el proveedor lo confirme.
+
 ## Migraciones
 
-Solo `fiscal` 0001–0006, sin migraciones de datos. Dependencias externas: `business.0028/0029`,
+Solo `fiscal` 0001–0007, sin migraciones de datos. Dependencias externas: `business.0028/0029`,
 `catalog.0004`, `sales.0010`, `accounts.0037`.
 
 Verificado en una base PostgreSQL 16 vacía y descartable:
@@ -72,18 +87,22 @@ Verificado en una base PostgreSQL 16 vacía y descartable:
 - `fiscal` se revierte a cero y se vuelve a aplicar sin errores;
 - `makemigrations --check` no detecta cambios.
 
+(La verificación en base vacía corresponde a 0001–0006; `0007` solo crea una tabla y se aplicó en
+la base de pruebas y en la base de la prueba DEV.)
+
 Un conteo previo de «292» contaba líneas `Applying … OK` del log: `business.0012` imprime un
 mensaje en medio de su línea y su `OK` quedó en la línea siguiente.
 
 ## Pruebas
 
-- Backend `apps.fiscal`: **179 OK**.
+- Backend `apps.fiscal`: **183 OK** (incluye 4 pruebas nuevas de motivo de revisión y auditoría de
+  conciliación manual, una con el estado real no documentado).
 - `apps.accounts` + `apps.leads`: 2391 pruebas, **43 fallas preexistentes**. Son las mismas 43,
   comparadas una por una, que en `origin/develop` (`11bbcfe`) sin cambios. Motivos ajenos a fiscal:
   límite de 2 usuarios del plan, falta de suscripción activa, `FieldError 'membership'`, 403 en
   `test_employees`. Ninguna falla nueva. Esta corrida es del incremento 3; desde entonces la rama
   no cambió `accounts`, `leads`, `sales` ni `orders`.
-- Web (`vitest` en `features/fiscal` y `gestion/ventas`): 74 OK. `tsc --noEmit`: 0 errores.
+- Web (`vitest` en `features/fiscal` y `gestion/ventas`): 77 OK. `tsc --noEmit`: 0 errores.
   ESLint en los archivos nuevos: 0.
 - Recorrido en navegador con el proveedor falso: éxito, rechazo, timeout, doble clic, recarga
   durante el envío, pendiente > 1 min, permisos, aislamiento entre negocios.

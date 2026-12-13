@@ -303,7 +303,7 @@ class VoucherReconcileView(DevOnlyMixin, APIView):
     def post(self, request, voucher_id):
         voucher = _voucher(request, voucher_id)
         try:
-            voucher = ops.request_manual_reconcile(voucher.pk, business=request.business)
+            voucher = ops.request_manual_reconcile(voucher.pk, business=request.business, user=request.user)
         except EmissionError as exc:
             return _operation_error(exc)
         return Response(ops.reconciliation_summary(voucher), status=status.HTTP_202_ACCEPTED)

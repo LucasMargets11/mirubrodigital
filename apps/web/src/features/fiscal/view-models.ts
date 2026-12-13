@@ -212,9 +212,24 @@ export function buildTimeline(history: VoucherHistory): TimelineEntry[] {
             at: a.created_at,
             kind: a.operation === 'conciliar' ? 'reconcile' : 'attempt',
             title: `${OPERATION_LABELS[a.operation] ?? a.operation}: ${OUTCOME_LABELS[a.outcome] ?? a.outcome}`,
-            detail: `${http}${a.duration_ms != null ? ` · ${a.duration_ms} ms` : ''}${errors}`,
+            detail: `${http}${a.duration_ms != null ? ` · ${a.duration_ms} ms` : ''}${errors}${a.error_detail ? ` · ${a.error_detail}` : ''}${a.reconcile_request && a.requested_by ? ` · pedida por ${a.requested_by}` : ''}`,
             tone,
         });
+    }
+    for (const m of history.reconcile_requests ?? []) {
+        if (m.requested_at) {
+            entries.push({ id: `m-${m.id}`, at: m.requested_at, kind: 'reconcile', title: 'Conciliación manual pedida', detail: m.requested_by || undefined });
+        }
+        if (m.finished_at && m.status === 'not_run') {
+            entries.push({
+                id: `mf-${m.id}`,
+                at: m.finished_at,
+                kind: 'reconcile',
+                title: 'Conciliación manual sin consulta',
+                detail: m.result_codes.join(', ') || undefined,
+                tone: 'warn',
+            });
+        }
     }
     for (const w of history.webhook_events) {
         if (!w.received_at) continue;
