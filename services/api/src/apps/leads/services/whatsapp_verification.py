@@ -82,6 +82,7 @@ class _Snapshot:
     waba_id: str
     phone_number_id: str
     source: str | None
+    onboarding_mode: str | None = None  # PROD-14: se conserva en la evidencia nueva
 
 
 @dataclass(frozen=True)
@@ -95,8 +96,10 @@ class WhatsAppChannelOperation:
 
 # ── Preparación ──────────────────────────────────────────────────────────────
 
-def _prepare(business: Business, channel_id, actor, *, require_enabled_instance: bool) -> tuple[_Snapshot, str]:
-    wl._require_superadmin(actor)
+def _prepare(business: Business, channel_id, actor, *, require_enabled_instance: bool,
+             source: str = wl.SOURCE_ASSISTED) -> tuple[_Snapshot, str]:
+    # PROD-14: con Embedded Signup actúa owner/admin del comercio (misma regla que la vinculación).
+    wl.require_link_actor(actor, business, source)
     business = wl._eligible_business(business)
     channel = (
         AgentChannel.objects.select_related('whatsapp_authorization', 'agent_instance')
@@ -115,11 +118,12 @@ def _prepare(business: Business, channel_id, actor, *, require_enabled_instance:
         raise _fail('agent_instance_disabled', 'La instancia del agente del canal está deshabilitada.')
     previous = channel.meta_verification if isinstance(channel.meta_verification, dict) else {}
     source = previous.get('source') if previous.get('source') in wl.LINK_SOURCES else None
+    onboarding_mode = previous.get('onboarding_mode') if previous.get('onboarding_mode') in wl.ONBOARDING_MODES else None
     authorization = channel.whatsapp_authorization
     return _Snapshot(
         business=business, channel_id=channel.pk, authorization_id=authorization.pk,
         authorization_updated_at=authorization.updated_at, waba_id=channel.waba_id,
-        phone_number_id=channel.phone_number_id, source=source,
+        phone_number_id=channel.phone_number_id, source=source, onboarding_mode=onboarding_mode,
     ), credential.access_token
 
 
@@ -167,6 +171,7 @@ def _record_verified(snapshot: _Snapshot, verification: WhatsAppResourceVerifica
         evidence = wl._evidence(
             verification, phone_number_id=channel.phone_number_id, authorization=authorization,
             source=snapshot.source, operation=operation, subscription=subscription,
+            onboarding_mode=snapshot.onboarding_mode,
         )
         channel.meta_verification = evidence
         channel.save(update_fields=['meta_verification'])
@@ -263,9 +268,13 @@ def _require_waba_isolation(snapshot: _Snapshot, client: MetaGraphClient, token:
         raise _fail('waba_shared_with_other_client', 'La WABA alcanza canales que no son de este cliente.')
 
 
-def subscribe_whatsapp_webhook(*, business: Business, channel_id, actor, session=None) -> WhatsAppChannelOperation:
-    """Suscribe la app central a la WABA del canal (sin override), confirmando por lectura."""
-    snapshot, token = _prepare(business, channel_id, actor, require_enabled_instance=True)
+def subscribe_whatsapp_webhook(*, business: Business, channel_id, actor, session=None,
+                               source: str = wl.SOURCE_ASSISTED) -> WhatsAppChannelOperation:
+    """Suscribe la app central a la WABA del canal (sin override), confirmando por lectura.
+
+    `source=embedded_signup` (PROD-14): la invoca el orquestador de Embedded
+    Signup con el owner/admin del comercio como actor."""
+    snapshot, token = _prepare(business, channel_id, actor, require_enabled_instance=True, source=source)
     verification = _verify(snapshot, token, actor=actor, operation=OPERATION_SUBSCRIBE, session=session)
     observed = verification.subscription
     if observed.app_subscribed:
@@ -402,9 +411,10 @@ def rotate_verified_whatsapp_authorization(
         for channel in current:
             previous = channel.meta_verification if isinstance(channel.meta_verification, dict) else {}
             source = previous.get('source') if previous.get('source') in wl.LINK_SOURCES else None
+            mode = previous.get('onboarding_mode') if previous.get('onboarding_mode') in wl.ONBOARDING_MODES else None
             channel.meta_verification = wl._evidence(
                 verifications[channel.pk], phone_number_id=channel.phone_number_id, authorization=rotated,
-                source=source, operation=OPERATION_ROTATE,
+                source=source, operation=OPERATION_ROTATE, onboarding_mode=mode,
             )
             channel.save(update_fields=['meta_verification'])
             channel.whatsapp_authorization = rotated

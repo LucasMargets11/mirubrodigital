@@ -29,6 +29,22 @@ solo refresca la evidencia y no la exige.
 
 La verificación prueba que el token es de nuestra app y cubre la WABA y el
 número; NO prueba la propiedad legal de esos recursos por parte del comercio.
+
+PROD-14 (Embedded Signup):
+- Actor según el origen (`require_link_actor`): `assisted` sigue exigiendo
+  superadmin; `embedded_signup` exige owner/admin activo del propio comercio con
+  `manage_agent_channels`. En ese caso la autorización y la asociación se crean
+  con los helpers internos (sin el control de personal de plataforma).
+- Aislamiento por WABA bajo lock consultivo de la WABA y dentro de la
+  transacción (ambos orígenes toman el mismo lock, así que no hay carrera):
+  - `embedded_signup` (estricto): ningún canal activo de otro comercio sobre la
+    WABA (por `waba_id` o por un número de la WABA) y ninguna reserva de un alta
+    en curso de otro comercio.
+  - `assisted`: se mantiene la semántica previa (una WABA de plataforma puede
+    servir a varios comercios); solo se rechaza si la WABA o sus números están
+    reservados por un alta en curso de otro comercio o ya vinculados por
+    Embedded Signup a otro comercio.
+  No hay constraint de base de datos: rompería la WABA de plataforma compartida.
 """
 from __future__ import annotations
 
@@ -57,6 +73,10 @@ logger = logging.getLogger('apps.leads.receiver')
 SOURCE_ASSISTED = 'assisted'
 SOURCE_EMBEDDED_SIGNUP = 'embedded_signup'
 LINK_SOURCES = frozenset({SOURCE_ASSISTED, SOURCE_EMBEDDED_SIGNUP})
+# PROD-14: modo de alta leído de Meta (Embedded Signup).
+ONBOARDING_CLOUD_API = 'cloud_api'
+ONBOARDING_COEXISTENCE = 'coexistence'
+ONBOARDING_MODES = frozenset({ONBOARDING_CLOUD_API, ONBOARDING_COEXISTENCE})
 REASON_MAX_LENGTH = 255
 
 # PROD-10C1: el agente opera solo números de Cloud API. Ausente, desconocido
@@ -88,6 +108,41 @@ def _require_superadmin(actor) -> None:
     wa._require_admin(actor)
     if actor.account_profile.internal_role != 'superadmin':
         raise _fail('actor_not_authorized', 'Solo superadmin puede vincular WhatsApp.')
+
+
+BUSINESS_LINK_ROLES = frozenset({'owner', 'admin'})
+BUSINESS_LINK_PERMISSION = 'manage_agent_channels'
+
+
+def require_business_link_actor(actor, business) -> None:
+    """PROD-14: owner/admin con membership ACTIVA en el propio comercio y el
+    permiso efectivo `manage_agent_channels` (no asignable por persona). Se
+    revalida en el servicio aunque la vista ya lo exija."""
+    from apps.accounts.models import Membership
+    from apps.accounts.service_permissions import membership_effective_permissions, membership_is_usable
+
+    business_id = getattr(business, 'pk', None)
+    if actor is None or not getattr(actor, 'is_active', False) or business_id is None:
+        raise _fail('actor_not_authorized', 'Solo owner o admin del comercio puede conectar WhatsApp.')
+    membership = (
+        Membership.objects.select_related('business')
+        .filter(user=actor, business_id=business_id, status=Membership.Status.ACTIVE, role__in=BUSINESS_LINK_ROLES)
+        .first()
+    )
+    if membership is None or not membership_is_usable(membership, user=actor, business=membership.business):
+        raise _fail('actor_not_authorized', 'Solo owner o admin del comercio puede conectar WhatsApp.')
+    if not membership_effective_permissions(membership, user=actor, business=membership.business).get(
+        BUSINESS_LINK_PERMISSION, False,
+    ):
+        raise _fail('actor_not_authorized', 'Solo owner o admin del comercio puede conectar WhatsApp.')
+
+
+def require_link_actor(actor, business, source: str) -> None:
+    """Regla única de actor de las operaciones de canal según el origen."""
+    if source == SOURCE_EMBEDDED_SIGNUP:
+        require_business_link_actor(actor, business)
+        return
+    _require_superadmin(actor)
 
 
 def _clean_reason(reason) -> str:
@@ -174,6 +229,19 @@ def _effective_expiry(verification: WhatsAppResourceVerification) -> dt.datetime
     return min(dates) if dates else None
 
 
+# ── Aislamiento por WABA (PROD-14) ───────────────────────────────────────────
+
+# Definidos en `whatsapp_authorizations` (los usa también `_associate_channel`).
+WABA_SHARED = wa.WABA_SHARED
+SIGNUP_IN_PROGRESS = wa.SIGNUP_IN_PROGRESS
+lock_waba = wa.lock_waba
+require_waba_isolation = wa.require_waba_isolation
+
+
+def _integrity_failure(exc: IntegrityError):
+    return _fail('phone_number_unavailable', 'El número ya está vinculado y no puede vincularse acá.')
+
+
 # ── Evidencia ────────────────────────────────────────────────────────────────
 
 def _iso(value: dt.datetime | None) -> str | None:
@@ -182,7 +250,7 @@ def _iso(value: dt.datetime | None) -> str | None:
 
 def _evidence(verification: WhatsAppResourceVerification, *, phone_number_id: str,
               authorization: WhatsAppAuthorization, source: str | None, operation: str = 'link',
-              subscription=None) -> dict:
+              subscription=None, onboarding_mode: str | None = None) -> dict:
     """`subscription` (10C2): la confirmación leída después de suscribir, si la hubo."""
     phone, token = verification.phone_number, verification.token
     subscription = subscription or verification.subscription
@@ -213,6 +281,8 @@ def _evidence(verification: WhatsAppResourceVerification, *, phone_number_id: st
             'data_access_expires_at': _iso(token.data_access_expires_at),
         },
         'legal_ownership_verified': False,
+        # PROD-14: solo Embedded Signup lo informa (modo leído de Meta, nunca del navegador).
+        **({'onboarding_mode': onboarding_mode} if onboarding_mode else {}),
     }
 
 
@@ -273,7 +343,7 @@ def _require_cloud_api(verification: WhatsAppResourceVerification) -> None:
 
 def link_whatsapp_channel(
     *, business: Business, waba_id: str, phone_number_id: str, token: str, actor, reason: str, source: str,
-    session=None,
+    session=None, onboarding_mode: str | None = None,
 ) -> WhatsAppChannelLink:
     """Vincula WABA + número verificados en Meta a `business`. Ver docstring del módulo.
 
@@ -281,10 +351,18 @@ def link_whatsapp_channel(
     `MetaGraphError` (verificación, ya normalizado; `transient` indica si
     conviene reintentar). Nunca escribe ante una verificación inválida.
     `session` es solo para tests (sesión HTTP simulada).
+
+    PROD-14: `onboarding_mode` solo lo informa Embedded Signup; con ese origen
+    la verificación exige alcance explícito sobre la WABA (`target_ids`).
     """
-    _require_superadmin(actor)
-    if source not in LINK_SOURCES:
-        raise _fail('invalid_source', 'Origen inválido: assisted o embedded_signup.')
+    if source == SOURCE_EMBEDDED_SIGNUP:
+        require_business_link_actor(actor, business)
+    else:
+        _require_superadmin(actor)
+        if source not in LINK_SOURCES:
+            raise _fail('invalid_source', 'Origen inválido: assisted o embedded_signup.')
+        if onboarding_mode is not None:
+            raise _fail('invalid_source', 'La vía asistida no admite estos parámetros.')
     reason = _clean_reason(reason)
     wa._validate_token(token)
     business = _eligible_business(business)
@@ -299,6 +377,7 @@ def link_whatsapp_channel(
 
     verification = verify_whatsapp_resources(
         token=token, waba_id=waba_id, phone_number_id=phone_number_id, session=session,
+        require_explicit_scope=source == SOURCE_EMBEDDED_SIGNUP,
     )
     _require_cloud_api(verification)
     waba_id = verification.waba_id
@@ -322,6 +401,12 @@ def link_whatsapp_channel(
             # espera a esta alta o ya se ve acá (ver agent_instance_scope).
             instance = scope.lock_instance_for_channel(instance.pk)
             _require_serves(instance, business)
+            # PROD-14: Business → config → instancia → WABA → autorización → canal.
+            lock_waba(waba_id)
+            require_waba_isolation(
+                business, waba_id, {phone_number_id, *verification.waba_phone_number_ids},
+                strict=source == SOURCE_EMBEDDED_SIGNUP,
+            )
             now = timezone.now()
             if expires_at is not None and expires_at <= now:
                 raise _fail('whatsapp_authorization_expired', 'La autorización venció durante la vinculación.')
@@ -342,10 +427,11 @@ def link_whatsapp_channel(
             authorization = channel.whatsapp_authorization
             created_authorization = authorization is None
             if created_authorization:
-                authorization = wa.create_whatsapp_authorization(
-                    token=token, actor=actor, owner_business=business, expires_at=expires_at,
-                )
-                channel = wa.associate_channel(
+                # Embedded Signup: el actor ya se autorizó arriba según el origen.
+                create = wa.create_whatsapp_authorization if source == SOURCE_ASSISTED else wa._create_authorization
+                associate = wa.associate_channel if source == SOURCE_ASSISTED else wa._associate_channel
+                authorization = create(token=token, actor=actor, owner_business=business, expires_at=expires_at)
+                channel = associate(
                     channel_id=channel.pk, authorization_id=authorization.pk, waba_id=waba_id, actor=actor,
                 )
             elif not _same_token(authorization, token):
@@ -356,6 +442,7 @@ def link_whatsapp_channel(
 
             evidence = _evidence(
                 verification, phone_number_id=phone_number_id, authorization=authorization, source=source,
+                onboarding_mode=onboarding_mode,
             )
             channel.meta_verification = evidence
             channel.save(update_fields=['meta_verification'])
@@ -381,10 +468,10 @@ def link_whatsapp_channel(
                     'legal_ownership_verified': False,
                 },
             )
-    except IntegrityError:
+    except IntegrityError as exc:
         # Carrera con otro alta del mismo número (constraint de pnid activo
         # único): todo se revirtió; no se revela con quién.
-        raise _fail('phone_number_unavailable', 'El número ya está vinculado y no puede vincularse acá.') from None
+        raise _integrity_failure(exc) from None
 
     logger.info(
         'whatsapp_link ok business_id=%s channel_id=%s outcome=%s source=%s',

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 
 from apps.accounts.platform_audit import record_platform_action
 from apps.business.models import Business, BusinessBillingProfile, BusinessBranding
@@ -244,6 +245,25 @@ def create_receptionist_config(business: Business, data, *, actor, source: str) 
     return config
 
 
+def _require_no_coexistence_channel(business: Business) -> None:
+    """PROD-14: un número en coexistencia también lo usa el comercio desde la app
+    WhatsApp Business; hasta que el agente procese los ecos de esos mensajes
+    (`smb_message_echoes`) la atención automática podría responder en paralelo
+    al humano. Se exige bajo el lock de la config (el mismo que toma la
+    vinculación), así que una vinculación concurrente espera o ya se ve acá."""
+    from ..models import AgentChannel
+
+    # La evidencia del canal se escribe en la misma transacción que lo crea.
+    if AgentChannel.objects.filter(business_id=business.pk, is_active=True).filter(
+        Q(meta_verification__onboarding_mode='coexistence') | Q(embedded_signups__onboarding_mode='coexistence'),
+    ).exists():
+        raise ReceptionistConfigError(
+            409, 'coexistence_autoreply_not_supported',
+            'El comercio tiene un número compartido con la app WhatsApp Business: la atención automática '
+            'todavía no está disponible para ese caso.',
+        )
+
+
 def update_receptionist_config(business: Business, data, *, actor, source: str) -> ReceptionistConfig:
     """Edición parcial con `expected_version`; 409 si la versión es obsoleta.
 
@@ -269,6 +289,8 @@ def update_receptionist_config(business: Business, data, *, actor, source: str) 
         attention = None
         if ATTENTION_FIELD in changed:
             attention = 'enabled' if config.automatic_attention_enabled else 'paused'
+            if config.automatic_attention_enabled:
+                _require_no_coexistence_channel(business)
         elif (
             ATTENTION_FIELD not in changes and config.automatic_attention_enabled
             and config.status != ReceptionistConfig.Status.READY

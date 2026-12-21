@@ -51,6 +51,8 @@ urlpatterns = [
   path('api/v1/ai-usage/', AIUsageSummaryView.as_view(), name='ai-usage-summary'),
   # PROD-03B: configuración de Recepcionista IA del comercio (owner/admin).
   path('api/v1/receptionist-config/', ReceptionistConfigView.as_view(), name='receptionist-config'),
+  # PROD-14: Embedded Signup de WhatsApp del comercio (apagado por defecto: 404).
+  path('api/v1/whatsapp/embedded-signup/', include('apps.leads.whatsapp_embedded_signup_urls')),
   path('api/v1/treasury/', include('apps.treasury.urls')),
   path('api/v1/tax-backup/', include('apps.tax_backup.urls')),
   path('api/v1/fiscal/', include('apps.fiscal.urls')),

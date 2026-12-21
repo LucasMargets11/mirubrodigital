@@ -29,7 +29,9 @@ from apps.leads.services import whatsapp_link as wl
 from .factories import enable_reception_attention, make_channel, make_instance
 from .test_meta_graph_10b1 import FakeSession, apps, debug, meta_error, our_app, phones
 from .test_receptionist_config_api_03b import member_client, staff_client
-from .test_whatsapp_link_10b2 import INSTANCE, LINK_SETTINGS, PHONE, SECRETS, TOKEN, TOKEN_2, WABA, routes, ts
+from .test_whatsapp_link_10b2 import (
+    INSTANCE, LINK_SETTINGS, PHONE, SECRETS, TOKEN, TOKEN_2, WABA, business_owner, routes, ts,
+)
 
 REASON = 'Alta asistida pedida por el comercio'
 
@@ -255,8 +257,8 @@ class PlatformTypeTests(_Base):
     def test_rule_applies_to_embedded_signup_source(self):
         with self.assertRaises(wa.WhatsAppAuthorizationError) as ctx:
             wl.link_whatsapp_channel(
-                business=self.business, waba_id=WABA, phone_number_id=PHONE, token=TOKEN, actor=_superadmin(),
-                reason=REASON, source=wl.SOURCE_EMBEDDED_SIGNUP,
+                business=self.business, waba_id=WABA, phone_number_id=PHONE, token=TOKEN,
+                actor=business_owner(self.business), reason=REASON, source=wl.SOURCE_EMBEDDED_SIGNUP,
                 session=FakeSession(routes(phone_response=phone_with('ON_PREMISE'))),
             )
         self.assertEqual(ctx.exception.code, 'phone_platform_not_supported')

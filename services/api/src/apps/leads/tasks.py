@@ -36,3 +36,10 @@ def retry_due_staff_messages():
     from apps.leads.services.human_messages import retry_due_staff_messages as sweep
 
     return sweep()
+
+
+@shared_task(name='leads.purge_whatsapp_signup_secrets', acks_late=True)
+def purge_whatsapp_signup_secrets():
+    from apps.leads.services.whatsapp_embedded_signup import purge_expired_signups
+
+    return purge_expired_signups()

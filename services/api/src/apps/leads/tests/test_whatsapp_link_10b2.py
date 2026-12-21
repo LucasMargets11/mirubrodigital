@@ -58,6 +58,15 @@ def graph(**kwargs) -> FakeSession:
     return FakeSession(routes(**kwargs))
 
 
+def business_owner(business):
+    """PROD-14: con origen `embedded_signup` actúa el owner del comercio, no personal de plataforma."""
+    from django.contrib.auth import get_user_model
+    from apps.accounts.models import Membership
+    user = get_user_model().objects.create_user(username=f'owner-{business.pk}', password='x')
+    Membership.objects.create(user=user, business=business, role='owner')
+    return user
+
+
 class _Mixin:
     def make_world(self):
         self.actor = _superadmin()
@@ -143,7 +152,7 @@ class LinkTests(_Base):
         self.assertIsNone(WhatsAppAuthorization.objects.get(pk=result.authorization_id).expires_at)
 
     def test_audit_is_metadata_only_and_complete(self):
-        result = self.link(source=wl.SOURCE_EMBEDDED_SIGNUP)
+        result = self.link(source=wl.SOURCE_EMBEDDED_SIGNUP, actor=business_owner(self.business))
         actions = list(AccessAuditLog.objects.filter(business=self.business).values_list('action', flat=True))
         for action in ('WHATSAPP_AUTHORIZATION_CREATED', 'WHATSAPP_AUTHORIZATION_LINKED', 'WHATSAPP_CHANNEL_LINKED'):
             self.assertIn(action, actions)

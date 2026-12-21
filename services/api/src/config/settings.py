@@ -360,6 +360,12 @@ CELERY_BEAT_SCHEDULE = {
         # vencido). No hace nada con AGENT_TAKEOVER_ENABLED=false.
         'schedule': crontab(),
     },
+    'leads-purge-whatsapp-signup-secrets': {
+        'task': 'leads.purge_whatsapp_signup_secrets',
+        # Cada hora — PROD-14: cierra intentos de Embedded Signup vencidos y
+        # borra sus secretos temporales. Sin intentos no hace nada.
+        'schedule': crontab(minute='15'),
+    },
     'leads-retry-due-staff-messages': {
         'task': 'leads.retry_due_staff_messages',
         # Every minute — LeadStaffMessage (MIRUBRO HUMAN MESSAGES): mismo
@@ -526,6 +532,14 @@ WHATSAPP_GRAPH_TIMEOUT_SECONDS = 10
 # existe o está deshabilitada, la vinculación falla cerrada: nunca se elige
 # una instancia arbitraria ni se crea una por comercio.
 WHATSAPP_LINK_AGENT_INSTANCE_ID = os.getenv('WHATSAPP_LINK_AGENT_INSTANCE_ID', '').strip()
+# PROD-14 — Embedded Signup iniciado por el comercio. APAGADO por defecto: con
+# false todos sus endpoints responden 404 y nada llama a Meta. Solo `true`
+# literal lo enciende. El config_id es público (lo usa FB.login).
+WHATSAPP_EMBEDDED_SIGNUP_ENABLED = os.getenv('WHATSAPP_EMBEDDED_SIGNUP_ENABLED', 'false').strip().lower() == 'true'
+WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID = os.getenv('WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID', '').strip()
+# PROD-14 — Coexistencia con la app WhatsApp Business. APAGADA por defecto: el
+# evento de coexistencia se rechaza antes de canjear el código.
+WHATSAPP_COEXISTENCE_ENABLED = os.getenv('WHATSAPP_COEXISTENCE_ENABLED', 'false').strip().lower() == 'true'
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
@@ -773,6 +787,8 @@ REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'].update({
     'admin_mfa': os.getenv('ADMIN_MFA_THROTTLE_RATE', '10/minute'),
     # PROD-10C1: POST de vinculación WhatsApp (cada uno hace 3+ lecturas a Meta).
     'admin_whatsapp_link': os.getenv('ADMIN_WHATSAPP_LINK_THROTTLE_RATE', '10/minute'),
+    # PROD-14: POST de Embedded Signup por usuario (cada alta gasta un código de Meta).
+    'whatsapp_embedded_signup': os.getenv('WHATSAPP_EMBEDDED_SIGNUP_THROTTLE_RATE', '5/minute'),
 })
 
 # ── DRF throttle scopes for public auth endpoints ───────────────────────────

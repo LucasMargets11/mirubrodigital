@@ -214,6 +214,17 @@ class AgentChannel(models.Model):
         return f'{self.provider}:{self.phone_number_id} → business {self.business_id} ({state})'
 
     def save(self, *args, **kwargs):
+        # PROD-14 (red de seguridad, también admin de Django y shell): un canal
+        # activo de este comercio no puede tomar una WABA o un número que otro
+        # comercio vinculó o está vinculando por Embedded Signup. La WABA de
+        # plataforma compartida por la vía asistida sigue permitida.
+        update_fields = kwargs.get('update_fields')
+        if self.is_active and (
+            self._state.adding or update_fields is None
+            or {'waba_id', 'phone_number_id', 'business', 'is_active'} & set(update_fields)
+        ):
+            if embedded_signup_claim(self.business_id, self.waba_id, {self.phone_number_id}) is not None:
+                raise ValidationError('La WABA o el número están vinculados por otro comercio.')
         # Invariante cross-table (PROD-04B): una autorización con dueño solo
         # sirve a canales de ese Business. Las de plataforma (sin dueño) no
         # tienen esta restricción, pero solo se asignan por administración
@@ -1514,3 +1525,165 @@ class WhatsAppAuthorization(models.Model):
             if stored.exists() and stored.first() != self.owner_business_id:
                 raise ValidationError('WhatsAppAuthorization.owner_business es inmutable.')
         super().save(*args, **kwargs)
+
+
+def embedded_signup_claim(business_id, waba_id: str, phone_ids) -> str | None:
+    """PROD-14, regla mínima para TODAS las vías: ¿otro comercio vinculó por
+    Embedded Signup (canal activo) o tiene un alta en curso sobre esta WABA o
+    estos números? Devuelve 'waba_shared' | 'signup_in_progress' | None.
+
+    Las vías de servicio la consultan bajo `lock_waba`; `AgentChannel.save()`
+    la repite como red de seguridad."""
+    phone_ids = {p for p in phone_ids if p}
+    if not waba_id and not phone_ids:
+        return None
+    channel_reach = (Q(waba_id=waba_id) if waba_id else Q(pk__in=[])) | (
+        Q(phone_number_id__in=phone_ids) if phone_ids else Q(pk__in=[])
+    )
+    foreign_es = (
+        AgentChannel.objects.filter(is_active=True).exclude(business_id=business_id)
+        .filter(Q(embedded_signups__status__in=WhatsAppEmbeddedSignup.LINKED)
+                | Q(meta_verification__source='embedded_signup'))
+    )
+    if foreign_es.filter(channel_reach).exists():
+        return 'waba_shared'
+    signup_reach = (Q(verified_waba_id=waba_id) if waba_id else Q(pk__in=[])) | (
+        Q(verified_phone_number_id__in=phone_ids) if phone_ids else Q(pk__in=[])
+    )
+    reservations = WhatsAppEmbeddedSignup.objects.filter(
+        status__in=WhatsAppEmbeddedSignup.RESERVING,
+    ).exclude(business_id=business_id)
+    if reservations.filter(signup_reach).exists():
+        return 'signup_in_progress'
+    return None
+
+
+class WhatsAppEmbeddedSignup(models.Model):
+    """PROD-14: un intento de Embedded Signup iniciado por un usuario del comercio.
+
+    Lo administra solo `services.whatsapp_embedded_signup`. Correlación: el
+    intento nace en el servidor (`start`) atado a Business, usuario y membership,
+    con un token de intento de un solo uso del que solo se guarda el hash. NO
+    vincula criptográficamente el `code` de Meta con la ventana que lo generó
+    (Embedded Signup no acepta `state`): eso lo acotan la verificación en Meta y
+    el aislamiento por WABA.
+
+    Secretos (solo cifrados, nunca en respuestas, logs ni auditoría):
+    - `encrypted_access_token`: business token entre el canje y la vinculación;
+      vacío en estados terminales y después de vincular (constraint).
+    - `encrypted_registration_pin`: PIN de registro generado por el servidor;
+      se conserva solo si el registro llegó a intentarse (Meta pide guardarlo).
+    El `code` y el token de intento nunca se guardan: solo su HMAC.
+    """
+
+    class Status(models.TextChoices):
+        STARTED = 'started', 'Iniciado'
+        EXCHANGING = 'exchanging', 'Canjeando código'
+        EXCHANGED = 'exchanged', 'Token obtenido'
+        REGISTERING = 'registering', 'Registrando número'
+        REGISTERED = 'registered', 'Número listo'
+        LINKED = 'linked', 'Vinculado'
+        COMPLETED = 'completed', 'Completado'
+        FAILED = 'failed', 'Fallido'
+        CANCELED = 'canceled', 'Cancelado'
+        EXPIRED = 'expired', 'Vencido'
+
+    class OnboardingMode(models.TextChoices):
+        UNKNOWN = '', 'Sin determinar'
+        CLOUD_API = 'cloud_api', 'Cloud API'
+        COEXISTENCE = 'coexistence', 'Coexistencia con la app WhatsApp Business'
+
+    class Registration(models.TextChoices):
+        PENDING = '', 'Sin decidir'
+        NOT_REQUIRED = 'not_required', 'No requerido'
+        PERFORMED = 'performed', 'Realizado'
+
+    TERMINAL = ('completed', 'failed', 'canceled', 'expired')
+    # Intentos que reservan WABA y número verificados (bloquean otras altas).
+    RESERVING = ('exchanged', 'registering', 'registered', 'linked')
+    # Canal ya vinculado por este alta (vale para la regla mínima de aislamiento).
+    LINKED = ('linked', 'completed')
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='whatsapp_embedded_signups', on_delete=models.CASCADE)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='whatsapp_embedded_signups', null=True, on_delete=models.SET_NULL,
+    )
+    membership_id_at_start = models.BigIntegerField(null=True, editable=False)
+    attempt_token_digest = models.CharField(max_length=64, editable=False)
+    code_digest = models.CharField(max_length=64, null=True, unique=True, editable=False)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.STARTED)
+    declared_event = models.CharField(max_length=48, blank=True, default='')
+    onboarding_mode = models.CharField(max_length=16, choices=OnboardingMode.choices, blank=True, default='')
+    claimed_waba_id = models.CharField(max_length=32, blank=True, default='')
+    claimed_phone_number_id = models.CharField(max_length=32, blank=True, default='')
+    meta_business_id = models.CharField(max_length=32, blank=True, default='')
+    verified_waba_id = models.CharField(max_length=32, blank=True, default='')
+    verified_phone_number_id = models.CharField(max_length=32, blank=True, default='')
+    encrypted_access_token = models.TextField(blank=True, default='', editable=False)
+    encrypted_registration_pin = models.TextField(blank=True, default='', editable=False)
+    registration = models.CharField(max_length=16, choices=Registration.choices, blank=True, default='')
+    registration_attempts = models.PositiveSmallIntegerField(default=0)
+    phone_state_before = models.JSONField(null=True, blank=True)
+    phone_state_after = models.JSONField(null=True, blank=True)
+    channel = models.ForeignKey(
+        AgentChannel, related_name='embedded_signups', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    failed_step = models.CharField(max_length=32, blank=True, default='')
+    failure_code = models.CharField(max_length=64, blank=True, default='')
+    retryable = models.BooleanField(default=False)
+    cancel_step = models.CharField(max_length=64, blank=True, default='')
+    meta_error_code = models.CharField(max_length=32, blank=True, default='')
+    meta_session_id = models.CharField(max_length=128, blank=True, default='')
+    result = models.JSONField(null=True, blank=True)
+    lease_generation = models.PositiveIntegerField(default=0)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField()
+    resume_deadline = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['business', '-created_at'], name='wa_signup_business_idx'),
+            models.Index(fields=['status', 'updated_at'], name='wa_signup_status_idx'),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                check=Q(status__in=[
+                    'started', 'exchanging', 'exchanged', 'registering', 'registered', 'linked',
+                    'completed', 'failed', 'canceled', 'expired',
+                ]),
+                name='wa_signup_status_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(encrypted_access_token='') | Q(encrypted_access_token__startswith=FERNET_TOKEN_PREFIX),
+                name='wa_signup_token_encrypted',
+            ),
+            models.CheckConstraint(
+                check=Q(encrypted_registration_pin='') | Q(encrypted_registration_pin__startswith=FERNET_TOKEN_PREFIX),
+                name='wa_signup_pin_encrypted',
+            ),
+            # El business token temporal nunca sobrevive a la vinculación ni a un estado terminal.
+            models.CheckConstraint(
+                check=~Q(status__in=['linked', 'completed', 'failed', 'canceled', 'expired']) | Q(encrypted_access_token=''),
+                name='wa_signup_no_token_after_link',
+            ),
+            # Reservas: WABA y número verificados solo en un intento en curso a la vez.
+            models.UniqueConstraint(
+                fields=['verified_phone_number_id'],
+                condition=Q(status__in=['exchanged', 'registering', 'registered', 'linked']) & ~Q(verified_phone_number_id=''),
+                name='wa_signup_one_open_per_phone',
+            ),
+            models.UniqueConstraint(
+                fields=['verified_waba_id'],
+                condition=Q(status__in=['exchanged', 'registering', 'registered', 'linked']) & ~Q(verified_waba_id=''),
+                name='wa_signup_one_open_per_waba',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        # Nunca secretos ni digests.
+        return f'WhatsAppEmbeddedSignup {self.pk} (business {self.business_id}, {self.status})'

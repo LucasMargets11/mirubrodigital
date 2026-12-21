@@ -534,6 +534,10 @@ class Command(BaseCommand):
                 'Desactivarlo primero para reasignar.'
             )
 
+        # PROD-14: el número no puede estar vinculado o en alta por Embedded
+        # Signup en otro comercio (la misma regla que `associate_channel`; el
+        # error se traduce a CommandError en `handle`).
+        wa.require_waba_isolation(business, '', {phone_number_id}, strict=False)
         channel = AgentChannel(
             provider=provider, phone_number_id=phone_number_id, agent_instance=instance, business=business,
         )

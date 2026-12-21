@@ -24,7 +24,8 @@ import logging
 import re
 from dataclasses import dataclass
 
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.models import AccessAuditLog
@@ -33,7 +34,7 @@ from apps.business.models import Business
 
 from .. import errors
 from ..crypto import AgentSecretEncryptionError
-from ..models import WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization
+from ..models import WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, embedded_signup_claim
 from .receiver import resolve_channel_by_phone
 
 logger = logging.getLogger('apps.leads.receiver')
@@ -56,6 +57,44 @@ class WhatsAppAuthorizationError(Exception):
 
 def _fail(code: str, message: str) -> WhatsAppAuthorizationError:
     return WhatsAppAuthorizationError(code, message)
+
+
+# ── Aislamiento por WABA (PROD-14) ───────────────────────────────────────────
+# Vive en esta capa porque `_associate_channel` (la única vía que escribe
+# `waba_id` en un canal) la usa; `whatsapp_link` la reexporta.
+
+_WABA_LOCK_NAMESPACE = 0x57414241  # 'WABA'
+WABA_SHARED = ('waba_shared_with_other_client', 'La WABA alcanza canales que no son de este cliente.')
+SIGNUP_IN_PROGRESS = ('signup_in_progress', 'Hay otra conexión en curso para este número o esta WABA; reintentar luego.')
+
+
+def lock_waba(waba_id: str) -> None:
+    """Lock consultivo de transacción por WABA: serializa vinculaciones y
+    asociaciones de la misma WABA entre comercios. Reentrante en la transacción."""
+    if waba_id:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(%s, hashtext(%s))', [_WABA_LOCK_NAMESPACE, waba_id])
+
+
+def require_waba_isolation(business, waba_id: str, phone_ids, *, strict: bool = True) -> None:
+    """Bajo `lock_waba`. Sin revelar con quién se comparte.
+
+    Siempre (todas las vías): nada que otro comercio haya vinculado o esté
+    vinculando por Embedded Signup. `strict` (Embedded Signup): además, ningún
+    canal activo ajeno sobre la WABA o sus números, aunque sea asistido."""
+    business_id = getattr(business, 'pk', business)
+    phone_ids = {p for p in phone_ids if p}
+    if strict:
+        reach = (Q(waba_id=waba_id) if waba_id else Q(pk__in=[])) | (
+            Q(phone_number_id__in=phone_ids) if phone_ids else Q(pk__in=[])
+        )
+        if AgentChannel.objects.filter(is_active=True).exclude(business_id=business_id).filter(reach).exists():
+            raise _fail(*WABA_SHARED)
+    claim = embedded_signup_claim(business_id, waba_id, phone_ids)
+    if claim == 'waba_shared':
+        raise _fail(*WABA_SHARED)
+    if claim == 'signup_in_progress':
+        raise _fail(*SIGNUP_IN_PROGRESS)
 
 
 def _require_admin(actor) -> None:
@@ -123,6 +162,21 @@ def create_whatsapp_authorization(
 ) -> WhatsAppAuthorization:
     """Crea una autorización activa. Sin dueño solo con `platform=True`."""
     _require_admin(actor)
+    return _create_authorization(
+        token=token, actor=actor, owner_business=owner_business, platform=platform, expires_at=expires_at,
+    )
+
+
+def _create_authorization(
+    *, token: str, actor, owner_business: Business | None = None, platform: bool = False,
+    expires_at: dt.datetime | None = None,
+) -> WhatsAppAuthorization:
+    """Cuerpo de `create_whatsapp_authorization` SIN control de actor.
+
+    PROD-14: solo para `whatsapp_link`, que ya autorizó al actor según el
+    origen (superadmin para la vía asistida; owner/admin del comercio para
+    Embedded Signup). Nunca crea autorizaciones de plataforma por esa vía.
+    """
     if (owner_business is None) != platform:
         raise _fail(
             'invalid_owner', 'Indicar un Business dueño, o platform=True sin dueño (excepcional).',
@@ -143,9 +197,16 @@ def associate_channel(*, channel_id, authorization_id, waba_id: str, actor) -> A
     Reasignar a otra autorización es la misma operación (queda auditada).
     """
     _require_admin(actor)
+    return _associate_channel(channel_id=channel_id, authorization_id=authorization_id, waba_id=waba_id, actor=actor)
+
+
+def _associate_channel(*, channel_id, authorization_id, waba_id: str, actor) -> AgentChannel:
+    """Cuerpo de `associate_channel` SIN control de actor (PROD-14, ver `_create_authorization`)."""
     if not isinstance(waba_id, str) or not _WABA_RE.fullmatch(waba_id):
         raise _fail('invalid_waba_id', 'waba_id inválido: solo dígitos, 1 a 32.')
     with transaction.atomic():
+        # PROD-14: el lock de la WABA primero (mismo orden que la vinculación).
+        lock_waba(waba_id)
         authorization = _locked_authorization(authorization_id)
         channel = AgentChannel.objects.select_for_update().filter(pk=channel_id).first()
         if channel is None or not channel.is_active:
@@ -157,6 +218,8 @@ def associate_channel(*, channel_id, authorization_id, waba_id: str, actor) -> A
         previous = channel.whatsapp_authorization_id
         if previous == authorization.pk and channel.waba_id == waba_id:
             return channel
+        # PROD-14: regla mínima para toda asociación (provision_agent incluido).
+        require_waba_isolation(channel.business_id, waba_id, {channel.phone_number_id}, strict=False)
         channel.whatsapp_authorization = authorization
         channel.waba_id = waba_id
         channel.save(update_fields=['whatsapp_authorization', 'waba_id'])

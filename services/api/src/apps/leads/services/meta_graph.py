@@ -2,9 +2,11 @@
 
 Capa común para la vinculación asistida (PROD-10) y Embedded Signup
 (PROD-11): la verificación es la misma sin importar cómo se obtuvo el token.
-Este módulo solo LEE de Meta y nunca escribe en la base: no persiste tokens,
-no toca `AgentChannel` ni `WhatsAppAuthorization`, no suscribe webhooks ni
-registra números.
+Este módulo nunca escribe en la base: no persiste tokens ni toca
+`AgentChannel` ni `WhatsAppAuthorization`. Escrituras en Meta: solo
+`subscribe_app` (PROD-10C2) y, para Embedded Signup (PROD-14), el canje del
+código (`exchange_code`) y el registro del número (`register_phone`), que
+decide y acota el orquestador `whatsapp_embedded_signup`.
 
 Transporte (mismo patrón que `takeover_client`, con `requests`):
 - host oficial fijo `https://graph.facebook.com`, versión configurada y
@@ -51,12 +53,21 @@ MAX_PAGES = 10
 PAGE_LIMIT = 100
 REQUIRED_PERMISSIONS = ('whatsapp_business_management', 'whatsapp_business_messaging')
 PHONE_FIELDS = 'id,display_phone_number,verified_name,code_verification_status,quality_rating,platform_type'
+# PROD-14: estado de un número (campos documentados en la referencia del número
+# y en la guía de coexistencia: `is_on_biz_app`).
+PHONE_STATE_FIELDS = (
+    'id,status,platform_type,code_verification_status,is_on_biz_app,display_phone_number,'
+    'verified_name,quality_rating'
+)
+CODE_MIN_LENGTH = 20
+CODE_MAX_LENGTH = 2048
 
 _VERSION_RE = re.compile(r'^v[0-9]{1,3}\.[0-9]$')
 _APP_ID_RE = re.compile(r'^[0-9]{1,32}$')
 _WABA_RE = re.compile(WABA_ID_REGEX)
 _PHONE_RE = re.compile(PHONE_NUMBER_ID_REGEX)
 _CURSOR_RE = re.compile(r'^[A-Za-z0-9_\-=]{1,512}$')
+_PIN_RE = re.compile(r'^[0-9]{6}$')
 
 # Códigos de error normalizados.
 NOT_CONFIGURED = 'meta_not_configured'
@@ -76,6 +87,9 @@ RATE_LIMITED = 'meta_rate_limited'
 UNAVAILABLE = 'meta_unavailable'
 INVALID_RESPONSE = 'meta_invalid_response'
 META_ERROR = 'meta_error'
+# PROD-14 (Embedded Signup): el `code` fue rechazado al canjearlo (vencido,
+# usado, de otra app o inválido). Definitivo: hay que repetir el alta.
+CODE_INVALID = 'authorization_code_invalid'
 
 # Códigos de Meta (https://developers.facebook.com/docs/graph-api/guides/error-handling).
 _TOKEN_CODES = frozenset({102, 190})
@@ -165,6 +179,12 @@ def _validate_token(token) -> None:
         raise MetaGraphError(INVALID_INPUT, detail='token')
 
 
+def _validate_code(code) -> None:
+    if not isinstance(code, str) or not (CODE_MIN_LENGTH <= len(code) <= CODE_MAX_LENGTH) \
+            or not _TOKEN_RE.fullmatch(code):
+        raise MetaGraphError(INVALID_INPUT, detail='code')
+
+
 def _validate_id(value, regex: re.Pattern, name: str) -> str:
     if not isinstance(value, str) or not regex.fullmatch(value):
         raise MetaGraphError(INVALID_INPUT, detail=name)
@@ -230,13 +250,17 @@ class MetaGraphClient:
     def _get(self, path: str, *, bearer: str, params: dict | None = None) -> dict:
         return self._request('GET', path, bearer=bearer, params=params)
 
-    def _request(self, method: str, path: str, *, bearer: str, params: dict | None = None) -> dict:
+    def _request(self, method: str, path: str, *, bearer: str | None, params: dict | None = None,
+                 json_body: dict | None = None) -> dict:
         url = f'{GRAPH_HOST}/{self._config.version}/{path}'
+        headers = {'Accept': 'application/json'}
+        if bearer is not None:
+            headers['Authorization'] = f'Bearer {bearer}'
+        extra = {'json': json_body} if json_body is not None else {}
         try:
             response = self._http.request(
-                method, url, params=params or None,
-                headers={'Authorization': f'Bearer {bearer}', 'Accept': 'application/json'},
-                timeout=self._config.timeout, allow_redirects=False, stream=True,
+                method, url, params=params or None, headers=headers,
+                timeout=self._config.timeout, allow_redirects=False, stream=True, **extra,
             )
         except requests.Timeout:
             raise MetaGraphError(UNAVAILABLE, transient=True, detail='timeout') from None
@@ -320,6 +344,67 @@ class MetaGraphClient:
         _validate_token(token)
         return self._request('POST', f'{waba_id}/subscribed_apps', bearer=token).get('success') is True
 
+    # Embedded Signup (PROD-14) ────────────────────────────────────────────
+
+    def exchange_code(self, code: str) -> str:
+        """`GET /oauth/access_token` con client_id, client_secret y code, sin
+        `redirect_uri` (contrato de Tech Provider para el código del SDK de
+        JavaScript). Devuelve el business token; nunca lo loguea. Un rechazo
+        definitivo de Meta se normaliza a `CODE_INVALID`: el código es de un
+        solo uso y vence a los 5 minutos, así que no hay reintento posible."""
+        _validate_code(code)
+        try:
+            data = self._get('oauth/access_token', bearer=None, params={
+                'client_id': self._config.app_id, 'client_secret': self._config.app_secret, 'code': code,
+            })
+        except MetaGraphError as exc:
+            if exc.transient or exc.code in (NOT_CONFIGURED, INVALID_RESPONSE):
+                raise
+            raise MetaGraphError(
+                CODE_INVALID, http_status=exc.http_status, meta_code=exc.meta_code, meta_subcode=exc.meta_subcode,
+            ) from None
+        token = data.get('access_token')
+        try:
+            _validate_token(token)
+        except MetaGraphError:
+            raise MetaGraphError(INVALID_RESPONSE, detail='access_token') from None
+        return token
+
+    def phone_number_state(self, phone_number_id: str, token: str) -> 'PhoneNumberState':
+        """`GET /{PHONE_NUMBER_ID}` con los campos documentados del número.
+        Solo lectura; los valores se guardan tal cual (normalizados a texto)."""
+        _validate_id(phone_number_id, _PHONE_RE, 'phone_number_id')
+        _validate_token(token)
+        data = self._get(phone_number_id, bearer=token, params={'fields': PHONE_STATE_FIELDS})
+        if str(data.get('id')) != phone_number_id:
+            raise MetaGraphError(INVALID_RESPONSE, detail='phone_number_id')
+        on_biz_app = data.get('is_on_biz_app')
+        return PhoneNumberState(
+            phone_number_id=phone_number_id,
+            status=_str_or_none(data.get('status'), 32),
+            platform_type=_str_or_none(data.get('platform_type'), 32),
+            code_verification_status=_str_or_none(data.get('code_verification_status'), 32),
+            is_on_biz_app=on_biz_app if isinstance(on_biz_app, bool) else None,
+            display_phone_number=_str_or_none(data.get('display_phone_number'), 32),
+            verified_name=_str_or_none(data.get('verified_name')),
+            quality_rating=_str_or_none(data.get('quality_rating'), 32),
+        )
+
+    def register_phone(self, phone_number_id: str, token: str, pin: str) -> bool:
+        """`POST /{PHONE_NUMBER_ID}/register` con `{"messaging_product":"whatsapp","pin"}`.
+        `True` solo con `{"success": true}`. NO es idempotente por contrato
+        documentado y tiene un límite de 10 intentos por número cada 72 h: el
+        llamador decide si corresponde y cuántas veces."""
+        _validate_id(phone_number_id, _PHONE_RE, 'phone_number_id')
+        _validate_token(token)
+        if not isinstance(pin, str) or not _PIN_RE.fullmatch(pin):
+            raise MetaGraphError(INVALID_INPUT, detail='pin')
+        data = self._request(
+            'POST', f'{phone_number_id}/register', bearer=token,
+            json_body={'messaging_product': 'whatsapp', 'pin': pin},
+        )
+        return data.get('success') is True
+
 
 # ── Verificación de recursos ──────────────────────────────────────────────────
 
@@ -346,6 +431,26 @@ class PhoneNumberInfo:
 
 
 @dataclass(frozen=True)
+class PhoneNumberState:
+    """PROD-14: estado del número leído de Meta (sin secretos)."""
+    phone_number_id: str
+    status: str | None
+    platform_type: str | None
+    code_verification_status: str | None
+    is_on_biz_app: bool | None
+    display_phone_number: str | None
+    verified_name: str | None
+    quality_rating: str | None
+
+    def as_dict(self) -> dict:
+        return {
+            'status': self.status, 'platform_type': self.platform_type,
+            'code_verification_status': self.code_verification_status, 'is_on_biz_app': self.is_on_biz_app,
+            'quality_rating': self.quality_rating,
+        }
+
+
+@dataclass(frozen=True)
 class SubscriptionInfo:
     app_subscribed: bool
     override_callback_configured: bool | None  # None si nuestra app no está suscripta
@@ -364,6 +469,9 @@ class WhatsAppResourceVerification:
     phone_number: PhoneNumberInfo
     subscription: SubscriptionInfo
     verified_at: dt.datetime
+    # PROD-14: todos los números que Meta lista en la WABA (para el aislamiento
+    # por WABA bajo lock). Vacío solo en resultados construidos a mano.
+    waba_phone_number_ids: tuple[str, ...] = ()
 
 
 def _timestamp(value) -> dt.datetime | None:
@@ -471,6 +579,7 @@ def _subscription(rows: list, app_id: str) -> SubscriptionInfo:
 def verify_whatsapp_resources(
     *, token: str, waba_id: str, phone_number_id: str,
     now: dt.datetime | None = None, session: requests.Session | None = None,
+    require_explicit_scope: bool = False,
 ) -> WhatsAppResourceVerification:
     """Verificación completa, solo lecturas, independiente del origen del token.
 
@@ -484,7 +593,12 @@ def verify_whatsapp_resources(
     now = now or timezone.now()
     client = MetaGraphClient(session=session)
     inspection = inspect_token(client, token, waba_id=waba_id, now=now)
-    phone = _phone_number(client.waba_phone_numbers(waba_id, token), phone_number_id)
+    if require_explicit_scope and any(v != 'explicit' for v in inspection.scope_coverage.values()):
+        # PROD-14: el business token de Embedded Signup debe nombrar la WABA en
+        # target_ids; un alcance universal no prueba qué activos compartió el cliente.
+        raise MetaGraphError(SCOPE_UNVERIFIED, detail='explicit_scope_required')
+    phone_rows = client.waba_phone_numbers(waba_id, token)
+    phone = _phone_number(phone_rows, phone_number_id)
     subscription = _subscription(client.waba_subscribed_apps(waba_id, token), inspection.app_id)
     logger.info(
         'meta_graph verify ok waba=%s phone_number_id=%s app_subscribed=%s coverage=%s',
@@ -492,4 +606,7 @@ def verify_whatsapp_resources(
     )
     return WhatsAppResourceVerification(
         waba_id=waba_id, token=inspection, phone_number=phone, subscription=subscription, verified_at=now,
+        waba_phone_number_ids=tuple(sorted(
+            {str(row.get('id')) for row in phone_rows if isinstance(row, dict) and row.get('id') is not None}
+        )),
     )
