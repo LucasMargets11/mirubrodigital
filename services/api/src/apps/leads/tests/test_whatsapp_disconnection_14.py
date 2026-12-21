@@ -599,7 +599,15 @@ class IsolationCheckTests(_Linked, TestCase):
         AgentChannel.objects.filter(pk=foreign.pk).update(waba_id=WABA)
         from apps.leads.models import waba_isolation_violations
 
+        # PR 3.2: misma función SQL que los triggers. Los triggers son diferidos y
+        # un TestCase no confirma, así que acá solo se prueba la detección (el
+        # rechazo al confirmar está en test_waba_isolation_pr3_2).
         [violation] = waba_isolation_violations()
-        self.assertEqual(violation, {'channel_id': str(foreign.pk), 'business_id': other.pk, 'reason': 'waba_shared'})
+        self.assertEqual(violation['reason'], 'waba_shared')
+        self.assertIn(str(foreign.pk), {violation['channel_id'], violation['other_channel_id']})
+        self.assertEqual({violation['business_id'], violation['other_business_id']}, {self.business.pk, other.pk})
         with self.assertRaises(CommandError):
             call_command('check_whatsapp_waba_isolation', stdout=io.StringIO())
+        # Estado final válido: si no, el chequeo de restricciones del teardown
+        # (SET CONSTRAINTS ALL IMMEDIATE) dispara el trigger de 0022 y falla.
+        AgentChannel.objects.filter(pk=foreign.pk).update(waba_id='')

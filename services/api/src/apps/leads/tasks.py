@@ -59,6 +59,14 @@ def confirm_whatsapp_credential_rejection(rejection_id):
     return confirm_rejection(rejection_id)
 
 
+@shared_task(name='leads.check_whatsapp_waba_isolation', acks_late=True)
+def check_whatsapp_waba_isolation():
+    """PROD-14 PR 3.2: solo detecta y deja evidencia; nunca modifica canales."""
+    from apps.leads.services.waba_isolation_check import run_waba_isolation_check
+
+    return run_waba_isolation_check()
+
+
 @shared_task(name='leads.retry_whatsapp_credential_rejections', acks_late=True)
 def retry_whatsapp_credential_rejections():
     from apps.leads.services.whatsapp_credential_rejections import retry_due_rejections

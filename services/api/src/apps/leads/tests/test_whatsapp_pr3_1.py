@@ -42,7 +42,7 @@ from apps.leads.services import whatsapp_disconnection as wd
 from apps.leads.services.takeover import TakeoverUnavailable
 
 from .agent_client import sign_headers
-from .factories import make_credential, make_instance, make_state
+from .factories import make_business, make_credential, make_instance, make_state
 from .test_human_messages import FakeSend, HumanMessagesMixin, _login, ok, retryable
 from .test_meta_graph_10b1 import TOKEN, WABA, FakeResponse, FakeSession, meta_error
 from .test_takeover import TAKEOVER_SETTINGS, conv_id
@@ -335,6 +335,46 @@ class DisconnectionStepsTests(_Linked, TestCase):
             wd.close_unconfirmed(disconnection.pk, reason='manual', reviewer=reviewer, note='otra vez')
         actions = set(AccessAuditLog.objects.values_list('action', flat=True))
         self.assertTrue({'WHATSAPP_DISCONNECTION_RETRY_REQUESTED', 'WHATSAPP_DISCONNECTION_FORCE_CLOSED'} <= actions)
+
+    # ── Cierre 3.2: reintentos con la credencial ya eliminada o ajena ──
+    def _assert_refused_without_meta(self, disconnection, code):
+        with self.assertRaisesMessage(wd.EscalationError, code):
+            wd.request_manual_retry(disconnection.pk, reviewer=staff(), note='Reintento.')
+        with self.assertRaises(CommandError) as ctx:
+            call_command('whatsapp_disconnection_escalations', 'retry', str(disconnection.pk),
+                         '--reviewer', staff().email, '--note', 'Reintento.', stdout=StringIO())
+        self.assertIn(code, str(ctx.exception))
+        # El trabajador automático (p. ej. lease vencido) tampoco llama a Meta
+        # ni la da por completada.
+        result = wd.run_remote_cleanup(disconnection.pk, session=self.session)
+        self.assertEqual((result.status, result.webhook, result.last_error_code),
+                         ('action_required', disconnection.webhook, code))
+        self.assertIsNone(result.next_retry_at)
+        self.assertEqual(len(self.deletes()), 1)  # solo el intento original
+        self.assertFalse(AccessAuditLog.objects.filter(action='WHATSAPP_DISCONNECTION_RETRY_REQUESTED').exists())
+
+    def test_retry_never_recovers_a_deleted_credential(self):
+        disconnection = self._escalated()
+        authorization = WhatsAppAuthorization.objects.get(pk=self.authorization.pk)
+        authorization.set_token(wd.TOKEN_TOMBSTONE)
+        WhatsAppAuthorization.objects.filter(pk=authorization.pk).update(
+            encrypted_access_token=authorization.encrypted_access_token)
+        self._assert_refused_without_meta(disconnection, 'whatsapp_credential_unreadable')
+        self.assertEqual(WhatsAppAuthorization.objects.get(pk=authorization.pk).get_token(), wd.TOKEN_TOMBSTONE)
+        # Se resuelve cerrándola: no afirma la desuscripción.
+        closed = wd.close_unconfirmed(disconnection.pk, reason='manual', reviewer=staff(), note='Sin credencial.')
+        self.assertEqual((closed.status, closed.webhook), ('completed', 'unconfirmed'))
+
+    def test_retry_never_uses_another_business_credential(self):
+        disconnection = self._escalated()
+        WhatsAppAuthorization.objects.filter(pk=self.authorization.pk).update(
+            owner_business=make_business('pr32-foreign-owner'))
+        self._assert_refused_without_meta(disconnection, 'whatsapp_credential_not_owned')
+
+    def test_retry_never_uses_a_platform_credential(self):
+        disconnection = self._escalated()
+        WhatsAppAuthorization.objects.filter(pk=self.authorization.pk).update(owner_business=None)
+        self._assert_refused_without_meta(disconnection, 'whatsapp_credential_not_owned')
 
 
 # ── 2. Rechazos de credencial informados por el agente ──────────────────────

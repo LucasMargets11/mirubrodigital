@@ -12,6 +12,13 @@ auditada.
 `close` descarta el token propio y deja `webhook=unconfirmed`: no afirma que
 Meta haya dejado de enviar avisos ni revoca permisos en Meta. Sin acción
 manual, el token se descarta igual al vencer `CREDENTIAL_MAX_PENDING`.
+
+`retry` solo usa la credencial propia de esa desconexión. Si ya fue
+descartada o es ilegible (`whatsapp_credential_unreadable`), o es de
+plataforma o de otro comercio (`whatsapp_credential_not_owned`), se rechaza:
+no se recupera ni se reemplaza por otra. Corresponde `close`; retirar la
+suscripción requiere que el comercio deje de compartir la cuenta en Meta o
+una autorización nueva otorgada por el comercio.
 """
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError

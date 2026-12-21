@@ -303,6 +303,32 @@ def _discard_token(disconnection: WhatsAppDisconnection) -> None:
     )
 
 
+# PR 3.2 (cierre de 3.1): por qué una desconexión no tiene credencial usable
+# para desuscribir. Sin credencial no se llama a Meta ni se da por completada.
+CREDENTIAL_UNAVAILABLE = 'whatsapp_credential_unreadable'
+CREDENTIAL_NOT_OWNED = 'whatsapp_credential_not_owned'
+
+
+def _cleanup_credential(disconnection: WhatsAppDisconnection) -> tuple[str | None, str]:
+    """(token, '') solo con la credencial PROPIA de esa desconexión: la
+    autorización que usaba el canal desconectado, de ese comercio y no de
+    plataforma. Nunca busca otra (de otro comercio, de plataforma ni una
+    autorización nueva del mismo comercio). Una credencial descartada (marca)
+    o ilegible no se recupera: (None, código)."""
+    authorization = disconnection.authorization if disconnection.authorization_id else None
+    if authorization is None:
+        return None, CREDENTIAL_UNAVAILABLE
+    if authorization.is_platform or authorization.owner_business_id != disconnection.business_id:
+        return None, CREDENTIAL_NOT_OWNED
+    try:
+        token = authorization.get_token()
+    except AgentSecretEncryptionError:
+        token = None
+    if not token or token == TOKEN_TOMBSTONE:
+        return None, CREDENTIAL_UNAVAILABLE
+    return token, ''
+
+
 def _claim(disconnection_id) -> WhatsAppDisconnection | None:
     now = _now()
     updated = WhatsAppDisconnection.objects.filter(pk=disconnection_id).exclude(status=Status.COMPLETED).filter(
@@ -329,12 +355,9 @@ def run_remote_cleanup(disconnection_id, *, session=None) -> WhatsAppDisconnecti
                 return _finish(locked, Webhook.KEPT_IN_USE)
             if _waba_link_in_progress(locked.waba_id, exclude_channel=locked.channel_id):
                 return _retry_later(locked, WABA_LINK_IN_PROGRESS, automatic=True)
-            try:
-                token = locked.authorization.get_token() if locked.authorization_id else None
-            except AgentSecretEncryptionError:
-                token = None
-            if not token or token == TOKEN_TOMBSTONE:
-                return _retry_later(locked, 'whatsapp_credential_unreadable', automatic=False)
+            token, unavailable = _cleanup_credential(locked)
+            if token is None:
+                return _retry_later(locked, unavailable, automatic=False)
             try:
                 confirmed = mg.MetaGraphClient(session=session).unsubscribe_app(locked.waba_id, token)
             except mg.MetaGraphError as exc:
@@ -441,7 +464,13 @@ def close_unconfirmed(disconnection_id, *, reason: str, reviewer=None, note: str
 def request_manual_retry(disconnection_id, *, reviewer, note: str) -> WhatsAppDisconnection:
     """PR 3.1: el equipo pide un reintento más (p. ej. tras corregir la
     configuración). Reinicia el contador automático; no extiende el tope de
-    conservación del token (`CREDENTIAL_MAX_PENDING` cuenta desde la desconexión)."""
+    conservación del token (`CREDENTIAL_MAX_PENDING` cuenta desde la desconexión).
+
+    Se rechaza si la credencial propia ya no sirve (descartada, ilegible, de
+    plataforma o de otro comercio): un reintento no la recupera ni usa otra.
+    Esa desconexión se resuelve con `close_unconfirmed`, y el retiro de la
+    suscripción queda a cargo del comercio en Meta (dejar de compartir la
+    cuenta con la app) o de una autorización nueva que el comercio otorgue."""
     _require_platform_staff(reviewer)
     note = (note or '').strip()
     if not 1 <= len(note) <= 280:
@@ -450,6 +479,10 @@ def request_manual_retry(disconnection_id, *, reviewer, note: str) -> WhatsAppDi
         locked = WhatsAppDisconnection.objects.select_for_update().get(pk=disconnection_id)
         if locked.status == Status.COMPLETED:
             raise EscalationError('already_completed')
+        token, unavailable = _cleanup_credential(locked)
+        del token
+        if unavailable:
+            raise EscalationError(unavailable)
         locked.attempts = 0
         locked.escalated_at = None
         locked.next_retry_at = _now()

@@ -1583,22 +1583,27 @@ def embedded_signup_claim(business_id, waba_id: str, phone_ids) -> str | None:
 
 
 def waba_isolation_violations() -> list[dict]:
-    """PROD-14 PR 3: detección (solo lectura) de la regla mínima de
-    aislamiento sobre lo que hay en la base, sin importar por dónde se
-    escribió (SQL directo, `update()`/`bulk_create`, fixtures o migraciones,
-    que no pasan por `AgentChannel.save()`). Aplica a cada canal activo la
-    misma regla que las vías de servicio (`embedded_signup_claim`): un canal
-    no puede compartir WABA ni número con un canal activo vinculado por
-    Embedded Signup, ni con un alta en curso, de OTRO comercio. Las WABA de
-    plataforma compartidas entre canales asistidos no son violación.
-    Una consulta por canal activo: pensado para un chequeo programado."""
-    found = []
-    channels = AgentChannel.objects.filter(is_active=True).values_list('id', 'business_id', 'waba_id', 'phone_number_id')
-    for channel_id, business_id, waba_id, phone_number_id in channels:
-        claim = embedded_signup_claim(business_id, waba_id, [phone_number_id])
-        if claim:
-            found.append({'channel_id': str(channel_id), 'business_id': business_id, 'reason': claim})
-    return found
+    """PROD-14 PR 3.2: detección (solo lectura) de la regla de aislamiento sobre
+    lo que hay en la base: pares de titularidades de comercios distintos que
+    comparten WABA o número cuando alguna es de Embedded Signup. Ejecuta la
+    consulta única de `waba_isolation_sql` (la misma con la que 0022 valida los
+    datos antes de instalar los triggers), sin depender de funciones de 0022:
+    sirve antes de aplicarla, después y con 0022 revertida. Cubre lo que pudo
+    escribirse sin triggers (antes de 0022, con `session_replication_role =
+    replica` o con los triggers deshabilitados). Solo ids y motivos."""
+    from apps.leads.waba_isolation_sql import VIOLATIONS_QUERY
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT reason, channel_id, other_channel_id, signup_id, business_id, other_business_id '
+            f'FROM ({VIOLATIONS_QUERY}) v ORDER BY reason, business_id, other_business_id'
+        )
+        rows = cursor.fetchall()
+    keys = ('reason', 'channel_id', 'other_channel_id', 'signup_id', 'business_id', 'other_business_id')
+    return [
+        {key: (str(value) if isinstance(value, uuid.UUID) else value) for key, value in zip(keys, row)}
+        for row in rows
+    ]
 
 
 class WhatsAppEmbeddedSignup(models.Model):

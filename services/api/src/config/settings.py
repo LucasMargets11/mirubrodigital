@@ -365,6 +365,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'leads.retry_whatsapp_disconnections',
         'schedule': crontab(minute='*/5'),
     },
+    # PROD-14 PR 3.2: chequeo detectivo diario del aislamiento por WABA (misma
+    # regla que los triggers; solo registra evidencia y alerta por log).
+    'leads-check-whatsapp-waba-isolation': {
+        'task': 'leads.check_whatsapp_waba_isolation',
+        'schedule': crontab(hour='6', minute='40'),
+    },
     # PROD-14 PR 3.1: confirmación de rechazos de credencial informados por el agente.
     'leads-retry-whatsapp-credential-rejections': {
         'task': 'leads.retry_whatsapp_credential_rejections',

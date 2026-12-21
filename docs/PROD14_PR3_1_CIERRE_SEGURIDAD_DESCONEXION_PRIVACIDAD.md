@@ -182,145 +182,15 @@ Antes (PR 3) quedaban `no_linked_data`. Eso afirmaba que no había datos solo po
   - Para solicitudes pendientes o con error, remite al contacto **ya publicado** en la Política de Privacidad vigente (mirubrodigital@gmail.com), indicando el código.
 - **Migración 0021:** pasa las filas `no_linked_data` de 0020 (nunca desplegada) a `review_pending` + `unidentifiable`.
 
-## 5. Aislamiento en base de datos: diseño exacto (NO implementado, requiere aprobación)
+## 5. Aislamiento en base de datos
 
-### Regla a proteger
+El borrador de SQL que estaba en esta sección quedó **reemplazado** por el diseño definitivo del PR 3.2 (alternativa A, revisada): `docs/PROD14_PR3_2_AISLAMIENTO_POSTGRESQL.md` (migración `leads/0022_waba_isolation_triggers.py`). Diferencias principales con el borrador:
 
-Es la misma que aplica `embedded_signup_claim` en las vías de servicio:
-
-- Un canal **activo** no puede compartir WABA ni número con un canal activo **vinculado por Embedded Signup** de otro comercio, ni con un alta en curso de otro comercio.
-- A la inversa, un canal ES no puede convivir con canales activos de otros comercios en su WABA.
-- Las WABA de plataforma compartidas entre canales **asistidos** de varios comercios no son violación.
-
-### Tablas y campos afectados
-
-- `leads_agentchannel`: `is_active`, `business_id`, `waba_id`, `phone_number_id`, `meta_verification->>'source'`.
-- `leads_whatsappembeddedsignup`: `status`, `business_id`, `verified_waba_id`, `verified_phone_number_id`, `channel_id`.
-  - Un alta en `linked` o `completed` marca su canal como ES.
-  - Un alta en `exchanged`, `registering`, `registered` o `linked` reserva.
-
-### Mecanismo propuesto (alternativa A): trigger de restricción diferido
-
-```sql
--- Migración leads 00XX (RunSQL, reversible). Mismo lock que lock_waba().
-CREATE OR REPLACE FUNCTION leads_waba_isolation_check() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE
-  w text; p text; b bigint; es boolean;
-BEGIN
-  IF TG_TABLE_NAME = 'leads_agentchannel' THEN
-    IF NOT NEW.is_active THEN RETURN NULL; END IF;
-    w := NULLIF(NEW.waba_id, ''); p := NEW.phone_number_id; b := NEW.business_id;
-    es := COALESCE(NEW.meta_verification->>'source', '') = 'embedded_signup'
-          OR EXISTS (SELECT 1 FROM leads_whatsappembeddedsignup s
-                     WHERE s.channel_id = NEW.id AND s.status IN ('linked','completed'));
-  ELSE
-    IF NEW.status NOT IN ('exchanged','registering','registered','linked','completed') THEN RETURN NULL; END IF;
-    w := NULLIF(NEW.verified_waba_id, ''); p := NULLIF(NEW.verified_phone_number_id, '');
-    b := NEW.business_id; es := TRUE;
-  END IF;
-  -- Serializa contra cualquier otra escritura de la misma WABA (reentrante).
-  IF w IS NOT NULL THEN
-    PERFORM pg_advisory_xact_lock(1463894593, hashtext(w));  -- 0x57414241 'WABA'
-  END IF;
-  IF EXISTS (                             -- canal activo de OTRO comercio
-    SELECT 1 FROM leads_agentchannel c
-    WHERE c.is_active AND c.business_id <> b
-      AND ((w IS NOT NULL AND c.waba_id = w) OR (p IS NOT NULL AND c.phone_number_id = p))
-      AND (es                             -- este es ES: nadie más en su WABA
-           OR COALESCE(c.meta_verification->>'source','') = 'embedded_signup'
-           OR EXISTS (SELECT 1 FROM leads_whatsappembeddedsignup s
-                      WHERE s.channel_id = c.id AND s.status IN ('linked','completed')))
-  ) OR EXISTS (                           -- alta en curso de OTRO comercio
-    SELECT 1 FROM leads_whatsappembeddedsignup s
-    WHERE s.status IN ('exchanged','registering','registered','linked') AND s.business_id <> b
-      AND ((w IS NOT NULL AND s.verified_waba_id = w)
-           OR (p IS NOT NULL AND s.verified_phone_number_id = p))
-  ) THEN
-    RAISE EXCEPTION 'waba_isolation_violation'
-      USING ERRCODE = '23P01', CONSTRAINT = 'leads_waba_isolation';
-  END IF;
-  RETURN NULL;
-END $$;
-
-CREATE CONSTRAINT TRIGGER leads_agentchannel_waba_isolation
-  AFTER INSERT OR UPDATE OF is_active, business_id, waba_id, phone_number_id, meta_verification
-  ON leads_agentchannel DEFERRABLE INITIALLY DEFERRED
-  FOR EACH ROW EXECUTE FUNCTION leads_waba_isolation_check();
-
-CREATE CONSTRAINT TRIGGER leads_whatsappembeddedsignup_waba_isolation
-  AFTER INSERT OR UPDATE OF status, business_id, verified_waba_id, verified_phone_number_id, channel_id
-  ON leads_whatsappembeddedsignup DEFERRABLE INITIALLY DEFERRED
-  FOR EACH ROW EXECUTE FUNCTION leads_waba_isolation_check();
--- Reverse: DROP TRIGGER ... ON ...; DROP FUNCTION leads_waba_isolation_check();
-```
-
-`1463894593` es `0x57414241`, el mismo namespace que `_WABA_LOCK_NAMESPACE`.
-
-### Comportamiento
-
-- **WABA de plataforma compartida:**
-  - Canales asistidos (no ES) de varios comercios en la misma WABA no disparan nada: ninguno es ES y no hay altas en curso.
-  - Solo falla si alguno de ellos es ES o hay un alta de otro comercio.
-- **Concurrencia:**
-  - El chequeo corre al commit (diferido), con todo lo escrito en la transacción.
-  - Toma el lock consultivo de la WABA antes de leer. Bajo READ COMMITTED (el default de Django), cada sentencia del trigger toma un snapshot nuevo después de obtener el lock.
-  - Dos transacciones que escriben la misma WABA quedan serializadas: la segunda ve lo que confirmó la primera y falla con `23P01`.
-  - Bajo REPEATABLE READ o SERIALIZABLE no alcanza el lock; en ese caso habría que exigir READ COMMITTED (hoy no se usa otro nivel).
-  - Las vías de servicio ya tienen `lock_waba` al principio, así que el lock es reentrante y no agrega espera.
-  - Un SQL directo que no lo tomó lo toma al commit. Puede producir un deadlock con una vía de servicio; PostgreSQL lo detecta y aborta una de las dos (falla cerrada).
-- **Escrituras masivas y SQL directo:**
-  - `update()`, `bulk_create`, fixtures, migraciones y `psql` pasan por el trigger: son triggers de fila.
-  - Quedan fuera: `TRUNCATE` (no inserta), `session_replication_role=replica` y `ALTER TABLE ... DISABLE TRIGGER` (solo superusuario o dueño de la tabla), y `COPY` con triggers deshabilitados.
-  - El chequeo programado (`check_whatsapp_waba_isolation`, ya implementado) cubre esos casos de forma detectiva.
-
-### Aplicación
-
-1. Correr `manage.py check_whatsapp_waba_isolation` en producción (solo lectura) y resolver cualquier violación antes de migrar. Con violaciones, la migración se aborta (ver «Datos existentes»).
-2. La migración ejecuta, dentro de la misma transacción y antes de crear los triggers, el mismo chequeo en SQL sobre los datos existentes.
-3. Despliegue normal. No reescribe tablas y no toma locks largos: `CREATE TRIGGER` toma `SHARE ROW EXCLUSIVE` un instante.
-4. Agregar el chequeo programado diario a Celery beat como alarma.
-
-### Reversión
-
-Migración inversa: `DROP TRIGGER` × 2 y `DROP FUNCTION`. No toca datos. Las vías de servicio siguen protegiendo como hoy.
-
-### Datos existentes
-
-- No se modifican.
-- Si hay una violación, la migración falla. Se corrige a mano (desactivar el canal sobrante con las herramientas del equipo) y se reintenta.
-- Producción hoy no tiene canales ES (la flag sigue apagada), así que se espera 0 violaciones.
-
-### Pruebas con PostgreSQL real
-
-Con `TransactionTestCase` y dos conexiones:
-
-1. Canal ES de A y canal (ES o asistido) de B en la misma WABA, por ORM, por `update()`, por `bulk_create` y por SQL crudo → `IntegrityError 23P01`.
-2. Canales asistidos de A y B en una WABA de plataforma → permitido.
-3. Alta en curso de A y canal de B sobre la misma WABA o número → falla.
-4. Dos transacciones concurrentes (hilos), cada una activando su canal en la misma WABA → exactamente una confirma.
-5. Reactivar un canal viejo (`is_active` de false a true) en una WABA ya tomada → falla.
-6. Desactivar nunca falla.
-7. La misma transacción que desactiva el canal de A y activa el de B → permitido (diferido).
-8. Migración hacia adelante y atrás.
-9. La migración aborta con datos violatorios preexistentes.
-10. El chequeo detectivo sigue pasando.
-
-### Comparación con la titularidad explícita (alternativa B)
-
-| | A: trigger | B: tabla de titularidad (`waba_claim(waba_id UNIQUE, owner_key)`, FK compuesta `(waba_id, owner_key)` desde el canal; `owner_key` = id del comercio para ES, `platform` para asistidos) |
-|---|---|---|
-| Garantía | Procedural, en la base | Declarativa (UNIQUE + FK): la base la garantiza sin código |
-| Cambios en la app | Ninguno | Todas las vías que crean, activan, reasignan o liberan canales y reservas deben crear, liberar o heredar el claim (asistida, ES, restricciones, desconexión, reasignación) |
-| Datos existentes | Solo validación | Backfill de claims y nueva columna `owner_key`; además decidir el caso «mismo comercio con ES y asistido en la misma WABA», que hoy está permitido y B lo prohíbe |
-| Reservas de altas en curso | Las cubre la misma función | Requieren otro claim temporal con liberación al fallar o vencer |
-| Bypass | `replica` / `DISABLE TRIGGER` | `replica` también desactiva las FK |
-| Riesgo de la migración | Bajo | Medio o alto (estructural, con backfill) |
-
-**Recomendación:**
-
-- Aprobar A (trigger) más el chequeo programado, como mitigación para habilitar Embedded Signup en producción.
-- B es viable y más fuerte conceptualmente. Conviene como evolución cuando se rediseñe el modelo de canales, no dentro de este PR.
+- Evalúa el estado final de cada fila al confirmar, no `NEW`.
+- Además del lock por WABA, toma un lock por número, en orden fijo.
+- Cubre las reservas y el canal que un alta convierte en ES.
+- Rechaza REPEATABLE READ.
+- Valida los datos existentes bajo lock antes de instalar los triggers.
 
 ## 6. Webhooks y dependencias entre repositorios
 
@@ -348,7 +218,7 @@ Con `TransactionTestCase` y dos conexiones:
 
 ## 7. Decisiones pendientes
 
-1. **Aprobar el trigger de aislamiento** (sección 5). Sin una mitigación aceptada, Embedded Signup no se habilita en producción.
+1. **Revisar el PR 3.2** (aislamiento en PostgreSQL, sección 5, alternativa A aprobada conceptualmente). Sin una mitigación aceptada, Embedded Signup no se habilita en producción.
 2. **Política de retención** por categoría (ver la matriz) y procedimiento de eliminación a pedido. Requiere decisión empresarial y revisión legal.
 3. **Procedimiento de revisión de solicitudes de Meta:** quién revisa, cómo se verifica la identidad del solicitante y plazo de respuesta.
 4. **Revisión legal** de los textos de privacidad (siguen en borrador).
@@ -365,3 +235,5 @@ Con `TransactionTestCase` y dos conexiones:
 - Condiciones del proveedor de IA.
 - Marketing Messages API.
 - Publicación de los textos legales.
+- Revisión operativa del tope técnico de 7 días para conservar la credencial de una desconexión sin confirmar (`CREDENTIAL_MAX_PENDING`); no se cambió en 3.1 ni en 3.2.
+- Separar el rol de base de la aplicación del dueño de las tablas (ver `PROD14_PR3_2_AISLAMIENTO_POSTGRESQL.md`, sección 4).
