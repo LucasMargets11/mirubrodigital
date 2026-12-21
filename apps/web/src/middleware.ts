@@ -13,6 +13,8 @@ const isDev = process.env.NODE_ENV === 'development';
  *
  * 'unsafe-eval' is only included in development (Next.js hot-reload needs it).
  * connect-src uses localhost/api:8000 in dev; in prod it uses NEXT_PUBLIC_API_URL.
+ * connect.facebook.net / facebook.com: SDK y diálogo de Meta de WhatsApp
+ * Embedded Signup (PROD-14 PR 2), que se cargan solo con la funcionalidad activa.
  */
 const apiOrigin = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
 
@@ -21,8 +23,8 @@ const connectSrc = isDev
     : `connect-src 'self' ${apiOrigin} https://accounts.google.com/gsi/`;
 
 const scriptSrc = isDev
-    ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com/gsi/client"
-    : "script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client";
+    ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com/gsi/client https://connect.facebook.net"
+    : "script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client https://connect.facebook.net";
 
 const imgSrc = isDev
     ? "img-src 'self' data: blob: http://localhost:8000 http://127.0.0.1:8000 http://api:8000 https://via.placeholder.com https://images.unsplash.com"
@@ -35,7 +37,7 @@ const CSP_DIRECTIVES = [
     imgSrc,
     "font-src 'self' data:",
     connectSrc,
-    "frame-src 'self' https://accounts.google.com https://accounts.google.com/gsi/",
+    "frame-src 'self' https://accounts.google.com https://accounts.google.com/gsi/ https://www.facebook.com https://web.facebook.com",
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",

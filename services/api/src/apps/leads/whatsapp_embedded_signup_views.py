@@ -101,7 +101,7 @@ class EmbeddedSignupAttemptsView(_Base):
             return _error(error)
         body = es.serialize(started.signup)
         body['attempt_token'] = started.attempt_token
-        body['meta'] = es.readiness(request.business)['meta']
+        body['meta'] = es.readiness(request.business, with_state=False)['meta']
         return _respond(body, 201)
 
 

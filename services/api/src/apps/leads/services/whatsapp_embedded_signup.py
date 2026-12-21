@@ -171,13 +171,13 @@ def blockers(business: Business | None) -> list[str]:
     return found
 
 
-def readiness(business: Business | None) -> dict:
+def readiness(business: Business | None, *, with_state: bool = True) -> dict:
     enabled = embedded_signup_enabled()
     found = blockers(business) if enabled else ['embedded_signup_disabled']
     extras = {'sessionInfoVersion': '3'}
     if coexistence_enabled():
         extras['featureType'] = 'whatsapp_business_app_onboarding'
-    return {
+    body = {
         'contract_version': CONTRACT_VERSION,
         'enabled': enabled,
         'coexistence_enabled': coexistence_enabled(),
@@ -191,6 +191,62 @@ def readiness(business: Business | None) -> dict:
             'extras': extras,
         } if enabled else None,
     }
+    if with_state:
+        # PR 2 (aditivo): el comercio no tenía otra forma de ver su número
+        # conectado ni de recuperar, tras recargar la página, un alta que quedó
+        # esperando una acción (el `attempt_id` solo se devolvía en `start`).
+        body['connection'] = connection_summary(business) if enabled else None
+        body['active_attempt'] = active_attempt(business) if enabled else None
+    return body
+
+
+def connection_summary(business: Business | None) -> dict:
+    """Números activos del comercio según lo registrado en Mi Rubro. Solo
+    lectura, sin Meta ni descifrado; sin tokens, ids de WABA ni de número.
+    `status` es el estado local de la credencial, no conectividad real."""
+    if business is None:
+        return {'channels': []}
+    now = _now()
+    channels = (
+        AgentChannel.objects.filter(business_id=business.pk, is_active=True)
+        .select_related('whatsapp_authorization').order_by('-created_at', 'id')[:5]
+    )
+    items = []
+    for channel in channels:
+        evidence = channel.meta_verification if isinstance(channel.meta_verification, dict) else {}
+        phone = evidence.get('phone') if isinstance(evidence.get('phone'), dict) else {}
+        mode = evidence.get('onboarding_mode')
+        items.append({
+            'id': str(channel.pk),
+            'display_phone_number': phone.get('display_phone_number') or None,
+            'verified_name': phone.get('verified_name') or None,
+            'onboarding_mode': mode if mode in (Mode.CLOUD_API, Mode.COEXISTENCE) else None,
+            'source': 'embedded_signup' if evidence.get('source') == wl.SOURCE_EMBEDDED_SIGNUP else 'assisted',
+            'status': 'active' if wa.channel_credential_problem(channel, now) is None else 'attention_required',
+        })
+    return {'channels': items}
+
+
+ACTIVE_ATTEMPT_STATUSES = (Status.EXCHANGING, Status.EXCHANGED, Status.REGISTERING, Status.REGISTERED,
+                           Status.LINKED)
+
+
+def active_attempt(business: Business | None) -> dict | None:
+    """El alta en curso más reciente del comercio (procesándose o esperando
+    retomarse), o `None`. Los intentos `started` no se exponen: sin su token
+    de un solo uso, que vive solo en la pestaña que lo inició, no sirven."""
+    if business is None:
+        return None
+    signup = (
+        WhatsAppEmbeddedSignup.objects.select_related('channel')
+        .filter(business_id=business.pk, status__in=ACTIVE_ATTEMPT_STATUSES).order_by('-created_at').first()
+    )
+    if signup is None:
+        return None
+    signup = _expire_if_due(signup)
+    if signup.status not in ACTIVE_ATTEMPT_STATUSES:
+        return None
+    return serialize(signup)
 
 
 # ── Utilidades ──────────────────────────────────────────────────────────────

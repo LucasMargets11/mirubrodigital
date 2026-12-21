@@ -311,6 +311,69 @@ class FlagTests(_Base):
         self.assertIn('not_configured', self.client.get(BASE).json()['blockers'])
 
 
+# ── Estado para el panel del comercio (PR 2, aditivo) ────────────────────────
+
+class ReadinessStateTests(_Base):
+    def test_no_connection_and_no_active_attempt(self):
+        body = self.client.get(BASE).json()
+        self.assertEqual(body['connection'], {'channels': []})
+        self.assertIsNone(body['active_attempt'])
+
+    def test_completed_signup_shows_connected_number_without_ids_or_secrets(self):
+        attempt = self.start()
+        self.assertEqual(self.complete(attempt).status_code, 201)
+        response = self.client.get(BASE)
+        body = response.json()
+        self.assertIsNone(body['active_attempt'])
+        [channel] = body['connection']['channels']
+        self.assertEqual(set(channel), {'id', 'display_phone_number', 'verified_name', 'onboarding_mode', 'source',
+                                        'status'})
+        self.assertEqual((channel['source'], channel['onboarding_mode'], channel['status']),
+                         ('embedded_signup', 'cloud_api', 'active'))
+        self.assertNotIn(WABA, response.content.decode())
+        self.assertNotIn(PHONE, response.content.decode())
+        self.assertNoSecrets(response.content)
+        self.assertNotIn(attempt['attempt_token'], response.content.decode())
+
+    def test_partial_signup_is_exposed_for_resume_after_reload(self):
+        self.use(subscribed=[apps(), apps(), apps(), meta_error(500, 2, transient=True), apps(our_app())])
+        attempt = self.start()
+        self.assertEqual(self.complete(attempt).status_code, 202)
+        active = self.client.get(BASE).json()['active_attempt']
+        self.assertEqual((active['attempt_id'], active['status']), (attempt['attempt_id'], 'linked'))
+        self.assertNotIn('attempt_token', active)
+        other_admin, _ = member(self.business, 'admin')
+        self.assertEqual(other_admin.get(BASE).json()['active_attempt']['attempt_id'], attempt['attempt_id'])
+
+    def test_started_attempts_are_not_exposed(self):
+        self.start()
+        self.assertIsNone(self.client.get(BASE).json()['active_attempt'])
+
+    def test_expired_resume_window_is_closed_lazily_and_hidden(self):
+        self.use(state=phone_state(status='PENDING'))
+        attempt = self.start()
+        self.complete(attempt)
+        WhatsAppEmbeddedSignup.objects.filter(pk=attempt['attempt_id']).update(
+            lease_until=None, resume_deadline=timezone.now() - dt.timedelta(seconds=1))
+        self.assertIsNone(self.client.get(BASE).json()['active_attempt'])
+        self.assertEqual(self.signup(attempt).status, 'expired')
+
+    def test_other_business_state_is_never_visible(self):
+        attempt = self.start()
+        self.complete(attempt)
+        other = _business()
+        _reception(other)
+        other_client, _ = member(other, 'owner')
+        body = other_client.get(BASE).json()
+        self.assertEqual(body['connection'], {'channels': []})
+        self.assertIsNone(body['active_attempt'])
+
+    def test_start_response_does_not_carry_state(self):
+        attempt = self.start()
+        self.assertNotIn('connection', attempt['meta'])
+        self.assertNotIn('active_attempt', attempt)
+
+
 # ── Roles y aislamiento multitenant ──────────────────────────────────────────
 
 class AccessTests(_Base):
