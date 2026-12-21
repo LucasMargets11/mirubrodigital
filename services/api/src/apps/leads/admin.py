@@ -1,6 +1,9 @@
+from django import forms
 from django.contrib import admin
 
-from .models import AgentChannel, AgentCredential, AgentInstance, ConversationControl, Lead, TakeoverCommand
+from .models import (
+    AgentChannel, AgentCredential, AgentInstance, ConversationControl, Lead, TakeoverCommand, embedded_signup_claim,
+)
 
 
 @admin.register(AgentInstance)
@@ -44,8 +47,27 @@ class AgentCredentialAdmin(admin.ModelAdmin):
         return False
 
 
+class AgentChannelAdminForm(forms.ModelForm):
+    """PROD-14: muestra como error de formulario lo que `AgentChannel.save()`
+    igual rechaza bajo el lock por WABA (la garantía es el save, no el form)."""
+
+    class Meta:
+        model = AgentChannel
+        fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        business = cleaned.get('business')
+        if cleaned.get('is_active') and business is not None and embedded_signup_claim(
+            business.pk, cleaned.get('waba_id') or '', {cleaned.get('phone_number_id')},
+        ) is not None:
+            raise forms.ValidationError('La WABA o el número están vinculados por otro comercio (Embedded Signup).')
+        return cleaned
+
+
 @admin.register(AgentChannel)
 class AgentChannelAdmin(admin.ModelAdmin):
+    form = AgentChannelAdminForm
     list_display = ["provider", "phone_number_id", "business", "agent_instance", "is_active", "created_at", "deactivated_at"]
     list_filter = ["provider", "is_active"]
     search_fields = ["phone_number_id", "agent_instance__external_id"]

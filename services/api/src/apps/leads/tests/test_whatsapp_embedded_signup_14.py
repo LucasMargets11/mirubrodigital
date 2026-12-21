@@ -24,13 +24,15 @@ from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
+from django.test import Client as DjangoClient
 from django.test import TestCase, TransactionTestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.accounts.models import AccessAuditLog, Membership
 from apps.billing.tests.test_reception_service_02b import _business, _reception, _superadmin
-from apps.leads.models import AgentChannel, ReceptionistConfig, WhatsAppAuthorization, WhatsAppEmbeddedSignup
+from apps.leads.models import AgentChannel, ReceptionistConfig, WhatsAppAuthorization, WhatsAppEmbeddedSignup, lock_waba
 from apps.leads.services import meta_graph as mg
 from apps.leads.services import receptionist_config as rc
 from apps.leads.services import whatsapp_authorizations as wa
@@ -756,6 +758,49 @@ class WritePathIsolationTests(_Base):
         channel.is_active, channel.deactivated_at = False, timezone.now()
         channel.save(update_fields=['is_active', 'deactivated_at'])
 
+class AdminWriteIsolationTests(_Base):
+    """Admin de Django: el formulario lo informa y `save()` lo garantiza."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = _business()
+        _reception(self.other)
+        es_channel = AgentChannel.objects.create(business=self.other, agent_instance=self.instance,
+                                                 phone_number_id=PHONE_2, waba_id=WABA)
+        WhatsAppEmbeddedSignup.objects.create(business=self.other, attempt_token_digest='x', status='completed',
+                                              verified_waba_id=WABA, verified_phone_number_id=PHONE_2,
+                                              channel=es_channel, expires_at=timezone.now())
+        admin_user = User.objects.create_superuser(username=f'admin-{uuid.uuid4().hex[:8]}', password='x',
+                                                   email='admin@x.test')
+        self.web = DjangoClient()
+        self.web.force_login(admin_user)
+
+    def post(self, waba, phone='5550002222'):
+        return self.web.post(reverse('admin:leads_agentchannel_add'), {
+            'provider': AgentChannel.Provider.WHATSAPP_CLOUD, 'phone_number_id': phone,
+            'agent_instance': self.instance.pk, 'business': self.business.pk, 'waba_id': waba, 'is_active': 'on',
+        })
+
+    def test_admin_add_on_the_es_waba_is_a_form_error_and_writes_nothing(self):
+        response = self.post(WABA)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Embedded Signup')
+        self.assertFalse(AgentChannel.objects.filter(business=self.business).exists())
+
+    def test_admin_add_on_a_free_or_platform_waba_still_works(self):
+        WhatsAppEmbeddedSignup.objects.all().delete()  # el canal ajeno pasa a ser asistido (WABA de plataforma)
+        response = self.post(WABA)
+        self.assertEqual(response.status_code, 302, response.content[:500])
+        self.assertTrue(AgentChannel.objects.filter(business=self.business, waba_id=WABA).exists())
+
+    def test_admin_form_bypass_is_still_rejected_by_save(self):
+        # Aunque el formulario no lo detecte (p. ej. el alta ajena aparece
+        # después del clean), save() lo rechaza bajo el lock.
+        with mock.patch('apps.leads.admin.embedded_signup_claim', return_value=None):
+            with self.assertRaises(ValidationError):
+                self.post(WABA)
+        self.assertFalse(AgentChannel.objects.filter(business=self.business).exists())
+
 # ── Recuperación y lease ─────────────────────────────────────────────────────
 
 class RecoveryTests(_Base):
@@ -894,6 +939,75 @@ class ConcurrencyTests(_World, TransactionTestCase):
             thread.join(timeout=60)
         self.assertEqual(errors, [])
         return results
+
+    def _hold_waba(self, waba, ready, release, write):
+        """Toma el lock de la WABA en otra conexión, escribe y espera para confirmar."""
+        def run():
+            try:
+                with transaction.atomic():
+                    lock_waba(waba)
+                    write()
+                    ready.set()
+                    release.wait(10)
+            finally:
+                connection.close()
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(ready.wait(10))
+        return thread
+
+    def _save_in_thread(self, channel, outcome, done):
+        def run():
+            try:
+                channel.save()
+                outcome.append('saved')
+            except ValidationError:
+                outcome.append('rejected')
+            finally:
+                done.set()
+                connection.close()
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread
+
+    def test_model_save_waits_for_an_in_flight_reservation_under_the_waba_lock(self):
+        other = _business()
+        _reception(other)
+        ready, release, done, outcome = threading.Event(), threading.Event(), threading.Event(), []
+        holder = self._hold_waba(WABA, ready, release, lambda: WhatsAppEmbeddedSignup.objects.create(
+            business=other, attempt_token_digest='x', status='exchanged', verified_waba_id=WABA,
+            verified_phone_number_id=PHONE_2, expires_at=timezone.now()))
+        saver = self._save_in_thread(AgentChannel(business=self.business, agent_instance=self.instance,
+                                                  phone_number_id=PHONE, waba_id=WABA), outcome, done)
+        # Bloqueado por el lock de la WABA: sin el lock vería "sin reserva" y guardaría.
+        self.assertFalse(done.wait(1.0))
+        release.set()
+        holder.join(10)
+        saver.join(10)
+        self.assertEqual(outcome, ['rejected'])
+        self.assertFalse(AgentChannel.objects.filter(business=self.business).exists())
+
+    def test_reservation_waits_for_an_admin_save_and_then_fails(self):
+        other = _business()
+        _reception(other)
+        other_client, _ = member(other, 'owner')
+        ready, release = threading.Event(), threading.Event()
+        holder = self._hold_waba(WABA, ready, release, lambda: AgentChannel(
+            business=self.business, agent_instance=self.instance, phone_number_id=PHONE, waba_id=WABA).save())
+        attempt = self.start(other_client)
+        self.session = FakeSession(es_routes(phone_list=phones(PHONE, PHONE_2)))
+        self.session.routes[PHONE_2] = [phone_state(pid=PHONE_2)]
+        results = []
+        worker = threading.Thread(target=lambda: (results.append(
+            self.complete(attempt, client=other_client, phone=PHONE_2).json()), connection.close()))
+        worker.start()
+        worker.join(1.0)
+        self.assertTrue(worker.is_alive())  # la reserva espera el lock de la WABA
+        release.set()
+        holder.join(10)
+        worker.join(30)
+        self.assertEqual(WhatsAppEmbeddedSignup.objects.get().failure_code, 'waba_shared_with_other_client')
+        self.assertFalse(AgentChannel.objects.filter(business=other).exists())
 
     def test_double_submit_of_the_same_code_exchanges_once(self):
         attempt = self.start()

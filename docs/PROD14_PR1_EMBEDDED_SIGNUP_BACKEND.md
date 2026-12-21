@@ -86,8 +86,29 @@ autenticar. Los POST se limitan a 5 por minuto por usuario
   | Vinculación asistida (`link_whatsapp_channel`) | Regla mínima bajo `lock_waba`. |
   | Servicio de asociación (`associate_channel` y `_associate_channel`) | Regla mínima bajo `lock_waba`, tomado antes que los locks de fila. |
   | `provision_agent` (alta de canal y `--waba-id`) | Regla mínima sobre el número al crear el canal; la asociación pasa por el servicio. |
-  | Admin de Django y shell (`AgentChannel.save`) | Red de seguridad: `ValidationError` con la regla mínima, sin lock. Desactivar o actualizar evidencia no se bloquea. `update()` y `bulk_create` no pasan por `save` (como el resto de los invariantes del modelo). |
+  | Admin de Django y shell (`AgentChannel.save`) | Regla mínima bajo `lock_waba`, en la transacción del guardado y en el mismo orden que la vinculación (instancia → WABA → fila). El formulario del admin la informa como error; la garantía es el `save`. Desactivar o guardar evidencia no se bloquea. |
 
+  - **Escrituras masivas:** ningún código de la aplicación usa `update()`,
+    `bulk_update()` o `bulk_create()` sobre `waba_id`, `phone_number_id`,
+    `business` o `is_active` de `AgentChannel` (revisado en `apps/`). Las
+    pruebas sí usan `update()` para armar estados, por eso no se bloquea.
+  - **Límites residuales (el aislamiento no es absoluto):** lo evitan
+    `QuerySet.update()`/`bulk_*` en un shell, SQL directo, `loaddata` (guarda
+    con `raw=True`, sin `save()`) y migraciones de datos con modelos
+    históricos. Todas requieren acceso de plataforma a la base o al shell; los
+    demás invariantes del modelo (instancia dedicada, dueño de la
+    autorización) tienen el mismo límite. Un alta de canal **sin WABA** sobre un
+    número reservado no toma el lock de la WABA (no la conoce); si gana la
+    carrera, la vinculación de Embedded Signup falla igual por la unicidad del
+    número activo y por el chequeo estricto.
+  - **Garantía en base de datos:** no se agrega en este PR. Una constraint
+    declarativa no puede expresar "WABA de Embedded Signup exclusiva, WABA de
+    plataforma compartible" (depende de otra tabla); haría falta un trigger
+    PL/pgSQL que duplique la regla. Con las banderas apagadas, sin vías de la
+    aplicación que la eviten y con el `save()` bajo lock, el riesgo restante es
+    error operativo con acceso directo. Se recomienda evaluarlo en el PR 3
+    (seguridad) o el PR 4 (producción), antes de habilitar la bandera en
+    producción.
   - La WABA de plataforma compartida por la vía asistida (autorización
     `platform`) sigue funcionando mientras ningún canal suyo venga de Embedded
     Signup.

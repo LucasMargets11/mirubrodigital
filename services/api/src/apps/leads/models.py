@@ -24,7 +24,7 @@ import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.db.models import F, Q
 
 from .crypto import decrypt_agent_secret, encrypt_agent_secret
@@ -214,17 +214,25 @@ class AgentChannel(models.Model):
         return f'{self.provider}:{self.phone_number_id} → business {self.business_id} ({state})'
 
     def save(self, *args, **kwargs):
-        # PROD-14 (red de seguridad, también admin de Django y shell): un canal
-        # activo de este comercio no puede tomar una WABA o un número que otro
-        # comercio vinculó o está vinculando por Embedded Signup. La WABA de
-        # plataforma compartida por la vía asistida sigue permitida.
         update_fields = kwargs.get('update_fields')
-        if self.is_active and (
-            self._state.adding or update_fields is None
-            or {'waba_id', 'phone_number_id', 'business', 'is_active'} & set(update_fields)
-        ):
-            if embedded_signup_claim(self.business_id, self.waba_id, {self.phone_number_id}) is not None:
-                raise ValidationError('La WABA o el número están vinculados por otro comercio.')
+        fields = None if self._state.adding or update_fields is None else set(update_fields)
+        # PROD-14: un canal activo no puede tomar una WABA o un número que otro
+        # comercio vinculó o está vinculando por Embedded Signup (la WABA de
+        # plataforma compartida por la vía asistida sigue permitida). Vale para
+        # TODO guardado por el ORM (servicios, admin de Django, shell) y se
+        # evalúa bajo el mismo lock por WABA que la vinculación, en el mismo
+        # orden (instancia → WABA → fila). Desactivar o guardar evidencia no se
+        # bloquea.
+        guard_waba = self.is_active and (fields is None or bool(ISOLATION_FIELDS & fields))
+        # Instancia dedicada: solo canales de su negocio, al crear el canal o al
+        # cambiarle instancia/negocio (también desde el admin de Django). Se
+        # bloquea la fila de la instancia (FOR NO KEY UPDATE, el mismo lock que
+        # `set_instance_scope`) hasta el commit: una dedicación concurrente
+        # espera a este guardado y lo ve, o este guardado espera y la ve. No se
+        # exige en otros guardados (p. ej. desactivar o registrar evidencia)
+        # para que un canal inconsistente pueda desactivarse; el acceso ya lo
+        # niega cada resolución. `update()`/`bulk_create` no pasan por acá.
+        guard_instance = fields is None or bool({'agent_instance', 'business'} & fields)
         # Invariante cross-table (PROD-04B): una autorización con dueño solo
         # sirve a canales de ese Business. Las de plataforma (sin dueño) no
         # tienen esta restricción, pero solo se asignan por administración
@@ -236,25 +244,21 @@ class AgentChannel(models.Model):
             )
             if owner is not None and owner != self.business_id:
                 raise ValidationError('La autorización de WhatsApp pertenece a otro negocio.')
-        # Instancia dedicada: solo canales de su negocio, al crear el canal o al
-        # cambiarle instancia/negocio (también desde el admin de Django). Se
-        # bloquea la fila de la instancia (FOR NO KEY UPDATE, el mismo lock que
-        # `set_instance_scope`) hasta el commit: una dedicación concurrente
-        # espera a este guardado y lo ve, o este guardado espera y la ve. No se
-        # exige en otros guardados (p. ej. desactivar o registrar evidencia)
-        # para que un canal inconsistente pueda desactivarse; el acceso ya lo
-        # niega cada resolución. `update()`/`bulk_create` no pasan por acá.
-        update_fields = kwargs.get('update_fields')
-        if not (self._state.adding or update_fields is None or {'agent_instance', 'business'} & set(update_fields)):
+        if not (guard_instance or guard_waba):
             super().save(*args, **kwargs)
             return
         with transaction.atomic():
-            dedicated = (
-                AgentInstance.objects.select_for_update(no_key=True).filter(pk=self.agent_instance_id)
-                .values_list('dedicated_business_id', flat=True).first()
-            )
-            if dedicated is not None and dedicated != self.business_id:
-                raise ValidationError('La instancia del agente está dedicada a otro negocio.')
+            if guard_instance:
+                dedicated = (
+                    AgentInstance.objects.select_for_update(no_key=True).filter(pk=self.agent_instance_id)
+                    .values_list('dedicated_business_id', flat=True).first()
+                )
+                if dedicated is not None and dedicated != self.business_id:
+                    raise ValidationError('La instancia del agente está dedicada a otro negocio.')
+            if guard_waba:
+                lock_waba(self.waba_id)
+                if embedded_signup_claim(self.business_id, self.waba_id, {self.phone_number_id}) is not None:
+                    raise ValidationError('La WABA o el número están vinculados por otro comercio.')
             super().save(*args, **kwargs)
 
 
@@ -1525,6 +1529,21 @@ class WhatsAppAuthorization(models.Model):
             if stored.exists() and stored.first() != self.owner_business_id:
                 raise ValidationError('WhatsAppAuthorization.owner_business es inmutable.')
         super().save(*args, **kwargs)
+
+
+# PROD-14: campos de AgentChannel que deciden el aislamiento por WABA.
+ISOLATION_FIELDS = frozenset({'waba_id', 'phone_number_id', 'business', 'is_active'})
+_WABA_LOCK_NAMESPACE = 0x57414241  # 'WABA'
+
+
+def lock_waba(waba_id: str) -> None:
+    """Lock consultivo de transacción por WABA (reentrante en la transacción).
+    Lo toman la vinculación, `associate_channel`, la reserva de Embedded Signup
+    y `AgentChannel.save()`. Orden global: Business → config → instancia → WABA
+    → autorización → canal. Sin WABA no hay nada que bloquear."""
+    if waba_id:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(%s, hashtext(%s))', [_WABA_LOCK_NAMESPACE, waba_id])
 
 
 def embedded_signup_claim(business_id, waba_id: str, phone_ids) -> str | None:

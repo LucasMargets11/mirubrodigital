@@ -24,7 +24,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -34,7 +34,7 @@ from apps.business.models import Business
 
 from .. import errors
 from ..crypto import AgentSecretEncryptionError
-from ..models import WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, embedded_signup_claim
+from ..models import WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, embedded_signup_claim, lock_waba
 from .receiver import resolve_channel_by_phone
 
 logger = logging.getLogger('apps.leads.receiver')
@@ -63,17 +63,8 @@ def _fail(code: str, message: str) -> WhatsAppAuthorizationError:
 # Vive en esta capa porque `_associate_channel` (la única vía que escribe
 # `waba_id` en un canal) la usa; `whatsapp_link` la reexporta.
 
-_WABA_LOCK_NAMESPACE = 0x57414241  # 'WABA'
 WABA_SHARED = ('waba_shared_with_other_client', 'La WABA alcanza canales que no son de este cliente.')
 SIGNUP_IN_PROGRESS = ('signup_in_progress', 'Hay otra conexión en curso para este número o esta WABA; reintentar luego.')
-
-
-def lock_waba(waba_id: str) -> None:
-    """Lock consultivo de transacción por WABA: serializa vinculaciones y
-    asociaciones de la misma WABA entre comercios. Reentrante en la transacción."""
-    if waba_id:
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT pg_advisory_xact_lock(%s, hashtext(%s))', [_WABA_LOCK_NAMESPACE, waba_id])
 
 
 def require_waba_isolation(business, waba_id: str, phone_ids, *, strict: bool = True) -> None:
