@@ -80,3 +80,21 @@ export const MODE_LABELS: Record<string, string> = {
     cloud_api: 'Número dedicado al agente',
     coexistence: 'Compartido con la app WhatsApp Business',
 };
+
+/** PR 3: errores de la desconexión (código del pedido o de la limpieza remota). */
+const DISCONNECT_ERROR_MESSAGES: Record<string, string> = {
+    channel_not_found: 'No encontramos ese número en este negocio. Actualizamos el estado.',
+    channel_not_active: 'Ese número ya no está activo en Mi Rubro. Actualizamos el estado.',
+    channel_managed_by_team: 'Este número lo conectó el equipo de Mi Rubro. Para quitarlo, escribile al equipo.',
+    channel_changed_concurrently: 'El número cambió mientras lo desconectábamos. Probá de nuevo.',
+    confirmation_required: 'Falta confirmar la desconexión.',
+    actor_not_authorized: 'Solo el dueño o un administrador del negocio puede desconectar WhatsApp.',
+    whatsapp_credential_unreadable: 'Falta un paso que tiene que terminar el equipo de Mi Rubro. No hace falta que hagas nada.',
+    http_429: 'Hiciste varios intentos seguidos. Esperá un minuto y volvé a probar.',
+    http_403: 'Tu rol o tu plan no permiten desconectar WhatsApp en este negocio.',
+    waba_link_in_progress: 'Hay otra conexión en curso con la misma cuenta de WhatsApp Business. Esperamos a que termine.',
+};
+
+export function disconnectErrorMessage(code: string | null | undefined): string {
+    return (code && DISCONNECT_ERROR_MESSAGES[code]) || 'No pudimos desconectar el número. Probá de nuevo en unos minutos.';
+}

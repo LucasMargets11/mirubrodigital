@@ -31,6 +31,8 @@ from .serializers import LeadSyncSerializer
 from .services.appointment_context import agent_appointment_context, appointment_context
 from .services.receiver import receive_lead_sync
 from .services.receptionist_config import agent_receptionist_config
+from .services.whatsapp_account_events import receive_account_updates
+from .services.whatsapp_credential_rejections import receive_credential_rejection
 from .services.whatsapp_authorizations import agent_whatsapp_credential
 from .throttles import AgentLeadSyncThrottle, FailClosedAgentThrottle
 
@@ -238,4 +240,42 @@ class AgentWhatsAppCredentialView(AgentIntegrationView):
                 'expires_at': body['expires_at'],
             },
         )
+        return Response(body)
+
+
+class AgentWhatsAppAccountUpdatesView(AgentIntegrationView):
+    """PROD-14 PR 3: eventos `account_update` de Meta reenviados por el agente
+    (ver `services.whatsapp_account_events`). HMAC; solo canales de la
+    instancia autenticada."""
+
+    http_method_names = ['post']
+
+    def post(self, request):
+        principal: AgentPrincipal = request.user
+        try:
+            payload = request.data
+        except drf_exceptions.ParseError:
+            raise errors.invalid_request('JSON inválido.')
+        body = receive_account_updates(principal.agent_instance, payload)
+        self._log_result('whatsapp_account_updates', 200, extra={
+            'applied': body['applied'], 'ignored': body['ignored'],
+        })
+        return Response(body)
+
+
+class AgentWhatsAppCredentialRejectionsView(AgentIntegrationView):
+    """PROD-14 PR 3.1: Meta rechazó la credencial de un canal al enviar (ver
+    `services.whatsapp_credential_rejections`). HMAC; solo canales de la
+    instancia autenticada. Nunca invalida sin confirmar."""
+
+    http_method_names = ['post']
+
+    def post(self, request):
+        principal: AgentPrincipal = request.user
+        try:
+            payload = request.data
+        except drf_exceptions.ParseError:
+            raise errors.invalid_request('JSON inválido.')
+        body = receive_credential_rejection(principal.agent_instance, payload)
+        self._log_result('whatsapp_credential_rejections', 200, extra={'result': body['result']})
         return Response(body)

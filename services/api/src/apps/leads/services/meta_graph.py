@@ -344,6 +344,16 @@ class MetaGraphClient:
         _validate_token(token)
         return self._request('POST', f'{waba_id}/subscribed_apps', bearer=token).get('success') is True
 
+    def unsubscribe_app(self, waba_id: str, token: str) -> bool:
+        """`DELETE /{WABA}/subscribed_apps` (PROD-14 PR 3): la app del token deja
+        de recibir los webhooks de esa WABA. Documentado por Meta como la forma
+        de desuscribirse; no borra la WABA, el número ni su historial. `True`
+        solo con `{"success": true}`. El llamador decide si es seguro (ningún
+        otro canal activo sobre la WABA)."""
+        _validate_id(waba_id, _WABA_RE, 'waba_id')
+        _validate_token(token)
+        return self._request('DELETE', f'{waba_id}/subscribed_apps', bearer=token).get('success') is True
+
     # Embedded Signup (PROD-14) ────────────────────────────────────────────
 
     def exchange_code(self, code: str) -> str:

@@ -197,6 +197,10 @@ def readiness(business: Business | None, *, with_state: bool = True) -> dict:
         # esperando una acción (el `attempt_id` solo se devolvía en `start`).
         body['connection'] = connection_summary(business) if enabled else None
         body['active_attempt'] = active_attempt(business) if enabled else None
+        # PR 3 (aditivo): la desconexión más reciente que importa mostrar.
+        from .whatsapp_disconnection import latest_disconnection
+
+        body['disconnection'] = latest_disconnection(business) if enabled else None
     return body
 
 
@@ -222,9 +226,20 @@ def connection_summary(business: Business | None) -> dict:
             'verified_name': phone.get('verified_name') or None,
             'onboarding_mode': mode if mode in (Mode.CLOUD_API, Mode.COEXISTENCE) else None,
             'source': 'embedded_signup' if evidence.get('source') == wl.SOURCE_EMBEDDED_SIGNUP else 'assisted',
-            'status': 'active' if wa.channel_credential_problem(channel, now) is None else 'attention_required',
+            'status': _channel_status(wa.channel_credential_problem(channel, now)),
         })
     return {'channels': items}
+
+
+# PR 3: `authorization_revoked` = Meta rechazó o retiró el acceso (o se revocó
+# localmente); el resto de los problemas locales siguen como `attention_required`.
+_REVOKED_PROBLEMS = frozenset({'whatsapp_authorization_invalid', 'whatsapp_authorization_revoked'})
+
+
+def _channel_status(problem: str | None) -> str:
+    if problem is None:
+        return 'active'
+    return 'authorization_revoked' if problem in _REVOKED_PROBLEMS else 'attention_required'
 
 
 ACTIVE_ATTEMPT_STATUSES = (Status.EXCHANGING, Status.EXCHANGED, Status.REGISTERING, Status.REGISTERED,

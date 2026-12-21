@@ -53,6 +53,8 @@ urlpatterns = [
   path('api/v1/receptionist-config/', ReceptionistConfigView.as_view(), name='receptionist-config'),
   # PROD-14: Embedded Signup de WhatsApp del comercio (apagado por defecto: 404).
   path('api/v1/whatsapp/embedded-signup/', include('apps.leads.whatsapp_embedded_signup_urls')),
+  # PROD-14 PR 3: callbacks firmados de Meta (apagados por defecto).
+  path('api/v1/meta/', include('apps.leads.meta_callback_urls')),
   path('api/v1/treasury/', include('apps.treasury.urls')),
   path('api/v1/tax-backup/', include('apps.tax_backup.urls')),
   path('api/v1/fiscal/', include('apps.fiscal.urls')),

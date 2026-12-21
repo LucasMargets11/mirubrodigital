@@ -509,22 +509,22 @@ class LeadMessagesView(_LeadPermissionsMixin, generics.ListCreateAPIView):
         try:
             message = send_staff_message(lead, serializer.validated_data['text'], user=request.user)
         except TakeoverUnavailable as exc:
-            if exc.code == 'takeover_disabled':
-                return Response(
-                    {'ok': False, 'code': exc.code, 'detail': 'El envío de mensajes no está habilitado.'},
-                    status=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-                )
-            return Response(
-                {'ok': False, 'code': exc.code, 'detail': 'El lead no tiene una conversación del agente.'},
-                status=http_status.HTTP_400_BAD_REQUEST,
-            )
+            return _takeover_unavailable_response(exc)
         return Response(
             {'ok': True, 'status': 'queued_locally', 'id': str(message.pk)},
             status=http_status.HTTP_202_ACCEPTED,
         )
 
 
+_WHATSAPP_DISCONNECTED_DETAIL = 'El número de WhatsApp de esta conversación está desconectado de Mi Rubro.'
+
+
 def _takeover_unavailable_response(exc: TakeoverUnavailable) -> Response:
+    if exc.code == 'whatsapp_disconnected':
+        return Response(
+            {'ok': False, 'code': exc.code, 'detail': _WHATSAPP_DISCONNECTED_DETAIL},
+            status=http_status.HTTP_409_CONFLICT,
+        )
     if exc.code == 'takeover_disabled':
         return Response(
             {'ok': False, 'code': exc.code, 'detail': 'El envío de mensajes no está habilitado.'},

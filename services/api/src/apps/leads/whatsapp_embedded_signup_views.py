@@ -9,6 +9,7 @@ Business = `request.business` con `X-Business-Id` explícito sin fallback:
   POST /api/v1/whatsapp/embedded-signup/attempts/<id>/complete/  canje + verificación + vinculación
   POST /api/v1/whatsapp/embedded-signup/attempts/<id>/cancel/    CANCEL / ERROR de la ventana de Meta
   POST /api/v1/whatsapp/embedded-signup/attempts/<id>/resume/    retoma desde el último paso confirmado
+  POST /api/v1/whatsapp/embedded-signup/channels/<id>/disconnect/ desconexión voluntaria (PR 3)
 
 Con `WHATSAPP_EMBEDDED_SIGNUP_ENABLED=false` todo responde 404. Respuestas con
 `Cache-Control: no-store`; nunca devuelven tokens, códigos ni digests.
@@ -27,6 +28,7 @@ from apps.accounts.permissions import HasBusinessMembership, HasEntitlement, Has
 from apps.business.entitlements import RECEPTION_AI_ENTITLEMENT
 
 from .receptionist_config_views import ExplicitBusinessMatch
+from .services import whatsapp_disconnection as wd
 from .services import whatsapp_embedded_signup as es
 
 _COMPLETE_FIELDS = frozenset({'attempt_token', 'code', 'event', 'waba_id', 'phone_number_id', 'meta_business_id'})
@@ -154,3 +156,29 @@ class EmbeddedSignupResumeView(_Base):
         except es.EmbeddedSignupError as error:
             return _error(error)
         return _respond(es.serialize(outcome.signup), es.http_status(outcome.signup, replay=outcome.replay))
+
+
+class EmbeddedSignupDisconnectView(_Base):
+    """PR 3: `{"confirm": true}`. 200 terminada; 202 con la limpieza remota
+    pendiente (el canal ya está desconectado en Mi Rubro). Idempotente."""
+    http_method_names = ['post', 'options']
+
+    def post(self, request, channel_id):
+        try:
+            data = self._body(request, frozenset({'confirm'}))
+            try:
+                parsed_id = uuid.UUID(str(channel_id))
+            except ValueError:
+                raise wd.DisconnectionError('channel_not_found', 'Número inexistente para este comercio.',
+                                            status=404) from None
+            outcome = wd.disconnect_channel(business=request.business, channel_id=parsed_id, actor=request.user,
+                                            confirm=data.get('confirm'))
+        except es.EmbeddedSignupError as error:
+            return _error(error)
+        except wd.DisconnectionError as error:
+            return _respond(error.as_body(), error.status)
+        except es.wa.WhatsAppAuthorizationError as error:
+            status = 403 if error.code == 'actor_not_authorized' else 409
+            return _respond({'code': error.code, 'detail': str(error), 'field': None, 'retryable': False}, status)
+        disconnection = outcome.disconnection
+        return _respond(wd.serialize(disconnection), 200 if disconnection.status == wd.Status.COMPLETED else 202)

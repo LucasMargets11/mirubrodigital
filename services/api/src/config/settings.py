@@ -360,6 +360,16 @@ CELERY_BEAT_SCHEDULE = {
         # vencido). No hace nada con AGENT_TAKEOVER_ENABLED=false.
         'schedule': crontab(),
     },
+    # PROD-14 PR 3: limpieza remota pendiente de desconexiones de WhatsApp.
+    'leads-retry-whatsapp-disconnections': {
+        'task': 'leads.retry_whatsapp_disconnections',
+        'schedule': crontab(minute='*/5'),
+    },
+    # PROD-14 PR 3.1: confirmación de rechazos de credencial informados por el agente.
+    'leads-retry-whatsapp-credential-rejections': {
+        'task': 'leads.retry_whatsapp_credential_rejections',
+        'schedule': crontab(minute='*/2'),
+    },
     'leads-purge-whatsapp-signup-secrets': {
         'task': 'leads.purge_whatsapp_signup_secrets',
         # Cada hora — PROD-14: cierra intentos de Embedded Signup vencidos y
@@ -540,6 +550,10 @@ WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID = os.getenv('WHATSAPP_EMBEDDED_SIGNUP_CONFIG_
 # PROD-14 — Coexistencia con la app WhatsApp Business. APAGADA por defecto: el
 # evento de coexistencia se rechaza antes de canjear el código.
 WHATSAPP_COEXISTENCE_ENABLED = os.getenv('WHATSAPP_COEXISTENCE_ENABLED', 'false').strip().lower() == 'true'
+# PROD-14 PR 3 — Callbacks firmados de Meta (desautorización y eliminación de
+# datos). APAGADOS por defecto: con false responden 404. Validan
+# `signed_request` con WHATSAPP_APP_SECRET.
+META_DATA_CALLBACKS_ENABLED = os.getenv('META_DATA_CALLBACKS_ENABLED', 'false').strip().lower() == 'true'
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
@@ -789,6 +803,8 @@ REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'].update({
     'admin_whatsapp_link': os.getenv('ADMIN_WHATSAPP_LINK_THROTTLE_RATE', '10/minute'),
     # PROD-14: POST de Embedded Signup por usuario (cada alta gasta un código de Meta).
     'whatsapp_embedded_signup': os.getenv('WHATSAPP_EMBEDDED_SIGNUP_THROTTLE_RATE', '5/minute'),
+    # PROD-14 PR 3: callbacks públicos de Meta (por IP) y desconexión (por usuario).
+    'meta_callbacks': os.getenv('META_CALLBACKS_THROTTLE_RATE', '60/minute'),
 })
 
 # ── DRF throttle scopes for public auth endpoints ───────────────────────────

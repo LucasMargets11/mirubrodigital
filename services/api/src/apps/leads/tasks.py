@@ -43,3 +43,24 @@ def purge_whatsapp_signup_secrets():
     from apps.leads.services.whatsapp_embedded_signup import purge_expired_signups
 
     return purge_expired_signups()
+
+
+@shared_task(name='leads.retry_whatsapp_disconnections', acks_late=True)
+def retry_whatsapp_disconnections():
+    from apps.leads.services.whatsapp_disconnection import retry_pending_disconnections
+
+    return retry_pending_disconnections()
+
+
+@shared_task(name='leads.confirm_whatsapp_credential_rejection', acks_late=True)
+def confirm_whatsapp_credential_rejection(rejection_id):
+    from apps.leads.services.whatsapp_credential_rejections import confirm_rejection
+
+    return confirm_rejection(rejection_id)
+
+
+@shared_task(name='leads.retry_whatsapp_credential_rejections', acks_late=True)
+def retry_whatsapp_credential_rejections():
+    from apps.leads.services.whatsapp_credential_rejections import retry_due_rejections
+
+    return retry_due_rejections()

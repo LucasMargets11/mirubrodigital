@@ -7,6 +7,7 @@ import type {
     EmbeddedSignupErrorBody,
     EmbeddedSignupReadiness,
     StartedAttempt,
+    WhatsAppDisconnection,
 } from './types';
 
 const BASE = '/api/v1/whatsapp/embedded-signup/';
@@ -28,6 +29,8 @@ export function embeddedSignupApi(businessId: number) {
         complete: (id: string, body: CompleteBody) => apiPost<EmbeddedSignupAttempt>(`${attempt(id)}complete/`, body, options),
         cancel: (id: string, body: CancelBody) => apiPost<EmbeddedSignupAttempt>(`${attempt(id)}cancel/`, body, options),
         resume: (id: string) => apiPost<EmbeddedSignupAttempt>(`${attempt(id)}resume/`, {}, options),
+        disconnect: (channelId: string) =>
+            apiPost<WhatsAppDisconnection>(`${BASE}channels/${encodeURIComponent(channelId)}/disconnect/`, { confirm: true }, options),
     };
 }
 

@@ -6,7 +6,8 @@ from django.urls import path, re_path
 
 from .ai_telemetry_views import AgentAIExecutionView
 from .views import (
-    AgentAppointmentContextView, AgentLeadSyncView, AgentReceptionistConfigView, AgentWhatsAppCredentialView,
+    AgentAppointmentContextView, AgentLeadSyncView, AgentReceptionistConfigView, AgentWhatsAppAccountUpdatesView,
+    AgentWhatsAppCredentialRejectionsView, AgentWhatsAppCredentialView,
 )
 
 urlpatterns = [
@@ -26,5 +27,12 @@ urlpatterns = [
     re_path(
         r'^channels/(?P<phone_number_id>[0-9]{1,32})/whatsapp-credential/$',
         AgentWhatsAppCredentialView.as_view(), name='agent-whatsapp-credential',
+    ),
+    # PROD-14 PR 3: account_update de Meta reenviado por el agente (HMAC).
+    path('whatsapp/account-updates/', AgentWhatsAppAccountUpdatesView.as_view(), name='agent-whatsapp-account-updates'),
+    # PROD-14 PR 3.1: rechazos de credencial de Meta informados por el agente (HMAC).
+    path(
+        'whatsapp/credential-rejections/', AgentWhatsAppCredentialRejectionsView.as_view(),
+        name='agent-whatsapp-credential-rejections',
     ),
 ]

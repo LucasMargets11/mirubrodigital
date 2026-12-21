@@ -96,7 +96,13 @@ export function useWhatsAppSignup(businessId: number) {
         // Un alta procesándose del lado del servidor se vuelve a consultar sola.
         refetchInterval: (query) => {
             const status = query.state.data?.active_attempt?.status;
-            return status && PROCESSING_STATUSES.includes(status) ? 5_000 : false;
+            if (status && PROCESSING_STATUSES.includes(status)) return 5_000;
+            // PR 3: la limpieza remota de una desconexión la hace el servidor
+            // (reintentos propios): se consulta sola mientras sigue abierta.
+            const disconnection = query.state.data?.disconnection?.status;
+            if (disconnection === 'in_progress') return 5_000;
+            if (disconnection === 'action_required') return 60_000;
+            return false;
         },
     });
 

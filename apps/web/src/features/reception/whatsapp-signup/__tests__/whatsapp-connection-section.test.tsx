@@ -16,7 +16,7 @@ import { ApiError, apiGet, apiPost } from '@/lib/api/client';
 
 import { whatsappSignupUiEnabled } from '../flags';
 import { FACEBOOK_SDK_SCRIPT_ID, __resetFacebookSdkForTests, type FacebookLoginOptions, type FacebookLoginResponse } from '../meta-sdk';
-import type { EmbeddedSignupAttempt, EmbeddedSignupReadiness, StartedAttempt } from '../types';
+import type { EmbeddedSignupAttempt, EmbeddedSignupReadiness, StartedAttempt, WhatsAppDisconnection } from '../types';
 import { WhatsAppConnectionSection } from '../whatsapp-connection-section';
 
 const getMock = vi.mocked(apiGet);
@@ -524,7 +524,7 @@ describe('estado persistido en el servidor', () => {
         expect(screen.getAllByText('Cuenta vinculada')).toHaveLength(2); // distintivo + número
         expect(screen.getByText(/no una verificación en tiempo real con Meta/)).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: /Conectar/ })).not.toBeInTheDocument();
-        expect(screen.getByText(/Para cambiar o quitar el número/)).toBeInTheDocument();
+        expect(screen.getByText(/desconectalo y conectá otro/)).toBeInTheDocument();
     });
 
     it('número en Coexistence: aclara que la atención automática no está disponible', async () => {
@@ -721,5 +721,186 @@ describe('estado de la atención automática', () => {
         await screen.findByRole('button', { name: 'Conectar WhatsApp Business' });
         await settle();
         expect(screen.queryByText('Atención automática:')).not.toBeInTheDocument();
+    });
+});
+
+
+describe('desconexión voluntaria (PR 3)', () => {
+    const CH = 'ch-9';
+    const channel = (overrides: Partial<NonNullable<EmbeddedSignupReadiness['connection']>['channels'][number]> = {}) => ({
+        id: CH, display_phone_number: '+54 9 11 4444-0000', verified_name: 'Clínica Sol', onboarding_mode: 'cloud_api' as const,
+        source: 'embedded_signup' as const, status: 'active' as const, ...overrides,
+    });
+    const disconnection = (overrides: Partial<WhatsAppDisconnection> = {}): WhatsAppDisconnection => ({
+        contract_version: 1, disconnection_id: 'd-1', channel_id: CH, display_phone_number: '+54 9 11 4444-0000',
+        status: 'completed', webhook: 'unsubscribed', attention_paused: true, error: null,
+        created_at: new Date().toISOString(), completed_at: new Date().toISOString(), ...overrides,
+    });
+    const path = `${BASE}channels/${CH}/disconnect/`;
+
+    function disconnectCalls() {
+        return postMock.mock.calls.filter(([p]) => p === path);
+    }
+
+    it('pide confirmación clara y no desconecta sin ella', async () => {
+        readinessBody = readiness({ connection: { channels: [channel()] } });
+        renderSection();
+        fireEvent.click(await screen.findByRole('button', { name: 'Desconectar de Mi Rubro' }));
+        const dialog = screen.getByRole('alertdialog');
+        expect(dialog).toHaveTextContent('¿Desconectar +54 9 11 4444-0000 de Mi Rubro?');
+        expect(dialog).toHaveTextContent('No se borra nada en WhatsApp');
+        expect(dialog).toHaveTextContent('se conservan');
+        expect(dialog).toHaveTextContent('la atención automática queda pausada');
+        fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+        expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+        expect(disconnectCalls()).toHaveLength(0);
+    });
+
+    it('confirmada: un solo pedido, estado en curso y resultado desde el servidor', async () => {
+        readinessBody = readiness({ connection: { channels: [channel()] } });
+        let resolve: (value: unknown) => void = () => undefined;
+        postHandlers[path] = () => new Promise((r) => { resolve = r; });
+        renderSection();
+        fireEvent.click(await screen.findByRole('button', { name: 'Desconectar de Mi Rubro' }));
+        const confirm = screen.getByRole('button', { name: 'Sí, desconectar' });
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+        expect(await screen.findByText(/Desconectando el número/)).toBeInTheDocument();
+        expect(disconnectCalls()).toHaveLength(1);
+        expect(disconnectCalls()[0][1]).toEqual({ confirm: true });
+        expect(disconnectCalls()[0][2]).toEqual({ headers: { 'X-Business-Id': '1' } });
+        readinessBody = readiness({ disconnection: disconnection() });
+        await act(async () => resolve(disconnection()));
+        expect(await screen.findByText('Número desconectado')).toBeInTheDocument();
+        expect(screen.getByText(/no se modificaron/)).toBeInTheDocument();
+        expect(screen.getByText('La atención automática quedó pausada.')).toBeInTheDocument();
+        // Sin número: se puede volver a conectar.
+        expect(await screen.findByRole('button', { name: 'Conectar WhatsApp Business' })).toBeInTheDocument();
+    });
+
+    it('limpieza pendiente en Meta: desconectado igual, con reintento', async () => {
+        readinessBody = readiness({
+            disconnection: disconnection({ status: 'action_required', webhook: 'pending', completed_at: null,
+                error: { code: 'meta_unavailable', retryable: true } }),
+        });
+        postHandlers[path] = () => disconnection();
+        renderSection();
+        expect(await screen.findByText('Desconectado de Mi Rubro, falta un paso con Meta')).toBeInTheDocument();
+        expect(screen.getByText(/ya no recibe respuestas de Mi Rubro/)).toBeInTheDocument();
+        readinessBody = readiness({ disconnection: disconnection() });
+        fireEvent.click(screen.getByRole('button', { name: 'Reintentar ahora' }));
+        expect(await screen.findByText('Número desconectado')).toBeInTheDocument();
+        expect(disconnectCalls()).toHaveLength(1);
+    });
+
+    it('limpieza que no puede reintentar el comercio: lo explica sin botón', async () => {
+        readinessBody = readiness({
+            disconnection: disconnection({ status: 'action_required', webhook: 'pending', completed_at: null,
+                error: { code: 'whatsapp_credential_unreadable', retryable: false } }),
+        });
+        renderSection();
+        expect(await screen.findByText(/tiene que terminar el equipo de Mi Rubro/)).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Reintentar ahora' })).not.toBeInTheDocument();
+    });
+
+    it('desconexión en curso en el servidor', async () => {
+        readinessBody = readiness({ disconnection: disconnection({ status: 'in_progress', webhook: 'pending', completed_at: null }) });
+        renderSection();
+        expect(await screen.findByText('Desconexión en curso')).toBeInTheDocument();
+    });
+
+    it('error recuperable del pedido: mensaje propio, sin detalle técnico, y se puede reintentar', async () => {
+        readinessBody = readiness({ connection: { channels: [channel()] } });
+        postHandlers[path] = () => { throw new ApiError('x', 409, { code: 'channel_changed_concurrently', detail: 'lock técnico' }); };
+        renderSection();
+        fireEvent.click(await screen.findByRole('button', { name: 'Desconectar de Mi Rubro' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Sí, desconectar' }));
+        expect(await screen.findByText('No se pudo desconectar')).toBeInTheDocument();
+        expect(screen.getByText(/cambió mientras lo desconectábamos/)).toBeInTheDocument();
+        expect(screen.queryByText(/lock técnico/)).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Desconectar de Mi Rubro' })).toBeEnabled();
+    });
+
+    it('autorización revocada por Meta: lo dice y ofrece desconectar', async () => {
+        readinessBody = readiness({ connection: { channels: [channel({ status: 'authorization_revoked' })] } });
+        renderSection();
+        expect(await screen.findAllByText('Autorización revocada')).toHaveLength(2);
+        expect(screen.getByText(/Meta ya no le permite a Mi Rubro usar este número/)).toBeInTheDocument();
+        expect(screen.getByText(/Desconectalo y volvé a conectarlo/)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Desconectar de Mi Rubro' })).toBeInTheDocument();
+    });
+
+    it('cuenta que requiere atención y números de la vía asistida: sin botón de desconectar', async () => {
+        readinessBody = readiness({ connection: { channels: [channel({ source: 'assisted', status: 'attention_required' })] } });
+        renderSection();
+        expect(await screen.findAllByText('Requiere atención')).toHaveLength(2);
+        expect(screen.queryByRole('button', { name: 'Desconectar de Mi Rubro' })).not.toBeInTheDocument();
+        expect(screen.getByText(/Para cambiar o quitar el número, escribile al equipo/)).toBeInTheDocument();
+    });
+
+    it('la limpieza en curso se actualiza sola, sin recargar', async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+            readinessBody = readiness({ disconnection: disconnection({ status: 'in_progress', webhook: 'pending', completed_at: null }) });
+            renderSection();
+            expect(await screen.findByText('Desconexión en curso')).toBeInTheDocument();
+            readinessBody = readiness({ disconnection: disconnection() });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(5_500);
+            });
+            expect(await screen.findByText('Número desconectado')).toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    describe('PR 3.1: efectos por separado', () => {
+        const steps = (overrides: Partial<NonNullable<WhatsAppDisconnection['steps']>> = {}) => ({
+            local: 'completed' as const, webhooks: 'unsubscribed' as const, meta_permissions: 'not_revoked' as const,
+            credential: 'deleted' as const, ...overrides,
+        });
+
+        it('completada: dice qué se hizo y que los permisos en Meta siguen otorgados', async () => {
+            readinessBody = readiness({ disconnection: disconnection({ steps: steps() }) });
+            renderSection();
+            expect(await screen.findByText('Número desconectado')).toBeInTheDocument();
+            expect(screen.getByText('Listo: dejamos de usar el número.')).toBeInTheDocument();
+            expect(screen.getByText('Mi Rubro dejó de recibir los avisos de Meta de esta cuenta.')).toBeInTheDocument();
+            expect(screen.getByText('Mi Rubro borró la credencial que guardaba para este número.')).toBeInTheDocument();
+            expect(screen.getByText(/Siguen otorgados en tu cuenta de Meta/)).toBeInTheDocument();
+            // Nunca presenta la desuscripción como una revocación de permisos.
+            expect(screen.queryByText(/revocamos|permisos revocados|quitamos los permisos/i)).not.toBeInTheDocument();
+        });
+
+        it('cuenta compartida con otro número: los avisos se mantienen', async () => {
+            readinessBody = readiness({
+                disconnection: disconnection({ webhook: 'kept_in_use', steps: steps({ webhooks: 'kept_in_use' }) }),
+            });
+            renderSection();
+            expect(await screen.findByText(/Se mantienen: otro número conectado/)).toBeInTheDocument();
+        });
+
+        it('pendiente con Meta: la credencial se borra al terminar', async () => {
+            readinessBody = readiness({
+                disconnection: disconnection({
+                    status: 'action_required', webhook: 'pending', completed_at: null,
+                    error: { code: 'waba_link_in_progress', retryable: true },
+                    steps: steps({ webhooks: 'pending', credential: 'pending' }),
+                }),
+            });
+            renderSection();
+            expect(await screen.findByText('Desconectado de Mi Rubro, falta un paso con Meta')).toBeInTheDocument();
+            expect(screen.getByText('Pendiente: lo reintentamos automáticamente.')).toBeInTheDocument();
+            expect(screen.getByText('Se borra cuando termine el paso con Meta.')).toBeInTheDocument();
+        });
+
+        it('la confirmación aclara que Mi Rubro no puede quitar el acceso en Meta', async () => {
+            readinessBody = readiness({ connection: { channels: [channel()] } });
+            renderSection();
+            fireEvent.click(await screen.findByRole('button', { name: 'Desconectar de Mi Rubro' }));
+            const dialog = screen.getByRole('alertdialog');
+            expect(dialog).toHaveTextContent('no puede quitártelo');
+            expect(dialog).toHaveTextContent('todavía no salieron se cancelan');
+        });
     });
 });

@@ -3,6 +3,7 @@ from django.urls import path
 
 from .whatsapp_embedded_signup_views import (
     EmbeddedSignupAttemptsView, EmbeddedSignupAttemptView, EmbeddedSignupCancelView, EmbeddedSignupCompleteView,
+    EmbeddedSignupDisconnectView,
     EmbeddedSignupReadinessView, EmbeddedSignupResumeView,
 )
 
@@ -16,4 +17,6 @@ urlpatterns = [
          name='whatsapp-embedded-signup-cancel'),
     path('attempts/<str:attempt_id>/resume/', EmbeddedSignupResumeView.as_view(),
          name='whatsapp-embedded-signup-resume'),
+    path('channels/<str:channel_id>/disconnect/', EmbeddedSignupDisconnectView.as_view(),
+         name='whatsapp-embedded-signup-disconnect'),
 ]

@@ -30,7 +30,34 @@ export type ConnectedChannel = {
     verified_name: string | null;
     onboarding_mode: OnboardingMode | null;
     source: 'embedded_signup' | 'assisted';
-    status: 'active' | 'attention_required';
+    /** PR 3 (aditivo): `authorization_revoked` = Meta retiró o rechazó el acceso. */
+    status: 'active' | 'attention_required' | 'authorization_revoked';
+};
+
+/** PR 3: desconexión voluntaria (`POST channels/<id>/disconnect/`). */
+export type WhatsAppDisconnection = {
+    contract_version: number;
+    disconnection_id: string;
+    channel_id: string;
+    display_phone_number: string | null;
+    status: 'in_progress' | 'action_required' | 'completed';
+    webhook: 'pending' | 'unsubscribed' | 'kept_in_use' | 'not_applicable' | 'access_lost' | 'unconfirmed';
+    attention_paused: boolean;
+    error: { code: string; retryable: boolean } | null;
+    /**
+     * PR 3.1: los cuatro efectos por separado. Desuscribir los webhooks NO es
+     * revocar permisos en Meta: `meta_permissions` es siempre `not_revoked`.
+     */
+    steps?: WhatsAppDisconnectionSteps;
+    created_at: string;
+    completed_at: string | null;
+};
+
+export type WhatsAppDisconnectionSteps = {
+    local: 'completed';
+    webhooks: WhatsAppDisconnection['webhook'];
+    meta_permissions: 'not_revoked';
+    credential: 'deleted' | 'pending' | 'not_owned';
 };
 
 export type EmbeddedSignupStatus =
@@ -73,6 +100,8 @@ export type EmbeddedSignupReadiness = {
     /** PR 2 (aditivo). Ausente en un backend anterior: se trata como desconocido. */
     connection?: { channels: ConnectedChannel[] } | null;
     active_attempt?: EmbeddedSignupAttempt | null;
+    /** PR 3 (aditivo): la desconexión más reciente que todavía importa mostrar. */
+    disconnection?: WhatsAppDisconnection | null;
 };
 
 /** 201 de `POST attempts/`: el token de intento llega UNA sola vez. */

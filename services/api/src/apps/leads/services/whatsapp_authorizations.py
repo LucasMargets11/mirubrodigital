@@ -20,6 +20,7 @@ Reglas:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import logging
 import re
 from dataclasses import dataclass
@@ -34,7 +35,10 @@ from apps.business.models import Business
 
 from .. import errors
 from ..crypto import AgentSecretEncryptionError
-from ..models import WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, embedded_signup_claim, lock_waba
+from ..models import (
+    WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, WhatsAppEmbeddedSignup, embedded_signup_claim,
+    lock_waba,
+)
 from .receiver import resolve_channel_by_phone
 
 logger = logging.getLogger('apps.leads.receiver')
@@ -385,8 +389,45 @@ def resolve_channel_access_token(channel_id) -> str:
 
 
 # PROD-04C: contrato de entrega al agente. Sube solo ante cambios
-# incompatibles de forma; los aditivos no lo mueven.
-AGENT_WHATSAPP_CREDENTIAL_CONTRACT_VERSION = 1
+# incompatibles de forma. PROD-14 PR 3.1: v2 agrega `connection_ref` (el
+# agente valida las claves exactas, así que no es aditivo para él: el agente
+# acepta v1 y v2 y se despliega ANTES que este cambio).
+AGENT_WHATSAPP_CREDENTIAL_CONTRACT_VERSION = 2
+
+
+def connection_ref(channel: AgentChannel | None) -> str | None:
+    """PROD-14 PR 3.1: identidad y generación de la conexión autorizada de un
+    canal. Deriva de (canal, autorización): cambia con cada vinculación (una
+    reconexión crea un canal nuevo) y con cada cambio de autorización del
+    canal; no cambia al rotar el token de la misma autorización. Opaca (sha256
+    hex, 64): no expone ids internos ni secretos y Mi Rubro la recalcula para
+    comparar. `None` si el canal no tiene autorización."""
+    if channel is None or channel.whatsapp_authorization_id is None:
+        return None
+    raw = f'mirubro-whatsapp-connection:v1:{channel.pk}:{channel.whatsapp_authorization_id}'
+    return hashlib.sha256(raw.encode('ascii')).hexdigest()
+
+
+CONNECTION_ORIGIN_EMBEDDED_SIGNUP = 'embedded_signup'
+CONNECTION_ORIGIN_ASSISTED = 'assisted'
+
+
+def is_embedded_signup_channel(channel: AgentChannel | None) -> bool:
+    """PROD-14 PR 3.1: ¿el canal se vinculó por Embedded Signup? Evidencia de
+    la vinculación o un alta vinculada/completada que lo apunta."""
+    if channel is None:
+        return False
+    evidence = channel.meta_verification if isinstance(channel.meta_verification, dict) else {}
+    return evidence.get('source') == CONNECTION_ORIGIN_EMBEDDED_SIGNUP or channel.embedded_signups.filter(
+        status__in=WhatsAppEmbeddedSignup.LINKED,
+    ).exists()
+
+
+def connection_origin(channel: AgentChannel | None) -> str:
+    """PROD-14 PR 3.1: origen de la conexión, para la regla de mensajes sin
+    `connection_ref` (anteriores a 3.1): en una conexión de Embedded Signup no
+    se puede demostrar que sea la misma con la que se escribieron."""
+    return CONNECTION_ORIGIN_EMBEDDED_SIGNUP if is_embedded_signup_channel(channel) else CONNECTION_ORIGIN_ASSISTED
 
 
 def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id: str) -> dict:
@@ -428,6 +469,8 @@ def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id:
         'waba_id': resolved.waba_id,
         'access_token': credential.access_token,
         'expires_at': credential.expires_at.isoformat() if credential.expires_at else None,
+        'connection_ref': connection_ref(resolved),
+        'connection_origin': connection_origin(resolved),
     }
 
 

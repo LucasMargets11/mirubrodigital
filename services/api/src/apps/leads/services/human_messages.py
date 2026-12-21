@@ -25,7 +25,8 @@ from django.utils import timezone
 from apps.notifications.business_notifications import on_commit_safely
 
 from .. import human_message_client as client
-from ..models import AppointmentProposal, Lead, LeadStaffMessage
+from ..models import AgentChannel, AppointmentProposal, Lead, LeadAgentState, LeadStaffMessage
+from . import whatsapp_authorizations as wa
 from .takeover import TakeoverUnavailable, conversation_id_for, takeover_enabled
 
 logger = logging.getLogger('apps.leads.human_messages')
@@ -78,17 +79,50 @@ def send_staff_message(lead: Lead, text: str, *, user) -> LeadStaffMessage:
         return enqueue_staff_message(lead, text, user=user)
 
 
+# PROD-14 PR 3.1: problemas del canal que cierran la conexión con la que se
+# escribiría (desconectado, revocado, invalidado). Uno vencido o mal
+# configurado puede repararse sin cambiar de conexión: no se bloquea acá (el
+# agente reintenta acotado y nunca lo envía por otra conexión).
+_CONNECTION_CLOSED = frozenset({
+    'channel_not_active', 'whatsapp_authorization_revoked', 'whatsapp_authorization_invalid',
+})
+CONNECTION_CLOSED_CODE = 'whatsapp_disconnected'
+CONNECTION_CHANGED_CODE = 'connection_changed'
+# Mensaje sin `connection_ref` (anterior a 3.1) en un canal de Embedded Signup:
+# no se puede demostrar que la conexión sea la original → no sale.
+CONNECTION_UNVERIFIABLE_CODE = 'connection_unverifiable'
+
+
+def _lead_channel(lead: Lead) -> AgentChannel | None:
+    state = LeadAgentState.objects.select_related('channel__whatsapp_authorization').filter(lead=lead).first()
+    return state.channel if state is not None else None
+
+
+def connection_problem(channel: AgentChannel | None, now) -> str | None:
+    """`whatsapp_disconnected` si la conexión del canal ya no puede enviar."""
+    if channel is None:
+        return None
+    return CONNECTION_CLOSED_CODE if wa.channel_credential_problem(channel, now) in _CONNECTION_CLOSED else None
+
+
 def enqueue_staff_message(lead: Lead, text: str, *, user) -> LeadStaffMessage:
     """Crea la fila `pending` del outbox y agenda el kick after-commit.
 
     Debe correr dentro de la transacción del caller (el mensaje y lo que lo
     origina se confirman juntos). No valida flag ni conversación: eso es del caller.
+
+    PROD-14 PR 3.1: el mensaje queda atado a la conexión autorizada del canal
+    del lead (`connection_ref`). Con la conexión cerrada (desconectada,
+    revocada o invalidada) no se encola: `TakeoverUnavailable('whatsapp_disconnected')`.
     """
     clean_text = _validate_text(text)
     now = timezone.now()
+    channel = _lead_channel(lead)
+    if connection_problem(channel, now):
+        raise TakeoverUnavailable(CONNECTION_CLOSED_CODE)
     message = LeadStaffMessage.objects.create(
         lead=lead, text=clean_text, occurred_at=now, created_by=user,
-        status=Status.PENDING, next_attempt_at=now,
+        status=Status.PENDING, next_attempt_at=now, connection_ref=wa.connection_ref(channel),
     )
     _kick(message.pk)
     logger.info('human_message_queued msg=%s lead=%s', message.pk, lead.pk)
@@ -154,10 +188,17 @@ def deliver_staff_message(message_id, *, send=None, now=None) -> str | None:
             kind=client.KIND_TERMINAL, error_code='conversation_unavailable',
         ), now=now)
 
+    # PROD-14 PR 3.1: solo por la conexión con la que se escribió. Cerrada o
+    # reemplazada → falla terminal identificable (el agente repite la regla).
+    stale = _stale_connection(message, now)
+    if stale is not None:
+        return _record_response(message.pk, message.attempts, client.AgentMessageResponse(
+            kind=client.KIND_TERMINAL, error_code=stale,
+        ), now=now)
     payload = client.MessagePayload(
         external_conversation_id=conversation_id, event_id=message.event_id,
         client_message_id=message.client_message_id, business_id=message.lead.business_id,
-        occurred_at=message.occurred_at, text=message.text,
+        occurred_at=message.occurred_at, text=message.text, connection_ref=message.connection_ref,
     )
     withdrawn = _withdrawn_proposal_error(message.pk)
     if withdrawn is not None:
@@ -174,6 +215,44 @@ def deliver_staff_message(message_id, *, send=None, now=None) -> str | None:
         logger.exception('human_message_send_crashed msg=%s', message.pk)
         response = client.AgentMessageResponse(kind=client.KIND_RETRYABLE, error_code='client_error')
     return _record_response(message.pk, message.attempts, response, now=now)
+
+
+def _stale_connection(message: LeadStaffMessage, now) -> str | None:
+    channel = _lead_channel(message.lead)
+    closed = connection_problem(channel, now)
+    if closed:
+        return closed
+    if message.connection_ref is None:
+        # Anterior a 3.1: canales asistidos y de plataforma siguen como antes;
+        # en Embedded Signup la identidad de la conexión no es demostrable.
+        return CONNECTION_UNVERIFIABLE_CODE if wa.is_embedded_signup_channel(channel) else None
+    if wa.connection_ref(channel) != message.connection_ref:
+        return CONNECTION_CHANGED_CODE
+    return None
+
+
+def cancel_pending_for_channel(channel: AgentChannel, *, now=None) -> int:
+    """PROD-14 PR 3.1: al cerrar la conexión de un canal, los mensajes del equipo
+    que todavía no salieron hacia el agente (`pending`) se cancelan: quedan
+    `failed` con `whatsapp_disconnected` (identificable y visible). Los que ya
+    están en vuelo (`delivering`) no se tocan: su intento termina solo, y el
+    agente no los envía por otra conexión. Bajo la transacción del llamador."""
+    now = now or timezone.now()
+    ids = list(
+        LeadStaffMessage.objects.select_for_update(skip_locked=True)
+        .filter(lead__agent_state__channel=channel, status=Status.PENDING)
+        .values_list('pk', flat=True)
+    )
+    if not ids:
+        return 0
+    LeadStaffMessage.objects.filter(pk__in=ids, status=Status.PENDING).update(
+        status=Status.FAILED, failed_at=now, next_attempt_at=None, lease_until=None,
+        last_error=CONNECTION_CLOSED_CODE,
+    )
+    for message in LeadStaffMessage.objects.filter(pk__in=ids):
+        _sync_proposal(message, now)
+    logger.warning('human_message_canceled_disconnected channel=%s count=%s', channel.pk, len(ids))
+    return len(ids)
 
 
 _WITHDRAWN_PROPOSAL_ERRORS = {

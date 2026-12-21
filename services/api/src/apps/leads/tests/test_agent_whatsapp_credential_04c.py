@@ -23,7 +23,11 @@ from .factories import SECRET, make_business, make_channel, make_credential, mak
 from .test_receiver_api import INVALID_SIGNATURE_BODY, ReceiverTestBase
 from .test_whatsapp_authorizations_04b import TOKEN, TOKEN_2, WABA, staff
 
-KEYS = {'ok', 'contract_version', 'business_id', 'phone_number_id', 'waba_id', 'access_token', 'expires_at'}
+# PROD-14 PR 3.1: contrato v2 = v1 + connection_ref + connection_origin.
+KEYS = {
+    'ok', 'contract_version', 'business_id', 'phone_number_id', 'waba_id', 'access_token', 'expires_at',
+    'connection_ref', 'connection_origin',
+}
 OTHER_PHONE = '2222222222'
 
 
@@ -62,7 +66,7 @@ class _Base(ReceiverTestBase):
         self.assertIn('X-Request-Id', response)
         body = response.json()
         self.assertEqual(set(body), KEYS)
-        self.assertEqual((body['ok'], body['contract_version']), (True, 1))
+        self.assertEqual((body['ok'], body['contract_version']), (True, 2))
         return body
 
     def denied(self, response, status_code, code):
@@ -77,9 +81,23 @@ class ContractTests(_Base):
     def test_resolves_business_from_the_number_alone(self):
         body = self.ok(self.get())
         self.assertEqual(body, {
-            'ok': True, 'contract_version': 1, 'business_id': self.business.pk,
+            'ok': True, 'contract_version': 2, 'business_id': self.business.pk,
             'phone_number_id': self.PHONE_NUMBER_ID, 'waba_id': WABA, 'access_token': TOKEN, 'expires_at': None,
+            'connection_ref': wa.connection_ref(AgentChannel.objects.get(pk=self.channel.pk)),
+            'connection_origin': 'assisted',
         })
+
+    def test_connection_origin_marks_embedded_signup_channels(self):
+        AgentChannel.objects.filter(pk=self.channel.pk).update(meta_verification={'source': 'embedded_signup'})
+        self.assertEqual(self.ok(self.get())['connection_origin'], 'embedded_signup')
+
+    def test_connection_ref_is_opaque_and_changes_with_the_authorization(self):
+        # PROD-14 PR 3.1: identidad + generación de la conexión, sin ids internos.
+        first = self.ok(self.get())['connection_ref']
+        self.assertRegex(first, r'^[0-9a-f]{64}$')
+        self.assertEqual(self.ok(self.get())['connection_ref'], first)
+        self.authorize(self.channel, token=TOKEN_2)
+        self.assertNotEqual(self.ok(self.get())['connection_ref'], first)
 
     def test_expires_at_is_delivered(self):
         expires = timezone.now() + dt.timedelta(days=30)

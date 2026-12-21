@@ -74,20 +74,26 @@ class MessagePayload:
     business_id: int
     occurred_at: dt.datetime
     text: str
+    # PROD-14 PR 3.1: conexión autorizada con la que se escribió (ver
+    # `LeadStaffMessage.connection_ref`); el agente solo lo envía por ella.
+    connection_ref: str | None = None
 
 
 def build_body(payload: MessagePayload) -> bytes:
-    """Exactamente las 5 claves del contrato, orden fijo → bytes idénticos entre reintentos."""
-    return json.dumps(
-        {
-            'event_id': str(payload.event_id).lower(),
-            'business_id': int(payload.business_id),
-            'client_message_id': str(payload.client_message_id).lower(),
-            'occurred_at': format_utc(payload.occurred_at),
-            'text': payload.text,
-        },
-        separators=(',', ':'),
-    ).encode('utf-8')
+    """Las claves del contrato, orden fijo → bytes idénticos entre reintentos.
+
+    PROD-14 PR 3.1: `connection_ref` va solo si el mensaje la tiene (el agente
+    acepta 5 o 6 claves y se despliega antes que este cambio)."""
+    body = {
+        'event_id': str(payload.event_id).lower(),
+        'business_id': int(payload.business_id),
+        'client_message_id': str(payload.client_message_id).lower(),
+        'occurred_at': format_utc(payload.occurred_at),
+        'text': payload.text,
+    }
+    if payload.connection_ref:
+        body['connection_ref'] = payload.connection_ref
+    return json.dumps(body, separators=(',', ':')).encode('utf-8')
 
 
 def message_path(base_url: str, external_conversation_id: str) -> str:

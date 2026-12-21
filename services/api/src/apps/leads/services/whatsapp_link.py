@@ -187,14 +187,25 @@ def _active_channel(phone_number_id: str, *, lock: bool = False) -> AgentChannel
     return qs.select_related('whatsapp_authorization').first()
 
 
-def _require_no_history(phone_number_id: str, channel: AgentChannel | None) -> None:
+def _require_no_history(phone_number_id: str, channel: AgentChannel | None, business: Business) -> None:
     """PROD-10C3B: un número con canales históricos (desactivados) no se vuelve
     a vincular por esta vía, para ningún comercio: ni reasignación implícita
     a otro negocio, ni una conexión nueva que eluda una desactivación o una
-    revocación. La recuperación será una operación explícita futura."""
-    if channel is None and AgentChannel.objects.filter(
+    revocación. La recuperación será una operación explícita futura.
+
+    PROD-14 PR 3: única excepción, el MISMO comercio que desconectó el número
+    por su cuenta (desconexión voluntaria registrada): puede volver a
+    conectarlo. Basta un solo canal histórico de otro comercio o desactivado
+    por el equipo (restricción) para que siga bloqueado."""
+    if channel is not None:
+        return
+    history = AgentChannel.objects.filter(
         provider=AgentChannel.Provider.WHATSAPP_CLOUD, phone_number_id=phone_number_id, is_active=False,
-    ).exists():
+    )
+    if not history.exists():
+        return
+    blocking = history.exclude(business_id=business.pk) | history.filter(business_id=business.pk, disconnection__isnull=True)
+    if blocking.exists():
         raise _fail('phone_number_unavailable', 'El número ya está vinculado y no puede vincularse acá.')
 
 
@@ -372,7 +383,7 @@ def link_whatsapp_channel(
     existing = _active_channel(phone_number_id) if isinstance(phone_number_id, str) else None
     _check_existing(existing, business=business, instance=instance, waba_id=waba_id, now=timezone.now())
     if isinstance(phone_number_id, str):
-        _require_no_history(phone_number_id, existing)
+        _require_no_history(phone_number_id, existing, business)
     _require_paused_attention(business, existing)
 
     verification = verify_whatsapp_resources(
@@ -412,7 +423,7 @@ def link_whatsapp_channel(
                 raise _fail('whatsapp_authorization_expired', 'La autorización venció durante la vinculación.')
             channel = _locked_existing(phone_number_id)
             _check_existing(channel, business=business, instance=instance, waba_id=waba_id, now=now)
-            _require_no_history(phone_number_id, channel)
+            _require_no_history(phone_number_id, channel, business)
             if attention and _makes_operational(channel):
                 raise _fail(*_PAUSE_REQUIRED)
 

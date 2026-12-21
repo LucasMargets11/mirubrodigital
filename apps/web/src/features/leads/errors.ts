@@ -24,6 +24,9 @@ export function appointmentProposalDeliveryError(code: string | null): string {
     if (code === 'conversation_not_found' || code === 'conversation_unavailable') return 'La conversación ya no está disponible.';
     if (code === 'outside_service_window') return 'La ventana de atención de WhatsApp está cerrada. Esperá un nuevo mensaje del paciente.';
     if (code === 'human_messages_disabled') return 'El envío de mensajes al paciente está deshabilitado.';
+    if (code === 'whatsapp_disconnected') return 'El número de WhatsApp de esta conversación está desconectado de Mi Rubro.';
+    if (code === 'connection_changed') return 'El número de WhatsApp se volvió a conectar: este mensaje no se envió por la conexión nueva.';
+    if (code === 'connection_unverifiable') return 'Este mensaje se escribió antes de la conexión actual del número y no se envió por ella.';
     if (code === 'message_conflict') return 'El agente rechazó el envío por un conflicto de mensaje. Intentá otra propuesta.';
     if (code === 'invalid_payload') return 'El agente no pudo procesar la propuesta. Revisá la integración.';
     if (code === 'timeout' || code === 'network_error') return 'No pudimos comunicarnos con el agente.';

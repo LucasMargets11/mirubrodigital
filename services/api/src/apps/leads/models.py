@@ -904,6 +904,11 @@ class LeadStaffMessage(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     failed_at = models.DateTimeField(null=True, blank=True)
+    # PROD-14 PR 3.1: conexión autorizada (`whatsapp_authorizations.connection_ref`)
+    # del canal del lead al escribir el mensaje. Solo sale por esa misma
+    # conexión: tras una desconexión o reconexión falla (`connection_changed`).
+    # Null = mensaje anterior a 3.1 o canal sin autorización.
+    connection_ref = models.CharField(max_length=80, null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ['created_at']
@@ -1577,6 +1582,25 @@ def embedded_signup_claim(business_id, waba_id: str, phone_ids) -> str | None:
     return None
 
 
+def waba_isolation_violations() -> list[dict]:
+    """PROD-14 PR 3: detección (solo lectura) de la regla mínima de
+    aislamiento sobre lo que hay en la base, sin importar por dónde se
+    escribió (SQL directo, `update()`/`bulk_create`, fixtures o migraciones,
+    que no pasan por `AgentChannel.save()`). Aplica a cada canal activo la
+    misma regla que las vías de servicio (`embedded_signup_claim`): un canal
+    no puede compartir WABA ni número con un canal activo vinculado por
+    Embedded Signup, ni con un alta en curso, de OTRO comercio. Las WABA de
+    plataforma compartidas entre canales asistidos no son violación.
+    Una consulta por canal activo: pensado para un chequeo programado."""
+    found = []
+    channels = AgentChannel.objects.filter(is_active=True).values_list('id', 'business_id', 'waba_id', 'phone_number_id')
+    for channel_id, business_id, waba_id, phone_number_id in channels:
+        claim = embedded_signup_claim(business_id, waba_id, [phone_number_id])
+        if claim:
+            found.append({'channel_id': str(channel_id), 'business_id': business_id, 'reason': claim})
+    return found
+
+
 class WhatsAppEmbeddedSignup(models.Model):
     """PROD-14: un intento de Embedded Signup iniciado por un usuario del comercio.
 
@@ -1706,3 +1730,232 @@ class WhatsAppEmbeddedSignup(models.Model):
     def __str__(self) -> str:
         # Nunca secretos ni digests.
         return f'WhatsAppEmbeddedSignup {self.pk} (business {self.business_id}, {self.status})'
+
+
+class WhatsAppDisconnection(models.Model):
+    """PROD-14 PR 3: desconexión voluntaria, por el comercio, de un canal de
+    WhatsApp vinculado por Embedded Signup.
+
+    La administra solo `services.whatsapp_disconnection`. La parte LOCAL
+    (canal inactivo, autorización propia revocada, atención pausada si hace
+    falta) ocurre en una sola transacción y ya bloquea al agente: la credencial
+    deja de entregarse. La parte REMOTA (desuscribir la app de los webhooks de
+    la WABA) es posterior, idempotente y reintentable; su estado queda acá.
+
+    Desconectar NO borra la cuenta de WhatsApp Business, la WABA, el número,
+    conversaciones ni leads, ni revoca el token ante Meta (Meta no documenta un
+    endpoint para revocar el token de integración del comercio): el token
+    cifrado se descarta localmente al terminar.
+    """
+
+    class Status(models.TextChoices):
+        IN_PROGRESS = 'in_progress', 'Limpieza remota en curso'
+        ACTION_REQUIRED = 'action_required', 'Limpieza remota pendiente de reintento'
+        COMPLETED = 'completed', 'Completada'
+
+    class Webhook(models.TextChoices):
+        PENDING = 'pending', 'Pendiente'
+        UNSUBSCRIBED = 'unsubscribed', 'App desuscripta de la WABA'
+        KEPT_IN_USE = 'kept_in_use', 'Se mantiene: otro canal activo usa la WABA'
+        NOT_APPLICABLE = 'not_applicable', 'No corresponde (autorización de plataforma o sin WABA)'
+        ACCESS_LOST = 'access_lost', 'Meta ya no acepta la credencial: nada que desuscribir con ella'
+        # PR 3.1: la desuscripción no se pudo confirmar dentro del plazo (o el
+        # equipo cerró el caso): la credencial se descartó igual.
+        UNCONFIRMED = 'unconfirmed', 'Desuscripción no confirmada: credencial descartada'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='whatsapp_disconnections', on_delete=models.CASCADE)
+    channel = models.OneToOneField(AgentChannel, related_name='disconnection', on_delete=models.CASCADE)
+    authorization = models.ForeignKey(
+        WhatsAppAuthorization, related_name='disconnections', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='whatsapp_disconnections', null=True, blank=True,
+        on_delete=models.SET_NULL,
+    )
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.IN_PROGRESS)
+    waba_id = models.CharField(max_length=32, blank=True, default='')
+    phone_number_id = models.CharField(max_length=32)
+    attention_paused = models.BooleanField(default=False)
+    authorization_revoked = models.BooleanField(default=False)
+    webhook = models.CharField(max_length=16, choices=Webhook.choices, default=Webhook.PENDING)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error_code = models.CharField(max_length=64, blank=True, default='')
+    lease_until = models.DateTimeField(null=True, blank=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    # PR 3.1: sin reintento automático restante (o error no reintentable):
+    # queda para el equipo (`manage.py whatsapp_disconnection_escalations`).
+    escalated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['business', '-created_at'], name='wa_disconnect_business_idx'),
+            models.Index(fields=['status', 'next_retry_at'], name='wa_disconnect_retry_idx'),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                check=Q(status__in=['in_progress', 'action_required', 'completed']), name='wa_disconnect_status_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(webhook__in=['pending', 'unsubscribed', 'kept_in_use', 'not_applicable', 'access_lost', 'unconfirmed']),
+                name='wa_disconnect_webhook_valid',
+            ),
+            # Completada ⇔ la parte remota ya se resolvió.
+            models.CheckConstraint(
+                check=(Q(status='completed') & ~Q(webhook='pending') & Q(completed_at__isnull=False))
+                | (~Q(status='completed') & Q(webhook='pending') & Q(completed_at__isnull=True)),
+                name='wa_disconnect_completed_coherent',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'WhatsAppDisconnection {self.pk} (business {self.business_id}, {self.status})'
+
+
+class MetaDataDeletionRequest(models.Model):
+    """PROD-14 PR 3: solicitud de eliminación de datos recibida de Meta
+    (Data Deletion Request Callback, `signed_request` verificado).
+
+    Meta identifica a la persona solo con su id de usuario de la app (ASID).
+    Mi Rubro no guarda datos indexados por ese id, así que la solicitud NO se
+    puede asociar automáticamente a un comercio ni a sus datos. PR 3.1: eso NO
+    significa que no haya datos (la persona pudo escribirle a un comercio por
+    WhatsApp): queda `review_pending` con `identification=unidentifiable`
+    hasta una revisión manual (`manage.py review_meta_data_deletion`), que
+    solo REGISTRA la decisión. Nada se borra automáticamente.
+
+    Del id se guarda solo un HMAC (deduplicación), nunca el valor.
+    `confirmation_code` es público por diseño (Meta se lo muestra a la persona
+    para consultar el estado). Sin datos personales ni de comercios acá.
+    """
+
+    class Status(models.TextChoices):
+        RECEIVED = 'received', 'Recibida'
+        REVIEW_PENDING = 'review_pending', 'Revisión pendiente'
+        NO_DATA_CONFIRMED = 'no_data_confirmed', 'Ausencia de datos confirmada'
+        DELETED = 'deleted', 'Eliminación completada'
+        ERROR = 'error', 'Error'
+
+    class Identification(models.TextChoices):
+        PENDING = 'pending', 'Sin evaluar'
+        UNIDENTIFIABLE = 'unidentifiable', 'Solicitante no identificable automáticamente'
+        IDENTIFIED = 'identified', 'Solicitante identificado en la revisión'
+
+    FINAL = ('no_data_confirmed', 'deleted')
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    confirmation_code = models.CharField(max_length=32, unique=True, editable=False)
+    user_digest = models.CharField(max_length=64, editable=False)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.RECEIVED)
+    identification = models.CharField(max_length=16, choices=Identification.choices, default=Identification.PENDING)
+    issued_at = models.DateTimeField(null=True, blank=True)
+    requests_count = models.PositiveIntegerField(default=1)
+    # Revisión manual (solo registro): quién, cuándo y una nota operativa sin
+    # datos personales ni de comercios.
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='meta_data_deletion_reviews', null=True, blank=True,
+        on_delete=models.SET_NULL,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField(max_length=280, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                check=Q(status__in=['received', 'review_pending', 'no_data_confirmed', 'deleted', 'error']),
+                name='meta_deletion_status_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(identification__in=['pending', 'unidentifiable', 'identified']),
+                name='meta_deletion_identification_valid',
+            ),
+            # Un estado final siempre tiene revisión registrada.
+            models.CheckConstraint(
+                check=~Q(status__in=['no_data_confirmed', 'deleted']) | Q(reviewed_at__isnull=False),
+                name='meta_deletion_final_reviewed',
+            ),
+            # Una solicitud por persona: las repetidas devuelven el mismo código.
+            models.UniqueConstraint(fields=['user_digest'], name='meta_deletion_one_per_user'),
+        ]
+
+    def __str__(self) -> str:
+        return f'MetaDataDeletionRequest {self.pk} ({self.status})'
+
+
+class WhatsAppCredentialRejection(models.Model):
+    """PROD-14 PR 3.1: Meta rechazó la credencial de un canal al enviar (lo
+    informa el agente). Un rechazo NO invalida nada por sí solo:
+
+    - `token`: código 190/102/0 (token vencido, revocado o inválido según la
+      documentación de Meta). Se confirma con `debug_token` antes de marcar la
+      autorización `invalid` (mismo bloqueo que ya usa el agente). Un rechazo
+      transitorio o no reproducible no cambia nada.
+    - `permission`: código 10, 3 o 200-299 (permiso no otorgado o quitado).
+      Queda registrado para el equipo; no se invalida automáticamente.
+
+    Las autorizaciones de plataforma (compartidas por varios comercios) nunca
+    se invalidan por esta vía: queda `recorded` para el equipo. Un rechazo de
+    una conexión anterior (`connection_ref` distinto del actual) no toca la
+    conexión vigente. Sin tokens ni respuestas de Meta.
+    """
+
+    class Category(models.TextChoices):
+        TOKEN = 'token', 'Token rechazado'
+        PERMISSION = 'permission', 'Permiso rechazado'
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pendiente de confirmación'
+        CONFIRMED = 'confirmed', 'Invalidación confirmada'
+        NOT_CONFIRMED = 'not_confirmed', 'Meta acepta la credencial'
+        INCONCLUSIVE = 'inconclusive', 'Sin confirmar: revisión del equipo'
+        RECORDED = 'recorded', 'Registrado para el equipo'
+        STALE = 'stale', 'La autorización ya no estaba vigente'
+
+    OPEN = ('pending',)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey(
+        'business.Business', related_name='whatsapp_credential_rejections', on_delete=models.CASCADE,
+    )
+    channel = models.ForeignKey(AgentChannel, related_name='credential_rejections', on_delete=models.CASCADE)
+    authorization = models.ForeignKey(
+        WhatsAppAuthorization, related_name='credential_rejections', null=True, on_delete=models.SET_NULL,
+    )
+    connection_ref = models.CharField(max_length=80)
+    category = models.CharField(max_length=16, choices=Category.choices)
+    meta_code = models.IntegerField()
+    meta_subcode = models.IntegerField(null=True, blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    reports_count = models.PositiveIntegerField(default=1)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error_code = models.CharField(max_length=64, blank=True, default='')
+    next_check_at = models.DateTimeField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['status', 'next_check_at'], name='wa_cred_reject_check_idx')]
+        constraints = [
+            models.CheckConstraint(check=Q(category__in=['token', 'permission']), name='wa_cred_reject_category_valid'),
+            models.CheckConstraint(
+                check=Q(status__in=['pending', 'confirmed', 'not_confirmed', 'inconclusive', 'recorded', 'stale']),
+                name='wa_cred_reject_status_valid',
+            ),
+            # Una confirmación abierta por conexión: los reportes repetidos suman.
+            models.UniqueConstraint(
+                fields=['connection_ref', 'category'], condition=Q(status='pending'), name='wa_cred_reject_one_open',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'WhatsAppCredentialRejection {self.pk} ({self.category}, {self.status})'
