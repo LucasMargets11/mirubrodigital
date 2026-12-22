@@ -332,7 +332,7 @@ Reglas comunes a todos:
 ### 7.2 Credencial rechazada por Meta
 - **Detección:** pestaña Credenciales, señal `whatsapp.credential_review.b<id>` y, si Meta confirmó, `channel.whatsapp_authorization_invalid.b<id>` (PROD-13F).
 - **Diagnóstico:** estado del rechazo. `pending` significa que Mi Rubro está confirmando; `confirmed`, que la autorización ya quedó inválida; `inconclusive`/`recorded`, que corresponde revisión del equipo. Revisar en la ficha la verificación vigente y la fecha.
-- **Acciones permitidas:** reverificar desde la ficha; pedir al comercio que vuelva a vincular con Embedded Signup; rotar la credencial asistida desde la ficha; registrar la resolución.
+- **Acciones permitidas:** reverificar desde la ficha; pedir al comercio que vuelva a vincular con Embedded Signup (si la credencial inválida sigue asociada a un canal activo, el comercio debe **desconectar primero** el canal desde «Mi agente»; si no, el alta se rechaza con `channel_credential_conflict`. Verificado en PR 4.3, §4.2); rotar la credencial asistida desde la ficha; registrar la resolución.
 - **Prohibido:** marcar la autorización válida a mano; reutilizar una credencial de otro comercio o de plataforma; pegar tokens en chats.
 - **Verificación:** la fila de Conexiones vuelve a «Credencial lista» y a «Verificado», con fecha nueva; la señal desaparece.
 - **Evidencia:** ids de auditoría de reverificación o rotación, y la resolución registrada.
