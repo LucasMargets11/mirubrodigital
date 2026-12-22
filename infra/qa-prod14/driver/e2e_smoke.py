@@ -1,0 +1,11 @@
+from qa_lib import *
+control('POST', '/reset')
+wamid, r = inbound('c', '5491155559001', 'Hola, soy Ana QA y quiero un turno para mañana')
+check('webhook firmado aceptado por el bot', r.status_code == 200, r.text[:120])
+sent = wait_for(lambda: sent_messages('c'), desc='respuesta enviada por Graph')
+check('respuesta enviada por la conexión de C', bool(sent), sent[-1]['body'].get('to'))
+ai = captured('api.openai.com', '/v1/responses')
+check('una llamada al modelo simulado', len(ai) >= 1, len(ai))
+lead = wait_for(lambda: q('mr', "select l.id, s.phone_e164 from leads_lead l join leads_leadagentstate s on s.lead_id=l.id where l.business_id=%s", WORLD['c']['business_id']), desc='lead en Mi Rubro')
+check('lead sincronizado en Mi Rubro (comercio C)', len(lead) == 1, lead)
+save('e2e_smoke')

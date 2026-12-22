@@ -1,0 +1,14 @@
+# PROD-14 PR 4.3 — PARCHE TEMPORAL DE ENTORNO (no es parte de la release).
+#
+# Bloqueante preexistente: apps/fiscal/migrations/0002 y 0003 usan
+# CheckConstraint(condition=...), que recién existe en Django 5.1; la imagen
+# fija django>=5.0,<5.1 → `TypeError ... unexpected keyword argument 'condition'`
+# al migrar desde cero. Esta capa reemplaza SOLO esos dos archivos por copias
+# con `check=` (misma semántica en 5.0) para poder levantar el entorno de QA.
+# La corrección real va en una rama/PR independiente (ver
+# patches/fiscal-migrations-django50.patch y el documento de QA, §5).
+ARG BASE
+FROM ${BASE}
+COPY 0002_f2_dispatch_reconcile.py 0003_voucher_discard_link_pos_attestations.py /app/src/apps/fiscal/migrations/
+LABEL mirubro.qa.parche=fiscal-0002-0003-check \
+      mirubro.desplegable=false

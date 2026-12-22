@@ -1,0 +1,118 @@
+# PROD-14 PR 4.3 — Entorno de integración DESCARTABLE (release candidata).
+#
+#   bash infra/qa-prod14/qa.sh up      (ver README.md)
+#
+# Redes:
+#   qa-internal  internal: true — SIN salida a Internet. Todos los servicios.
+#                graph.facebook.com y api.openai.com resuelven al edge (alias),
+#                que los reenvía al simulador. Ninguna llamada real es posible.
+#   qa-publish   solo el edge, para publicar puertos en 127.0.0.1 del host.
+#
+# Imágenes (construidas desde los commits candidatos, nunca del árbol de trabajo):
+#   MR_IMAGE          mirubro-api:<sha12>-qa-parche-fiscal (capa de entorno, ver patches/)
+#   BOT_IMAGE         agenterecep:<sha12>
+#   BOT_MIGRATE_IMAGE agenterecep-migrate:<sha12>
+name: prod14-qa
+
+x-mr: &mr
+  image: ${MR_IMAGE:?MR_IMAGE}
+  env_file: [./.runtime/mirubro.env, ./.runtime/overrides.env]
+  volumes: [./.runtime/certs:/qa-certs:ro]
+  networks: [qa-internal]
+  depends_on:
+    mr-postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+services:
+  mr-postgres:
+    image: postgres:16-alpine
+    env_file: [./.runtime/postgres-mr.env]
+    volumes: [mr-pgdata:/var/lib/postgresql/data, ./.runtime/backups:/backups]
+    networks: [qa-internal]
+    healthcheck: { test: ['CMD-SHELL', 'pg_isready -U mirubro -d mirubro'], interval: 3s, timeout: 3s, retries: 30 }
+
+  bot-postgres:
+    image: postgres:16-alpine
+    env_file: [./.runtime/postgres-bot.env]
+    volumes: [bot-pgdata:/var/lib/postgresql/data, ./.runtime/backups:/backups]
+    networks: [qa-internal]
+    healthcheck: { test: ['CMD-SHELL', 'pg_isready -U recepcionista -d recepcionista'], interval: 3s, timeout: 3s, retries: 30 }
+
+  redis:
+    image: redis:7-alpine
+    networks: [qa-internal]
+    healthcheck: { test: ['CMD', 'redis-cli', 'ping'], interval: 3s, timeout: 3s, retries: 30 }
+
+  mailpit:
+    image: axllent/mailpit:latest
+    networks: [qa-internal]
+
+  mock:
+    image: python:3.12-alpine
+    command: ['python', '-u', '/mock/mock_meta_openai.py']
+    volumes: [./mock:/mock:ro]
+    networks: [qa-internal]
+
+  edge:
+    image: nginx:alpine
+    volumes: [./edge/nginx.conf:/etc/nginx/nginx.conf:ro, ./.runtime/certs:/qa-certs:ro]
+    ports: ['127.0.0.1:18000:8000', '127.0.0.1:18025:8025']
+    networks:
+      qa-internal:
+        aliases: [graph.facebook.com, api.openai.com, recepcionista.qa.test, api.qa.test]
+      qa-publish: {}
+    depends_on: [mock]
+
+  mr-migrate:
+    <<: *mr
+    restart: 'no'
+    profiles: [migrate]
+    command: ['migrate']   # ENTRYPOINT de la imagen: docker-entrypoint.sh
+
+  mr-api:
+    <<: *mr
+    command: ['gunicorn', '--bind', '0.0.0.0:8000', '--workers', '3', '--timeout', '120',
+              '--access-logfile', '-', 'config.wsgi:application']
+
+  mr-worker:
+    <<: *mr
+    command: ['celery', '-A', 'config', 'worker', '-l', 'info', '-Q', 'celery', '--concurrency=2']
+
+  mr-beat:
+    <<: *mr
+    command: ['celery', '-A', 'config', 'beat', '-l', 'info', '--pidfile=/tmp/celerybeat.pid',
+              '--schedule=/tmp/celerybeat-schedule']
+
+  bot-migrate:
+    image: ${BOT_MIGRATE_IMAGE:?BOT_MIGRATE_IMAGE}
+    restart: 'no'
+    profiles: [migrate]
+    env_file: [./.runtime/recepcionista.env]
+    networks: [qa-internal]
+    depends_on: { bot-postgres: { condition: service_healthy } }
+
+  bot:
+    image: ${BOT_IMAGE:?BOT_IMAGE}
+    env_file: [./.runtime/recepcionista.env, ./.runtime/overrides-bot.env]
+    volumes: [./.runtime/certs:/qa-certs:ro]
+    networks: [qa-internal]
+    depends_on: { bot-postgres: { condition: service_healthy } }
+
+  driver:
+    # Pruebas E2E: Python + requests en la red interna, confía solo en la CA de prueba.
+    image: ${MR_IMAGE:?MR_IMAGE}
+    profiles: [driver]
+    entrypoint: ['python', '-u']
+    working_dir: /driver
+    env_file: [./.runtime/secrets.env]
+    environment: { REQUESTS_CA_BUNDLE: /qa-certs/ca.crt, QA_RUNTIME: /runtime }
+    volumes: [./driver:/driver:ro, ./.runtime:/runtime, ./.runtime/certs:/qa-certs:ro]
+    networks: [qa-internal]
+
+networks:
+  qa-internal: { internal: true }
+  qa-publish: {}
+
+volumes:
+  mr-pgdata: {}
+  bot-pgdata: {}
