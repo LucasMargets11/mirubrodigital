@@ -82,6 +82,10 @@ from apps.leads.whatsapp_connection_views import (
     AdminClientWhatsAppChannelDeactivateView, AdminClientWhatsAppChannelSubscribeView,
     AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
 )
+from apps.leads.privacy_request_views import (
+    AdminPrivacyApproveView, AdminPrivacyCloseView, AdminPrivacyDryRunView, AdminPrivacyExecuteView,
+    AdminPrivacyIdentityView, AdminPrivacyRequestDetailView, AdminPrivacyRequestsView, AdminPrivacyResolveMetaView,
+)
 from apps.leads.whatsapp_operations_views import (
     AdminWhatsAppAuditView, AdminWhatsAppChannelsView, AdminWhatsAppCredentialIncidentsView,
     AdminWhatsAppDeletionRequestsView, AdminWhatsAppDisconnectionCloseView, AdminWhatsAppDisconnectionRetryView,
@@ -188,6 +192,36 @@ urlpatterns = [
         name='platform-admin-whatsapp-deletion-requests',
     ),
     path('whatsapp/audit/', AdminWhatsAppAuditView.as_view(), name='platform-admin-whatsapp-audit'),
+    # ── WhatsApp: privacidad y eliminación (PROD-14 PR 4.2) ────────────────
+    path('whatsapp/privacy-requests/', AdminPrivacyRequestsView.as_view(), name='platform-admin-privacy-requests'),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/', AdminPrivacyRequestDetailView.as_view(),
+        name='platform-admin-privacy-request',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/identity/', AdminPrivacyIdentityView.as_view(),
+        name='platform-admin-privacy-identity',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/dry-run/', AdminPrivacyDryRunView.as_view(),
+        name='platform-admin-privacy-dry-run',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/approve/', AdminPrivacyApproveView.as_view(),
+        name='platform-admin-privacy-approve',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/execute/', AdminPrivacyExecuteView.as_view(),
+        name='platform-admin-privacy-execute',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/close/', AdminPrivacyCloseView.as_view(),
+        name='platform-admin-privacy-close',
+    ),
+    path(
+        'whatsapp/privacy-requests/<uuid:request_id>/resolve-meta/', AdminPrivacyResolveMetaView.as_view(),
+        name='platform-admin-privacy-resolve-meta',
+    ),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),
     path('subscriptions/kpis/', AdminSubscriptionKPIsView.as_view(), name='platform-admin-subscriptions-kpis'),

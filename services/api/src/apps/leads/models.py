@@ -1964,3 +1964,251 @@ class WhatsAppCredentialRejection(models.Model):
 
     def __str__(self) -> str:
         return f'WhatsAppCredentialRejection {self.pk} ({self.category}, {self.status})'
+
+
+class PrivacyRequest(models.Model):
+    """PROD-14 PR 4.2: solicitud de privacidad sobre datos de la Recepcionista IA.
+
+    Tipos implementados (ver docs/PROD14_PR4_2_PRIVACIDAD_RETENCION_ELIMINACION.md):
+    - `meta_data_deletion` (B): seguimiento de una `MetaDataDeletionRequest`.
+      Quien la pide desde Facebook NO es por eso el titular de un contacto ni
+      el dueño de un comercio: nunca se «completa». Se resuelve
+      (`scope_resolved`) por decisión explícita, con el alcance revisado y
+      todas sus hijas C (identidad verificada propia) cerradas; eso no
+      declara cumplimiento ante Meta ni cambia su estado público.
+    - `contact_data_deletion` (C): datos de UN contacto en UN comercio.
+    - `receptionist_data_deletion` (D): datos de la Recepcionista IA de UN
+      comercio (conversaciones y leads), con el canal ya desconectado.
+    La desconexión (A) es `WhatsAppDisconnection` y la baja del comercio (E)
+    queda fuera de este PR.
+
+    Nunca guarda el teléfono en claro: cifrado mientras la solicitud está
+    abierta (lo necesita la ejecución) y descartado al cerrarla; un HMAC por
+    comercio para deduplicar y los últimos 4 dígitos para mostrar. Sin
+    contenido de conversaciones en `dry_run`, `execution` ni `verification`
+    (solo categorías, cantidades, códigos y fechas).
+    """
+
+    class Kind(models.TextChoices):
+        META_DATA_DELETION = 'meta_data_deletion', 'Solicitud de eliminación de Meta'
+        CONTACT_DATA_DELETION = 'contact_data_deletion', 'Datos de un contacto'
+        RECEPTIONIST_DATA_DELETION = 'receptionist_data_deletion', 'Datos de la Recepcionista IA del comercio'
+
+    class Status(models.TextChoices):
+        RECEIVED = 'received', 'Recibida'
+        REVIEW_PENDING = 'review_pending', 'Revisión pendiente'
+        IDENTITY_VERIFIED = 'identity_verified', 'Identidad y alcance verificados'
+        DRY_RUN_READY = 'dry_run_ready', 'Simulación lista'
+        APPROVED = 'approved', 'Aprobada'
+        EXECUTING = 'executing', 'En ejecución'
+        PARTIALLY_COMPLETED = 'partially_completed', 'Ejecución parcial (error recuperable)'
+        # Solo C y D: eliminación VERIFICADA en Mi Rubro y en el agente (alcance
+        # de la Recepcionista IA). No abarca Turnos, Clientes, Meta, el
+        # proveedor de IA ni los respaldos (ver `verification.result`).
+        COMPLETED = 'completed', 'Eliminación verificada (Recepcionista IA)'
+        REJECTED = 'rejected', 'Rechazada'
+        CLOSED_NO_DATA = 'closed_no_data', 'Cerrada sin datos'
+        # Solo B: alcance revisado y todas las hijas resueltas. NO declara el
+        # cumplimiento ante Meta ni cambia el estado público de la solicitud
+        # de Meta (pendiente de validar el procedimiento).
+        SCOPE_RESOLVED = 'scope_resolved', 'Alcance resuelto (cumplimiento ante Meta sin declarar)'
+
+    class RequesterType(models.TextChoices):
+        CONTACT = 'contact', 'Titular del contacto'
+        BUSINESS_OWNER = 'business_owner', 'Dueño del comercio'
+        BUSINESS_STAFF = 'business_staff', 'Personal del comercio'
+        META_USER = 'meta_user', 'Usuario de Facebook (callback de Meta)'
+        UNKNOWN = 'unknown', 'Sin determinar'
+
+    class ReceivedVia(models.TextChoices):
+        META_CALLBACK = 'meta_callback', 'Callback de Meta'
+        EMAIL = 'email', 'Email'
+        WHATSAPP = 'whatsapp', 'WhatsApp'
+        SUPPORT_TICKET = 'support_ticket', 'Ticket de soporte'
+        OTHER = 'other', 'Otro'
+
+    class IdentityStatus(models.TextChoices):
+        UNVERIFIED = 'unverified', 'Sin verificar'
+        VERIFIED = 'verified', 'Verificada'
+        INSUFFICIENT = 'insufficient', 'Insuficiente'
+
+    OPEN = ('received', 'review_pending', 'identity_verified', 'dry_run_ready', 'approved', 'executing',
+            'partially_completed')
+    FINAL = ('completed', 'rejected', 'closed_no_data', 'scope_resolved')
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=32, choices=Kind.choices)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.RECEIVED)
+    requester_type = models.CharField(max_length=16, choices=RequesterType.choices, default=RequesterType.UNKNOWN)
+    received_via = models.CharField(max_length=16, choices=ReceivedVia.choices)
+    # SET_NULL + copia del id: la evidencia sobrevive a una futura baja (E).
+    business = models.ForeignKey(
+        'business.Business', related_name='privacy_requests', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    business_ref = models.PositiveBigIntegerField(null=True, blank=True)
+    meta_request = models.OneToOneField(
+        MetaDataDeletionRequest, related_name='privacy_request', null=True, blank=True, on_delete=models.PROTECT,
+    )
+    parent = models.ForeignKey('self', related_name='children', null=True, blank=True, on_delete=models.PROTECT)
+    # Identidad y autoridad (revisión manual registrada).
+    identity_status = models.CharField(max_length=16, choices=IdentityStatus.choices, default=IdentityStatus.UNVERIFIED)
+    identity_method = models.CharField(max_length=40, blank=True, default='')
+    authority_basis = models.CharField(max_length=40, blank=True, default='')
+    identity_evidence = models.JSONField(default=dict, blank=True)
+    identity_reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='privacy_identity_reviews', null=True, blank=True,
+        on_delete=models.SET_NULL,
+    )
+    identity_reviewed_at = models.DateTimeField(null=True, blank=True)
+    subject_phone_encrypted = models.TextField(blank=True, default='')
+    subject_digest = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    subject_last4 = models.CharField(max_length=4, blank=True, default='')
+    # Simulación (dry-run): categorías, cantidades, dependencias, impedimentos.
+    dry_run = models.JSONField(default=dict, blank=True)
+    dry_run_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    # Identidad del alcance simulado (ids técnicos y relaciones, sin contenido
+    # ni datos personales): la ejecución y sus reintentos se comparan contra
+    # esto. Interno: la API no lo expone.
+    scope_snapshot = models.JSONField(default=dict, blank=True)
+    dry_run_at = models.DateTimeField(null=True, blank=True)
+    dry_run_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='privacy_dry_runs', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    # Aprobación ligada a la huella de la simulación.
+    approved_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='privacy_approvals', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    # Ejecución coordinada (por sistema) y verificación posterior.
+    execution_key = models.UUIDField(null=True, blank=True, unique=True)
+    execution = models.JSONField(default=dict, blank=True)
+    execution_attempts = models.PositiveIntegerField(default=0)
+    last_error_code = models.CharField(max_length=64, blank=True, default='')
+    executed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='privacy_executions', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    execution_started_at = models.DateTimeField(null=True, blank=True)
+    # Arrendamiento del intento en curso: otra ejecución (o la misma
+    # solicitud) no arranca mientras no venza; vencido, un reintento retoma
+    # una ejecución interrumpida (las dos partes son idempotentes).
+    execution_lease_until = models.DateTimeField(null=True, blank=True)
+    verification = models.JSONField(default=dict, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    closed_reason = models.CharField(max_length=40, blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='privacy_requests_created', null=True, blank=True,
+        on_delete=models.SET_NULL,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['status', 'created_at'], name='privacy_req_status_idx')]
+        constraints = [
+            models.CheckConstraint(
+                check=Q(kind__in=['meta_data_deletion', 'contact_data_deletion', 'receptionist_data_deletion']),
+                name='privacy_req_kind_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(status__in=[
+                    'received', 'review_pending', 'identity_verified', 'dry_run_ready', 'approved', 'executing',
+                    'partially_completed', 'completed', 'rejected', 'closed_no_data', 'scope_resolved',
+                ]),
+                name='privacy_req_status_valid',
+            ),
+            # «Completada» solo con verificación registrada (nunca por decisión).
+            models.CheckConstraint(
+                check=~Q(status='completed') | Q(verified_at__isnull=False, completed_at__isnull=False),
+                name='privacy_req_completed_verified',
+            ),
+            # Solo C y D se completan; solo B se resuelve por alcance.
+            models.CheckConstraint(
+                check=~Q(status='completed') | ~Q(kind='meta_data_deletion'),
+                name='privacy_req_meta_never_completed',
+            ),
+            models.CheckConstraint(
+                check=~Q(status='scope_resolved') | Q(kind='meta_data_deletion'),
+                name='privacy_req_scope_resolved_only_meta',
+            ),
+            # Una Meta B solo nace de una MetaDataDeletionRequest.
+            models.CheckConstraint(
+                check=~Q(kind='meta_data_deletion') | Q(meta_request__isnull=False),
+                name='privacy_req_meta_has_request',
+            ),
+            # Más allá de la identidad, C y D exigen comercio e identidad verificada.
+            models.CheckConstraint(
+                check=Q(kind='meta_data_deletion') | Q(status__in=['received', 'review_pending', 'rejected',
+                                                                   'closed_no_data'])
+                | Q(business_ref__isnull=False, identity_status='verified'),
+                name='privacy_req_scope_needs_verified_business',
+            ),
+            models.CheckConstraint(
+                check=~Q(kind='contact_data_deletion') | Q(status__in=['received', 'review_pending', 'rejected',
+                                                                      'closed_no_data'])
+                | ~Q(subject_digest=''),
+                name='privacy_req_contact_needs_subject',
+            ),
+            # Una sola solicitud de contacto abierta por (comercio, contacto).
+            models.UniqueConstraint(
+                fields=['business_ref', 'subject_digest'],
+                condition=Q(kind='contact_data_deletion') & ~Q(subject_digest='') & Q(status__in=[
+                    'received', 'review_pending', 'identity_verified', 'dry_run_ready', 'approved', 'executing',
+                    'partially_completed',
+                ]),
+                name='privacy_req_one_open_per_contact',
+            ),
+            models.UniqueConstraint(
+                fields=['business_ref'],
+                condition=Q(kind='receptionist_data_deletion') & Q(status__in=[
+                    'received', 'review_pending', 'identity_verified', 'dry_run_ready', 'approved', 'executing',
+                    'partially_completed',
+                ]),
+                name='privacy_req_one_open_receptionist',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'PrivacyRequest {self.pk} ({self.kind}, {self.status})'
+
+
+class PrivacyErasureTombstone(models.Model):
+    """PROD-14 PR 4.2: marca de datos eliminados para que NO se recreen.
+
+    La escribe la ejecución ANTES de borrar. El receiver la consulta: un
+    `lead.sync` tardío de un lead eliminado, o de un episodio del mismo
+    contacto abierto antes del corte, se rechaza (409 `contact_erased`, que el
+    agente trata como no reintentable), y los mensajes anteriores al corte de
+    un episodio nuevo se descartan. Lo posterior al corte (el contacto que
+    vuelve a escribir) son datos nuevos y se aceptan.
+    Sin datos personales: HMAC del contacto por comercio e ids técnicos.
+    """
+
+    class Scope(models.TextChoices):
+        CONTACT = 'contact', 'Contacto'
+        BUSINESS = 'business', 'Recepcionista IA del comercio'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    business = models.ForeignKey('business.Business', related_name='privacy_tombstones', on_delete=models.CASCADE)
+    privacy_request = models.ForeignKey(
+        PrivacyRequest, related_name='tombstones', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    scope = models.CharField(max_length=16, choices=Scope.choices)
+    subject_digest = models.CharField(max_length=64, blank=True, default='')
+    cutoff_at = models.DateTimeField()
+    erased_external_lead_ids = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['business', 'subject_digest'], name='privacy_tomb_subject_idx')]
+        constraints = [
+            models.CheckConstraint(check=Q(scope__in=['contact', 'business']), name='privacy_tomb_scope_valid'),
+            models.CheckConstraint(
+                check=~Q(scope='contact') | ~Q(subject_digest=''), name='privacy_tomb_contact_has_subject',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'PrivacyErasureTombstone {self.pk} ({self.scope})'

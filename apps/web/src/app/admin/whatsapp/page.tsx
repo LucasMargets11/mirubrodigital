@@ -20,7 +20,7 @@ const TAB_SOURCES: Partial<Record<WhatsAppOpsTab, { endpoint: string; params: st
   desconexiones: { endpoint: 'disconnections', params: ['state', 'search', 'page'] },
   credenciales: { endpoint: 'credential-incidents', params: ['state', 'search', 'page'] },
   aislamiento: { endpoint: 'isolation', params: [] },
-  eliminacion: { endpoint: 'deletion-requests', params: ['state', 'page'] },
+  eliminacion: { endpoint: 'deletion-requests', params: ['state', 'page', 'pstate', 'pkind', 'ppage'] },
   auditoria: { endpoint: 'audit', params: ['action', 'search', 'page'] },
 };
 
@@ -37,9 +37,19 @@ export default async function AdminWhatsAppPage({ searchParams }: Props) {
     if (params[name]) query[name] = params[name];
   }
 
-  const [overview, data, session] = await Promise.all([
+  // Eliminación de datos: avisos de Meta (`state`, `page`) y, aparte, las
+  // solicitudes del procedimiento PR 4.2 (`pstate`, `pkind`, `ppage`).
+  const ownQuery = { ...query };
+  const privacyQuery: Record<string, string> = {};
+  for (const [name, target] of [['pstate', 'state'], ['pkind', 'kind'], ['ppage', 'page']] as const) {
+    if (ownQuery[name]) privacyQuery[target] = ownQuery[name];
+    delete ownQuery[name];
+  }
+
+  const [overview, data, privacy, session] = await Promise.all([
     getAdminWhatsAppOverview(),
-    source ? getAdminWhatsAppList<unknown>(source.endpoint, query) : Promise.resolve(null),
+    source ? getAdminWhatsAppList<unknown>(source.endpoint, ownQuery) : Promise.resolve(null),
+    tab === 'eliminacion' ? getAdminWhatsAppList<unknown>('privacy-requests', privacyQuery) : Promise.resolve(null),
     getAdminSession(),
   ]);
 
@@ -54,6 +64,7 @@ export default async function AdminWhatsAppPage({ searchParams }: Props) {
         params={query}
         overview={overview}
         data={data}
+        privacy={privacy}
         canOperate={session?.internal_role === 'superadmin'}
         canRunCheck={session?.internal_role === 'superadmin' || session?.internal_role === 'operations'}
       />

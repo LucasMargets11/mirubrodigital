@@ -589,8 +589,8 @@ def mask_code(code: str) -> str:
 
 
 def list_deletion_requests(*, state='open', page=1, page_size=DEFAULT_PAGE_SIZE, full_codes: bool = False) -> dict:
-    """Solo lectura. La eliminación efectiva y el estado `deleted` quedan para
-    PR 4.2: acá no hay ninguna operación."""
+    """Solo lectura. PR 4.2: la eliminación se gestiona como `PrivacyRequest`
+    (tipo B) vinculada; `deleted` solo lo marca la verificación de sus hijas."""
     now = timezone.now()
     qs = MetaDataDeletionRequest.objects.select_related('reviewed_by')
     if state == 'open':
@@ -601,6 +601,7 @@ def list_deletion_requests(*, state='open', page=1, page_size=DEFAULT_PAGE_SIZE,
         'id': str(i.pk),
         'confirmation_code': i.confirmation_code if full_codes else mask_code(i.confirmation_code),
         'confirmation_code_masked': not full_codes,
+        'privacy_request_id': str(i.privacy_request.pk) if hasattr(i, 'privacy_request') else None,
         'status': i.status,
         'identification': i.identification,
         'requests_count': i.requests_count,
@@ -612,7 +613,7 @@ def list_deletion_requests(*, state='open', page=1, page_size=DEFAULT_PAGE_SIZE,
     } for i in result['results']]
     return {
         'contract_version': CONTRACT_VERSION, 'evaluated_at': now.isoformat(),
-        'effective_deletion_available': False,
+        'effective_deletion_available': _deletion_execution_enabled(),
         'truncated': not evaluation['complete'], 'evaluation': evaluation, **result,
     }
 
@@ -625,6 +626,9 @@ AUDIT_SAFE_DETAIL_KEYS = frozenset({
     'source', 'reason', 'status', 'webhook', 'code', 'outcome', 'attempts', 'local_effect', 'violations',
     'trigger', 'note', 'category', 'meta_code', 'failed_step', 'failure_code', 'automatic_attention',
     'onboarding_mode', 'operation', 'changed', 'scope', 'violation_audit_id', 'previous_status',
+    # PR 4.2 (solicitudes de privacidad): tipos, conteos y códigos, sin teléfonos.
+    'kind', 'received_via', 'requester_type', 'method', 'authority', 'total_records', 'impediments', 'agent',
+    'children_completed',
 })
 AUDIT_NOTE_MAX = 280
 
@@ -881,6 +885,17 @@ def whatsapp_operational_findings(now: dt.datetime | None = None, *, violations:
             f'{DELETION_REVIEW_DUE.days} días',
         ))
 
+    # 9. PR 4.2: solicitudes de privacidad con ejecución parcial (eliminación
+    #    a medias: nunca debe quedar olvidada).
+    from apps.leads.models import PrivacyRequest
+
+    partial = PrivacyRequest.objects.filter(status=PrivacyRequest.Status.PARTIALLY_COMPLETED).count()
+    if partial:
+        findings.append(Finding(
+            WARNING, 'whatsapp.privacy_partial_execution',
+            f'{partial} solicitud(es) de privacidad con eliminación parcial pendiente de reintento',
+        ))
+
     order = {CRITICAL: 0, WARNING: 1}
     return sorted(findings, key=lambda f: (order.get(f.severity, 9), f.key))
 
@@ -941,6 +956,12 @@ def overview() -> dict:
             'detail': 'Estado registrado en Mi Rubro; esta vista no consulta a Meta ni al agente.',
         },
     }
+
+
+def _deletion_execution_enabled() -> bool:
+    from django.conf import settings
+
+    return bool(getattr(settings, 'WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED', False))
 
 
 def _alerts_enabled() -> bool:

@@ -572,6 +572,17 @@ META_DATA_CALLBACKS_ENABLED = os.getenv('META_DATA_CALLBACKS_ENABLED', 'false').
 # `receptionist_monitor` no agrega los hallazgos PROD-14 (el monitor del host no
 # los envía por email). La vista de Platform Admin los muestra siempre.
 WHATSAPP_OPS_ALERTS_ENABLED = os.getenv('WHATSAPP_OPS_ALERTS_ENABLED', 'false').strip().lower() == 'true'
+# PROD-14 PR 4.2 — Solicitudes de privacidad y eliminación (Recepcionista IA).
+# Dos banderas INDEPENDIENTES, apagadas por defecto:
+# - WHATSAPP_PRIVACY_REMOTE_ENABLED: permite consultar al agente (simulación y
+#   verificación). Apagada: la parte del agente queda «sin verificar» y eso
+#   impide aprobar o ejecutar.
+# - WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED: única puerta de toda
+#   ejecución destructiva (Mi Rubro y agente). Apagada: 403 execution_disabled.
+WHATSAPP_PRIVACY_REMOTE_ENABLED = os.getenv('WHATSAPP_PRIVACY_REMOTE_ENABLED', 'false').strip().lower() == 'true'
+WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED = (
+    os.getenv('WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED', 'false').strip().lower() == 'true'
+)
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')

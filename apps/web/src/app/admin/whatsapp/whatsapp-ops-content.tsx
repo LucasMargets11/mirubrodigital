@@ -50,15 +50,19 @@ import {
   type OpsResolutionOutcome,
   type OpsSignupRow,
   type Paged,
+  type PrivacyPage,
   type WhatsAppOpsOverview,
   type WhatsAppOpsTab,
 } from '@/lib/admin/whatsapp';
+import { PrivacyRequestsPanel } from './privacy-requests-panel';
 
 type Props = {
   tab: WhatsAppOpsTab;
   params: Record<string, string>;
   overview: WhatsAppOpsOverview | null;
   data: unknown;
+  /** Pestaña «Eliminación de datos»: solicitudes del procedimiento PR 4.2. */
+  privacy?: unknown;
   /** Superadmin: reintentar, cerrar y registrar resoluciones. */
   canOperate: boolean;
   /** Superadmin u operations: ejecutar el chequeo de aislamiento. */
@@ -198,7 +202,7 @@ function findingTab(key: string): WhatsAppOpsTab {
   if (key.startsWith('whatsapp.credential') || key.includes('credential_rejections')) return 'credenciales';
   if (key.includes('disconnection') || key.includes('pending_credentials')) return 'desconexiones';
   if (key.includes('signup')) return 'altas';
-  if (key.includes('deletion')) return 'eliminacion';
+  if (key.includes('deletion') || key.startsWith('whatsapp.privacy')) return 'eliminacion';
   if (key.startsWith('channel.') || key.includes('webhook')) return 'conexiones';
   return 'resumen';
 }
@@ -381,7 +385,7 @@ function operationError(err: unknown): string {
 
 // ── Componente principal ─────────────────────────────────────────────────────
 
-export function WhatsAppOpsContent({ tab, params, overview, data, canOperate, canRunCheck }: Props) {
+export function WhatsAppOpsContent({ tab, params, overview, data, privacy, canOperate, canRunCheck }: Props) {
   const router = useRouter();
   const [operation, setOperation] = useState<Operation | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -458,7 +462,13 @@ export function WhatsAppOpsContent({ tab, params, overview, data, canOperate, ca
           search={search} setSearch={setSearch} actions={actions} />
       )}
       {tab === 'aislamiento' && <Isolation data={data as OpsIsolation | null} actions={actions} />}
-      {tab === 'eliminacion' && <DeletionRequests data={data as OpsDeletionPage | null} params={params} go={go} />}
+      {tab === 'eliminacion' && (
+        <div className="space-y-8">
+          <PrivacyRequestsPanel data={(privacy ?? null) as PrivacyPage | null} params={params} go={go}
+            canOperate={canOperate} onDone={done} />
+          <DeletionRequests data={data as OpsDeletionPage | null} params={params} go={go} />
+        </div>
+      )}
       {tab === 'auditoria' && (
         <Audit data={data as OpsAuditPage | null} params={params} go={go} search={search} setSearch={setSearch} />
       )}
@@ -1017,12 +1027,20 @@ function DeletionRequests({ data, params, go }: { data: OpsDeletionPage | null; 
       ),
     },
     { key: 'reviewed', header: 'Revisión', render: (r) => <span className="text-sm">{r.reviewed_at ? `${when(r.reviewed_at)} · ${r.reviewed_by ?? '—'}` : '—'}</span> },
+    {
+      key: 'privacy', header: 'Procedimiento',
+      render: (r) => <span className="text-sm">{r.privacy_request_id ? 'Solicitud registrada' : 'Sin solicitud'}</span>,
+    },
   ];
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
-        Solo seguimiento. La eliminación efectiva y el estado «eliminada» se habilitan con el procedimiento aprobado
-        (PR 4.2): desde acá no se borra ni se marca nada.
+      <div>
+        <h2 className="text-base font-semibold text-slate-900">Avisos de Meta (callback de Facebook)</h2>
+        <p className="text-sm text-slate-500">
+          Registro de los avisos recibidos. Un aviso no identifica por sí solo a un contacto ni a un comercio: se gestiona
+          registrando una solicitud de privacidad. Resolver su alcance no cambia el estado de este aviso ni declara el
+          cumplimiento ante Meta: eso queda pendiente de validar el procedimiento.
+        </p>
       </div>
       <FilterBar filters={[{
         key: 'state', label: 'Abiertas', value: params.state ?? '', onChange: (v) => go({ state: v, page: '' }),

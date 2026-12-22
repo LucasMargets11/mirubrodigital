@@ -70,7 +70,7 @@ def _tab_for(key: str) -> str:
         return 'desconexiones'
     if key.startswith('whatsapp.signup') or 'signup' in key:
         return 'altas'
-    if key.startswith('whatsapp.deletion'):
+    if key.startswith('whatsapp.deletion') or key.startswith('whatsapp.privacy'):
         return 'eliminacion'
     if key.startswith('task.'):
         return 'resumen'

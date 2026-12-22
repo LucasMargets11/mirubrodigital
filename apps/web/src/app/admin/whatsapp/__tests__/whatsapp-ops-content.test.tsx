@@ -147,15 +147,17 @@ describe('WhatsAppOpsContent — PROD-14 PR 4.1', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it('la pestaña de eliminación es solo seguimiento: sin acciones', () => {
+  it('eliminación: el aviso de Meta no se borra desde la lista y la ejecución apagada no ofrece borrar', () => {
     render(
       <WhatsAppOpsContent tab="eliminacion" params={{}} overview={OVERVIEW} canOperate canRunCheck
+        privacy={{ ...page([]), execution_enabled: false, remote_enabled: false }}
         data={{ ...page([{ id: 'd1', confirmation_code: 'DEL-ABC', confirmation_code_masked: false, status: 'review_pending', identification: 'unidentifiable',
-          requests_count: 1, received_at: '2026-12-10T00:00:00Z', days_open: 11, overdue: true, reviewed_at: null, reviewed_by: null }]),
+          requests_count: 1, privacy_request_id: null, received_at: '2026-12-10T00:00:00Z', days_open: 11, overdue: true, reviewed_at: null, reviewed_by: null }]),
           effective_deletion_available: false }} />,
     );
-    expect(screen.getByText(/solo seguimiento/i)).toBeInTheDocument();
     expect(screen.getByText('DEL-ABC')).toBeInTheDocument();
+    expect(screen.getByText('Sin solicitud')).toBeInTheDocument();
+    expect(screen.getByText(/ejecución destructiva deshabilitada en este entorno/i)).toBeInTheDocument();
     expect(screen.queryAllByRole('button').filter((b) => /elimin|borrar|marcar/i.test(b.textContent ?? ''))).toHaveLength(0);
   });
 

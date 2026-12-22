@@ -7,7 +7,7 @@
  * PIN, códigos de Meta ni contenido de conversaciones; el número llega
  * enmascarado.
  */
-import { apiPost } from '@/lib/api/client';
+import { apiGet, apiPost } from '@/lib/api/client';
 
 export type WhatsAppOpsTab =
   | 'resumen'
@@ -210,6 +210,8 @@ export type OpsDeletionRow = {
   status: string;
   identification: string;
   requests_count: number;
+  /** PR 4.2: solicitud de privacidad que gestiona este aviso de Meta, si existe. */
+  privacy_request_id?: string | null;
   received_at: string | null;
   days_open: number | null;
   overdue: boolean;
@@ -260,4 +262,171 @@ export function recordWhatsAppIncidentResolution(body: {
 /** Ejecuta ahora el chequeo detectivo de aislamiento (superadmin u operations). */
 export function runWhatsAppIsolationCheck() {
   return apiPost<OpsIsolation>(`${BASE}/isolation/check/`, { confirm: true });
+}
+
+// ── PR 4.2: solicitudes de privacidad (procedimiento de eliminación) ────────
+
+export type PrivacyKind = 'meta_data_deletion' | 'contact_data_deletion' | 'receptionist_data_deletion';
+export type PrivacyStatus =
+  | 'received' | 'review_pending' | 'identity_verified' | 'dry_run_ready' | 'approved' | 'executing'
+  | 'partially_completed' | 'completed' | 'rejected' | 'closed_no_data' | 'scope_resolved';
+
+export type PrivacyOperations = {
+  identity: boolean;
+  dry_run: boolean;
+  approve: boolean;
+  execute: boolean;
+  close: boolean;
+  add_contact_request: boolean;
+  /** Solo avisos de Meta: resolver el alcance (nunca declara cumplimiento ante Meta). */
+  resolve_meta: boolean;
+};
+
+export type PrivacyRow = {
+  id: string;
+  kind: PrivacyKind;
+  status: PrivacyStatus;
+  requester_type: string;
+  received_via: string;
+  business: BusinessRef;
+  parent_id: string | null;
+  /** Enmascarado (••••XXXX) salvo para superadmin. */
+  meta_request_code: string | null;
+  /** Solo «•••• 1234»: el teléfono nunca llega al navegador. */
+  subject_masked: string | null;
+  identity: {
+    status: 'unverified' | 'verified' | 'insufficient';
+    method: string | null;
+    authority: string | null;
+    reviewed_at: string | null;
+    reviewed_by: string | null;
+  };
+  last_error_code: string | null;
+  needs_intervention: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  completed_at: string | null;
+  closed_reason: string | null;
+  operations: PrivacyOperations;
+};
+
+export type PrivacyIssue = { code: string; count?: number; detail?: string | null };
+export type PrivacyDependency = { category: string; module?: string; count?: number; action: string };
+export type PrivacyAgentScan = {
+  status: 'scanned' | 'not_checked' | 'error';
+  code?: string | null;
+  categories?: Record<string, number>;
+  newer_than_cutoff?: number;
+};
+
+export type PrivacyDryRun = {
+  scope: Record<string, unknown>;
+  cutoff_at: string;
+  mirubro: { categories: Record<string, number> };
+  agent: PrivacyAgentScan;
+  dependencies: PrivacyDependency[];
+  impediments: PrivacyIssue[];
+  not_covered: string[];
+  total_records: number;
+  agent_total_known: boolean;
+};
+
+export type PrivacyStep = { status: 'done' | 'failed'; code?: string; retryable?: boolean; counts?: Record<string, number>; at?: string; result?: string };
+
+export type PrivacyDetail = PrivacyRow & {
+  identity_evidence_reference: string | null;
+  owner_membership_verified: boolean;
+  children: { id: string; status: PrivacyStatus; business: BusinessRef; last_error_code: string | null }[];
+  children_summary: PrivacyChildrenSummary | null;
+  dry_run: PrivacyDryRun | null;
+  dry_run_fingerprint: string | null;
+  dry_run_at: string | null;
+  dry_run_by: string | null;
+  approved_fingerprint: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  execution: { agent?: PrivacyStep; mirubro?: PrivacyStep; history?: Record<string, unknown>[] } | null;
+  execution_attempts: number;
+  execution_started_at: string | null;
+  execution_lease_until: string | null;
+  executed_by: string | null;
+  verification: {
+    mirubro?: { remaining: Record<string, number>; clean: boolean };
+    agent?: PrivacyAgentScan & { clean: boolean };
+    checked_at?: string;
+    /** C y D completadas: qué se verificó y qué queda fuera. */
+    result?: PrivacyResult;
+    /** B resuelta. */
+    children?: PrivacyChildrenSummary;
+    platform_data?: string;
+    reference?: string;
+    meta_compliance?: string;
+    meta_public_status_changed?: boolean;
+  } | null;
+  verified_at: string | null;
+  execution_enabled: boolean;
+  remote_enabled: boolean;
+};
+
+export type PrivacyChildrenSummary = { total: number; by_status: Record<string, number>; open: number; partial_errors: number };
+export type PrivacyResult = {
+  scope: 'receptionist_ai_only';
+  verified_deleted: string[];
+  preserved_in_other_modules: PrivacyDependency[];
+  outside_direct_control: string[];
+  backups_pending_expiry: string[];
+  additional_review: string[];
+  all_personal_data_deleted: false;
+};
+
+export type PrivacyPage = Paged<PrivacyRow> & { execution_enabled: boolean; remote_enabled: boolean };
+
+const PRIVACY = `${BASE}/privacy-requests`;
+const pid = (id: string) => `${PRIVACY}/${encodeURIComponent(id)}`;
+
+/** Detalle (superadmin u operations). */
+export function getPrivacyRequest(id: string) {
+  return apiGet<{ request: PrivacyDetail }>(`${pid(id)}/`);
+}
+
+/** Registrar una solicitud (superadmin). */
+export function createPrivacyRequest(body: {
+  kind: PrivacyKind; received_via: string; requester_type: string; meta_request_code?: string; parent_id?: string;
+}) {
+  return apiPost<{ request: PrivacyDetail }>(`${PRIVACY}/`, { ...body, confirm: true });
+}
+
+/** Revisión de identidad y autoridad (superadmin). El teléfono viaja una sola vez y no se devuelve. */
+export function reviewPrivacyIdentity(id: string, body: {
+  decision: 'verified' | 'insufficient'; method: string; authority: string; reference: string;
+  business_id?: number; phone_e164?: string; owner_user_id?: number;
+}) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/identity/`, { ...body, confirm: true });
+}
+
+/** Simulación: no modifica datos (superadmin). */
+export function runPrivacyDryRun(id: string) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/dry-run/`, { confirm: true });
+}
+
+/** Aprobación ligada a la huella de la simulación (superadmin). */
+export function approvePrivacyRequest(id: string, fingerprint: string) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/approve/`, { fingerprint, confirm: true });
+}
+
+/** Ejecución o reintento (superadmin; bandera apagada ⇒ 403 execution_disabled). */
+export function executePrivacyRequest(id: string, fingerprint: string) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/execute/`, { fingerprint, confirm: true });
+}
+
+/** Rechazo o cierre sin datos (superadmin). */
+export function closePrivacyRequest(id: string, outcome: 'rejected' | 'closed_no_data', reason: string) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/close/`, { outcome, reason, confirm: true });
+}
+
+/** Solo superadmin. Resuelve un aviso de Meta: alcance revisado e hijas cerradas; no declara cumplimiento. */
+export function resolveMetaPrivacyRequest(id: string, body: {
+  scope_review: 'children_complete'; platform_data: 'no_platform_records' | 'platform_records_reviewed'; reference: string;
+}) {
+  return apiPost<{ request: PrivacyDetail }>(`${pid(id)}/resolve-meta/`, { ...body, confirm: true });
 }

@@ -65,6 +65,12 @@ def version_conflict() -> AgentApiError:
     return AgentApiError(409, 'version_conflict', 'Conflicto de versión o identidad del lead.')
 
 
+def contact_erased() -> AgentApiError:
+    """PROD-14 PR 4.2: datos eliminados por una solicitud de privacidad. 409 =
+    no reintentable para el agente (no recrea lo eliminado)."""
+    return AgentApiError(409, 'contact_erased', 'Datos eliminados por una solicitud de privacidad.')
+
+
 def business_mismatch() -> AgentApiError:
     return AgentApiError(409, 'business_mismatch', 'El negocio informado no coincide con el canal.')
 

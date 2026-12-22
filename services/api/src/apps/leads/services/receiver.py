@@ -394,17 +394,46 @@ def _create(agent_instance: AgentInstance, channel: AgentChannel, data: dict, pa
         return None
 
 
+def _apply_erasure_tombstones(channel: AgentChannel, data: dict) -> None:
+    """PROD-14 PR 4.2: lo eliminado por una solicitud de privacidad no se
+    recrea. Rechaza (409 `contact_erased`) un lead eliminado o un episodio del
+    mismo contacto abierto antes del corte; en un episodio nuevo descarta los
+    mensajes anteriores al corte. Lo posterior se acepta (datos nuevos)."""
+    from apps.leads.models import PrivacyErasureTombstone
+    from apps.leads.services.privacy_requests import subject_digest, tombstone_lock
+
+    tombstone_lock(channel.business_id, shared=True)
+    tombstones = list(PrivacyErasureTombstone.objects.filter(business_id=channel.business_id))
+    if not tombstones:
+        return
+    digest = subject_digest(channel.business_id, data['phone_e164'])
+    external = str(data['external_lead_id'])
+    cutoff = None
+    for tomb in tombstones:
+        if tomb.scope == PrivacyErasureTombstone.Scope.CONTACT and tomb.subject_digest != digest:
+            continue
+        if external in (tomb.erased_external_lead_ids or []) or data['opened_at'] <= tomb.cutoff_at:
+            raise errors.contact_erased()
+        cutoff = tomb.cutoff_at if cutoff is None else max(cutoff, tomb.cutoff_at)
+    if cutoff is not None:
+        data['messages'] = [m for m in data['messages'] if m['sent_at'] > cutoff]
+
+
 def receive_lead_sync(*, agent_instance: AgentInstance, data: dict) -> ReceiverResult:
     """`data` = `validated_data` de `LeadSyncSerializer` (identidad path/body ya verificada)."""
     if data['agent_instance_id'] != agent_instance.external_id:
         raise errors.AgentAuthenticationFailed('agent_instance_mismatch')
 
     channel = resolve_channel(agent_instance, data)
-    payload_hash = compute_payload_hash(data)
     version = data['version']
     now = timezone.now()
 
     with transaction.atomic():
+        # PROD-14 PR 4.2: las marcas se leen DENTRO de la transacción, con el
+        # candado compartido del comercio (ver `privacy_requests.tombstone_lock`):
+        # una marca que se está escribiendo espera a este evento o lo rechaza.
+        _apply_erasure_tombstones(channel, data)
+        payload_hash = compute_payload_hash(data)
         state = _locked_state(agent_instance, data['external_lead_id'])
         if state is None:
             created = _create(agent_instance, channel, data, payload_hash, now)
