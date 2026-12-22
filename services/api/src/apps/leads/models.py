@@ -40,6 +40,24 @@ PAYLOAD_HASH_REGEX = r'^[0-9a-f]{64}$'
 # (base64 `gAAAAA` hasta dentro de varios siglos). Barrera barata a nivel DB
 # contra persistir el secreto en claro por error.
 FERNET_TOKEN_PREFIX = 'gAAAAA'
+# YC-1: clave de identidad del número visible (Argentina: +54 9 XXXXXXXXXX y
+# +54 XXXXXXXXXX se consideran el MISMO número para detectar colisiones; no
+# se reescribe el valor guardado). Misma expresión en PostgreSQL (índice
+# único funcional) y en Python (`phone_identity_key`).
+PHONE_IDENTITY_PATTERN = r'^\+549([0-9]{10})$'
+PHONE_IDENTITY_REPLACEMENT_SQL = r'+54\1'
+_PHONE_IDENTITY_RE = re.compile(PHONE_IDENTITY_PATTERN)
+
+
+def phone_identity_key(e164: str | None) -> str | None:
+    """Clave de colisión del número visible (ver `PHONE_IDENTITY_PATTERN`).
+
+    Conservadora: solo une variantes que pueden ser el mismo número; nunca
+    decide que un fijo «sin 9» es un móvil (no se normaliza 54 → 549)."""
+    if not e164:
+        return None
+    match = _PHONE_IDENTITY_RE.fullmatch(e164)
+    return f'+54{match.group(1)}' if match else e164
 
 
 class AgentInstance(models.Model):
@@ -150,12 +168,21 @@ class AgentChannel(models.Model):
     """Número de WhatsApp (phone_number_id de Meta) atendido por una
     `AgentInstance` para un Business.
 
-    Un `(provider, phone_number_id)` puede estar activo en UN solo registro a
-    nivel global. Reasignar = desactivar el canal anterior + crear uno nuevo.
+    YC-1: un `phone_number_id` puede estar activo en UN solo registro a nivel
+    global, sin importar el proveedor (antes: por proveedor). Reasignar =
+    desactivar el canal anterior + crear uno nuevo.
+
+    `provider='ycloud'` (YC-1): número en coexistencia operado a través de
+    YCloud. Sus credenciales viven en `YCloudConnection` (nunca en
+    `WhatsAppAuthorization`), exige WABA, número visible y el
+    `phone_number_id` REAL de Meta, y su identidad (comercio, instancia,
+    número, WABA) es inmutable: reconectar = canal y conexión nuevos (trigger
+    `leads_agentchannel_ycloud_guard`, 0024).
     """
 
     class Provider(models.TextChoices):
         WHATSAPP_CLOUD = 'whatsapp_cloud', 'WhatsApp Cloud API'
+        YCLOUD = 'ycloud', 'YCloud (coexistencia)'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     provider = models.CharField(max_length=32, choices=Provider.choices, default=Provider.WHATSAPP_CLOUD)
@@ -187,6 +214,14 @@ class AgentChannel(models.Model):
     # con `whatsapp_link.channel_meta_verification`, que la descarta si
     # cambió cualquiera de ellos. Histórica: no garantiza conectividad actual.
     meta_verification = models.JSONField(null=True, blank=True, editable=False)
+    # YC-1: número visible en E.164. Obligatorio para YCloud; en canales de
+    # Meta queda vacío salvo carga explícita (`ycloud_connection
+    # --set-display-phone`): un canal activo sin este dato es «no
+    # identificable» y bloquea las altas YCloud (ver services.ycloud_connections).
+    display_phone_e164 = models.CharField(
+        max_length=16, null=True, blank=True,
+        validators=[RegexValidator(E164_REGEX, 'Número visible inválido: E.164 (+5493764123456).')],
+    )
 
     class Meta:
         ordering = ['-created_at']
@@ -194,12 +229,37 @@ class AgentChannel(models.Model):
             models.Index(fields=['business', 'is_active'], name='agent_channel_business_idx'),
         ]
         constraints = [
+            # YC-1: un número de Meta activo en un solo canal, de cualquier proveedor.
             models.UniqueConstraint(
-                fields=['provider', 'phone_number_id'], condition=Q(is_active=True),
-                name='agent_channel_active_phone_number_unique',
+                fields=['phone_number_id'], condition=Q(is_active=True),
+                name='agent_channel_active_pnid_any_provider_unique',
+            ),
+            # YC-1: el mismo número visible (54/549 unificados) activo una sola vez.
+            models.UniqueConstraint(
+                models.Func(
+                    F('display_phone_e164'), models.Value(PHONE_IDENTITY_PATTERN),
+                    models.Value(PHONE_IDENTITY_REPLACEMENT_SQL), function='regexp_replace',
+                    output_field=models.CharField(),
+                ),
+                condition=Q(is_active=True) & Q(display_phone_e164__isnull=False),
+                name='agent_channel_active_display_phone_unique',
             ),
             models.CheckConstraint(check=Q(phone_number_id__regex=PHONE_NUMBER_ID_REGEX), name='agent_channel_phone_number_id_format'),
-            models.CheckConstraint(check=Q(provider__in=['whatsapp_cloud']), name='agent_channel_provider_valid'),
+            models.CheckConstraint(
+                check=Q(provider__in=['whatsapp_cloud', 'ycloud']), name='agent_channel_provider_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(display_phone_e164__isnull=True) | Q(display_phone_e164__regex=E164_REGEX),
+                name='agent_channel_display_phone_format',
+            ),
+            # YC-1: forma de un canal YCloud (sin autorización ni evidencia de Meta).
+            models.CheckConstraint(
+                check=~Q(provider='ycloud') | (
+                    Q(display_phone_e164__isnull=False) & ~Q(waba_id='')
+                    & Q(whatsapp_authorization__isnull=True) & Q(meta_verification__isnull=True)
+                ),
+                name='agent_channel_ycloud_shape',
+            ),
             # Un canal activo no puede tener fecha de desactivación.
             models.CheckConstraint(
                 check=Q(is_active=False) | Q(deactivated_at__isnull=True), name='agent_channel_active_not_deactivated',
@@ -259,6 +319,12 @@ class AgentChannel(models.Model):
                 lock_waba(self.waba_id)
                 if embedded_signup_claim(self.business_id, self.waba_id, {self.phone_number_id}) is not None:
                     raise ValidationError('La WABA o el número están vinculados por otro comercio.')
+                # YC-1: exclusión mutua con conexiones YCloud dedicadas (la
+                # garantía es el trigger diferido de 0024; esto da un error claro).
+                if ycloud_exclusivity_conflict(
+                    self.waba_id, {self.phone_number_id}, provider=self.provider, exclude_channel=self.pk,
+                ) is not None:
+                    raise ValidationError('La WABA o el número están en uso por una conexión YCloud.')
             super().save(*args, **kwargs)
 
 
@@ -1582,6 +1648,37 @@ def embedded_signup_claim(business_id, waba_id: str, phone_ids) -> str | None:
     return None
 
 
+def ycloud_exclusivity_conflict(waba_id: str, phone_ids, *, provider: str,
+                                exclude_channel=None, business_id=None) -> str | None:
+    """YC-1: exclusión mutua entre proveedores (bajo `lock_waba`).
+
+    Una conexión YCloud es DEDICADA: su WABA y su número no pueden estar en
+    ningún otro canal activo (de cualquier comercio y proveedor, incluido el
+    mismo comercio) ni reservados por un alta de Embedded Signup en curso. La
+    regla de la WABA de plataforma compartida (vía asistida, Meta) no cambia:
+    entre canales de Meta no se agrega nada. Devuelve un código o `None`.
+    """
+    phone_ids = {p for p in phone_ids if p}
+    reach = (Q(waba_id=waba_id) if waba_id else Q(pk__in=[])) | (
+        Q(phone_number_id__in=phone_ids) if phone_ids else Q(pk__in=[])
+    )
+    active = AgentChannel.objects.filter(is_active=True).filter(reach)
+    if exclude_channel is not None:
+        active = active.exclude(pk=exclude_channel)
+    if provider == AgentChannel.Provider.YCLOUD:
+        if active.exists():
+            return 'ycloud_waba_in_use'
+        signup_reach = (Q(verified_waba_id=waba_id) if waba_id else Q(pk__in=[])) | (
+            Q(verified_phone_number_id__in=phone_ids) if phone_ids else Q(pk__in=[])
+        )
+        if WhatsAppEmbeddedSignup.objects.filter(status__in=WhatsAppEmbeddedSignup.RESERVING).filter(signup_reach).exists():
+            return 'ycloud_signup_in_progress'
+        return None
+    if active.filter(provider=AgentChannel.Provider.YCLOUD).exists():
+        return 'ycloud_connection_active'
+    return None
+
+
 def waba_isolation_violations() -> list[dict]:
     """PROD-14 PR 3.2: detección (solo lectura) de la regla de aislamiento sobre
     lo que hay en la base: pares de titularidades de comercios distintos que
@@ -2212,3 +2309,282 @@ class PrivacyErasureTombstone(models.Model):
 
     def __str__(self) -> str:
         return f'PrivacyErasureTombstone {self.pk} ({self.scope})'
+
+
+# ── YC-1: YCloud como proveedor de WhatsApp en coexistencia ─────────────────
+
+YCLOUD_ENDPOINT_REF_REGEX = r'^[0-9a-f]{64}$'
+YCLOUD_WEBHOOK_ENDPOINT_ID_REGEX = r'^[A-Za-z0-9_-]{1,64}$'
+YCLOUD_AUTHORIZATION_REF_REGEX = r'^[A-Za-z0-9][A-Za-z0-9 ._:/#-]{2,119}$'
+BUILD_REF_REGEX = r'^[A-Za-z0-9][A-Za-z0-9._:@/+-]{6,119}$'
+
+
+class YCloudConnection(models.Model):
+    """YC-1: credenciales y estado de UNA conexión YCloud de UN canal.
+
+    Cardinalidad (piloto): 1 conexión ↔ 1 `AgentChannel` (provider='ycloud')
+    ↔ 1 comercio ↔ 1 instancia del agente; como máximo una conexión no
+    revocada por comercio y por endpoint de webhook. Comercio, instancia,
+    canal y `endpoint_ref` son inmutables (trigger `leads_ycloudconnection_guard`,
+    0024): una conexión nunca se reasigna; reconectar = canal y conexión nuevos.
+
+    Identificadores (separados a propósito):
+    - del número: en el canal (`phone_number_id` REAL de Meta, `waba_id`,
+      `display_phone_e164`); nunca inventados.
+    - `endpoint_ref`: opaco, generado por Mi Rubro, solo enruta el webhook del
+      agente (`/webhooks/ycloud/<endpoint_ref>`). NO autentica nada.
+    - `webhook_endpoint_id`: id del endpoint en YCloud (lo informa el panel).
+    - `credential_generation`: sube con cada rotación de API key o secreto;
+      deriva `connection_ref` (contrato v3) e invalida aprobaciones y mensajes
+      pendientes de generaciones anteriores.
+
+    Secretos (Fernet, clave del agente): API key de YCloud y secreto de firma
+    del webhook. Nunca en `__str__`, admin, serializers, logs ni auditoría.
+
+    Estado (`status`): active | restricted (restricción de YCloud/Meta
+    registrada; se levanta solo por administración) | revoked (terminal).
+    Aprobación operativa de respuestas automáticas: `autoreply_approved_*`,
+    válida solo para la generación aprobada y con la conexión activa.
+    Tratamiento de datos: la vinculación exige la referencia a la autorización
+    escrita del comercio y la revisión registrada (antes de vincular un número
+    real, no solo antes de encender el bot). Importación de historial: siempre
+    deshabilitada.
+    """
+
+    class Status(models.TextChoices):
+        ACTIVE = 'active', 'Activa'
+        RESTRICTED = 'restricted', 'Restringida'
+        REVOKED = 'revoked', 'Revocada'
+
+    class RestrictionScope(models.TextChoices):
+        NONE = '', 'Sin restricción'
+        WABA = 'waba', 'WABA'
+        PHONE = 'phone', 'Número'
+
+    HISTORY_IMPORT_DISABLED = 'disabled'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    channel = models.OneToOneField(AgentChannel, related_name='ycloud_connection', on_delete=models.PROTECT)
+    business = models.ForeignKey('business.Business', related_name='ycloud_connections', on_delete=models.PROTECT)
+    agent_instance = models.ForeignKey(AgentInstance, related_name='ycloud_connections', on_delete=models.PROTECT)
+    endpoint_ref = models.CharField(max_length=64, unique=True, editable=False)
+    webhook_endpoint_id = models.CharField(max_length=64)
+    encrypted_api_key = models.TextField(editable=False)
+    encrypted_webhook_secret = models.TextField(editable=False)
+    credential_generation = models.PositiveIntegerField(default=1, editable=False)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE)
+    restriction_scope = models.CharField(max_length=8, choices=RestrictionScope.choices, blank=True, default='')
+    restriction_code = models.CharField(max_length=48, blank=True, default='')
+    restricted_at = models.DateTimeField(null=True, blank=True)
+    restriction_cleared_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_code = models.CharField(max_length=48, blank=True, default='')
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='+', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    autoreply_approved_at = models.DateTimeField(null=True, blank=True)
+    autoreply_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='+', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+    autoreply_approved_generation = models.PositiveIntegerField(null=True, blank=True)
+    data_processing_authorization_ref = models.CharField(max_length=120)
+    data_processing_reviewed_at = models.DateTimeField()
+    data_processing_reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='+', null=True, on_delete=models.SET_NULL,
+    )
+    history_import = models.CharField(max_length=16, default=HISTORY_IMPORT_DISABLED, editable=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='+', null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                check=Q(status__in=['active', 'restricted', 'revoked']), name='ycloud_conn_status_valid',
+            ),
+            models.CheckConstraint(check=Q(endpoint_ref__regex=YCLOUD_ENDPOINT_REF_REGEX), name='ycloud_conn_endpoint_ref_format'),
+            models.CheckConstraint(
+                check=Q(webhook_endpoint_id__regex=YCLOUD_WEBHOOK_ENDPOINT_ID_REGEX), name='ycloud_conn_endpoint_id_format',
+            ),
+            models.CheckConstraint(
+                check=Q(encrypted_api_key__startswith=FERNET_TOKEN_PREFIX), name='ycloud_conn_api_key_encrypted',
+            ),
+            models.CheckConstraint(
+                check=Q(encrypted_webhook_secret__startswith=FERNET_TOKEN_PREFIX), name='ycloud_conn_secret_encrypted',
+            ),
+            models.CheckConstraint(check=Q(credential_generation__gt=0), name='ycloud_conn_generation_positive'),
+            models.CheckConstraint(check=Q(history_import='disabled'), name='ycloud_conn_history_import_disabled'),
+            models.CheckConstraint(
+                check=Q(data_processing_authorization_ref__regex=YCLOUD_AUTHORIZATION_REF_REGEX),
+                name='ycloud_conn_data_authorization_ref',
+            ),
+            # revoked ⇔ revoked_at y código.
+            models.CheckConstraint(
+                check=(Q(status='revoked') & Q(revoked_at__isnull=False) & ~Q(revoked_code=''))
+                | (~Q(status='revoked') & Q(revoked_at__isnull=True) & Q(revoked_code='')),
+                name='ycloud_conn_revoked_coherent',
+            ),
+            # restricted ⇔ alcance, código y fecha.
+            models.CheckConstraint(
+                check=(Q(status='restricted') & ~Q(restriction_scope='') & ~Q(restriction_code='') & Q(restricted_at__isnull=False))
+                | (~Q(status='restricted') & Q(restriction_scope='') & Q(restriction_code='') & Q(restricted_at__isnull=True)),
+                name='ycloud_conn_restricted_coherent',
+            ),
+            models.CheckConstraint(
+                check=Q(restriction_scope__in=['', 'waba', 'phone']), name='ycloud_conn_restriction_scope_valid',
+            ),
+            # Aprobación completa o ausente, y nunca de una generación futura.
+            models.CheckConstraint(
+                check=(Q(autoreply_approved_at__isnull=True) & Q(autoreply_approved_generation__isnull=True))
+                | (Q(autoreply_approved_at__isnull=False) & Q(autoreply_approved_generation__isnull=False)
+                   & Q(autoreply_approved_generation__lte=F('credential_generation'))),
+                name='ycloud_conn_approval_coherent',
+            ),
+            # Piloto: una conexión no revocada por comercio y por endpoint de YCloud.
+            models.UniqueConstraint(
+                fields=['business'], condition=~Q(status='revoked'), name='ycloud_conn_one_open_per_business',
+            ),
+            models.UniqueConstraint(
+                fields=['webhook_endpoint_id'], condition=~Q(status='revoked'), name='ycloud_conn_one_open_per_endpoint',
+            ),
+        ]
+
+    def set_api_key(self, plaintext: str) -> None:
+        self.encrypted_api_key = encrypt_agent_secret(plaintext)
+
+    def get_api_key(self) -> str:
+        return decrypt_agent_secret(self.encrypted_api_key)
+
+    def set_webhook_secret(self, plaintext: str) -> None:
+        self.encrypted_webhook_secret = encrypt_agent_secret(plaintext)
+
+    def get_webhook_secret(self) -> str:
+        return decrypt_agent_secret(self.encrypted_webhook_secret)
+
+    @property
+    def autoreply_approval_current(self) -> bool:
+        return (
+            self.autoreply_approved_at is not None
+            and self.autoreply_approved_generation == self.credential_generation
+        )
+
+    def __str__(self) -> str:
+        # Nunca secretos (ni cifrados): __repr__ de Django usa __str__.
+        return f'YCloudConnection {self.pk} (business {self.business_id}, {self.status}, gen {self.credential_generation})'
+
+
+class YCloudConnectionEvent(models.Model):
+    """YC-1: evento de cuenta o número de YCloud, normalizado por el agente.
+
+    Deduplicación por `(connection, provider_event_id)` (el `id` del sobre de
+    YCloud). Se guarda solo lo necesario para decidir y auditar: tipo
+    normalizado, alcance, ids de WABA/número, fecha del proveedor y resultado.
+    Sin payloads crudos, nombres ni datos de pacientes.
+    """
+
+    class Kind(models.TextChoices):
+        WABA_RESTRICTED = 'waba_restricted', 'Restricción de la WABA'
+        WABA_DISABLED = 'waba_disabled', 'WABA deshabilitada'
+        WABA_VIOLATION = 'waba_violation', 'Infracción de políticas en la WABA'
+        WABA_REINSTATED = 'waba_reinstated', 'WABA rehabilitada'
+        WABA_REVIEW_PENDING = 'waba_review_pending', 'Revisión pendiente'
+        WABA_REVIEW_APPROVED = 'waba_review_approved', 'Revisión aprobada'
+        WABA_REVIEW_REJECTED = 'waba_review_rejected', 'Revisión rechazada'
+        WABA_DELETED = 'waba_deleted', 'WABA eliminada o desconectada'
+        ACCESS_REMOVED = 'access_removed', 'Acceso de la cuenta retirado'
+        PHONE_RESTRICTED = 'phone_restricted', 'Restricción del número'
+        PHONE_DELETED = 'phone_deleted', 'Número eliminado'
+        PHONE_QUALITY_CHANGED = 'phone_quality_changed', 'Cambio de calidad del número'
+        UNKNOWN = 'unknown', 'Evento desconocido'
+
+    class Outcome(models.TextChoices):
+        APPLIED = 'applied', 'Aplicado'
+        RECORDED = 'recorded', 'Registrado sin efecto'
+        STALE = 'stale', 'Atrasado o de una conexión anterior'
+        MISMATCH = 'mismatch', 'No corresponde a esta conexión'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    connection = models.ForeignKey(YCloudConnection, related_name='events', on_delete=models.PROTECT)
+    provider_event_id = models.CharField(max_length=128)
+    kind = models.CharField(max_length=32, choices=Kind.choices)
+    detail_code = models.CharField(max_length=64, blank=True, default='')
+    waba_id = models.CharField(max_length=32)
+    phone_number_id = models.CharField(max_length=32, blank=True, default='')
+    occurred_at = models.DateTimeField()
+    received_at = models.DateTimeField(auto_now_add=True)
+    outcome = models.CharField(max_length=16, choices=Outcome.choices)
+    effect = models.CharField(max_length=48, blank=True, default='')
+
+    class Meta:
+        ordering = ['-received_at']
+        constraints = [
+            models.UniqueConstraint(fields=['connection', 'provider_event_id'], name='ycloud_event_once_per_connection'),
+            models.CheckConstraint(
+                check=Q(outcome__in=['applied', 'recorded', 'stale', 'mismatch']), name='ycloud_event_outcome_valid',
+            ),
+            models.CheckConstraint(
+                check=Q(kind__in=[
+                    'waba_restricted', 'waba_disabled', 'waba_violation', 'waba_reinstated', 'waba_review_pending',
+                    'waba_review_approved', 'waba_review_rejected', 'waba_deleted', 'access_removed',
+                    'phone_restricted', 'phone_deleted', 'phone_quality_changed', 'unknown',
+                ]),
+                name='ycloud_event_kind_valid',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f'YCloudConnectionEvent {self.pk} ({self.kind}, {self.outcome})'
+
+
+class AgentCapabilityAttestation(models.Model):
+    """YC-1: capacidad del agente ATESTIGUADA por administración, nunca
+    declarada por el bot ni por el comercio.
+
+    Se ata a UNA credencial HMAC (`AgentCredential`): solo las solicitudes
+    firmadas con esa clave cuentan con la capacidad, así que un despliegue
+    anterior con otra clave no la hereda. Rotar la credencial del agente exige
+    atestiguar de nuevo. `contract_version` debe estar entre las versiones que
+    Mi Rubro admite (`WHATSAPP_YCLOUD_ECHO_CONTRACTS`, vacío por defecto: en
+    YC-1 no hay ninguna y no se puede registrar ninguna atestación).
+    """
+
+    class Capability(models.TextChoices):
+        YCLOUD_ECHO_HANDLING = 'ycloud_echo_handling', 'Manejo de echoes de coexistencia (YCloud)'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    agent_instance = models.ForeignKey(AgentInstance, related_name='capability_attestations', on_delete=models.PROTECT)
+    credential = models.ForeignKey(AgentCredential, related_name='capability_attestations', on_delete=models.PROTECT)
+    capability = models.CharField(max_length=32, choices=Capability.choices)
+    contract_version = models.PositiveSmallIntegerField()
+    build_ref = models.CharField(max_length=120)
+    attested_by = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='+', null=True, on_delete=models.SET_NULL)
+    attested_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name='+', null=True, blank=True, on_delete=models.SET_NULL,
+    )
+
+    class Meta:
+        ordering = ['-attested_at']
+        constraints = [
+            models.CheckConstraint(check=Q(capability__in=['ycloud_echo_handling']), name='agent_capability_valid'),
+            models.CheckConstraint(check=Q(contract_version__gt=0), name='agent_capability_contract_positive'),
+            models.CheckConstraint(check=Q(build_ref__regex=BUILD_REF_REGEX), name='agent_capability_build_ref_format'),
+            models.UniqueConstraint(
+                fields=['credential', 'capability'], condition=Q(revoked_at__isnull=True),
+                name='agent_capability_one_active_per_credential',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        credential_instance = (
+            AgentCredential.objects.filter(pk=self.credential_id).values_list('agent_instance_id', flat=True).first()
+        )
+        if credential_instance != self.agent_instance_id:
+            raise ValidationError('La credencial pertenece a otra instancia del agente.')
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        state = 'revoked' if self.revoked_at else 'active'
+        return f'AgentCapabilityAttestation {self.capability} v{self.contract_version} ({state})'

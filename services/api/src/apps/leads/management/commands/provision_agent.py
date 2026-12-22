@@ -119,7 +119,11 @@ class Command(BaseCommand):
                             help='Mover un canal DESACTIVADO a --to-instance (corrige un canal ajeno con auditoría)')
         parser.add_argument('--to-instance', metavar='EXTERNAL_ID')
         parser.add_argument('--reason', help='Motivo (obligatorio con --reassign-channel; queda auditado)')
-        parser.add_argument('--provider', choices=AgentChannel.Provider.values, default=AgentChannel.Provider.WHATSAPP_CLOUD)
+        # YC-1: los canales YCloud se crean SOLO con `ycloud_connection --link`
+        # (credenciales propias, identidad verificada y conexión en la misma transacción).
+        parser.add_argument(
+            '--provider', choices=[AgentChannel.Provider.WHATSAPP_CLOUD], default=AgentChannel.Provider.WHATSAPP_CLOUD,
+        )
         parser.add_argument('--phone-number-id')
         # ── PROD-04B: autorizaciones de WhatsApp ──
         parser.add_argument('--actor-email', help='Personal de plataforma que ejecuta (superadmin/operations)')

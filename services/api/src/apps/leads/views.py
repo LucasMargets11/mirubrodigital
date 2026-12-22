@@ -4,6 +4,9 @@
 `GET /api/v1/integrations/agent/leads/<uuid:external_lead_id>/appointment-context/`
 `GET /api/v1/integrations/agent/businesses/<id>/channels/<phone_number_id>/receptionist-config/` (PROD-03C)
 `GET /api/v1/integrations/agent/channels/<phone_number_id>/whatsapp-credential/` (PROD-04C)
+`GET /api/v1/integrations/agent/channels/<phone_number_id>/whatsapp-credential/v3/` (YC-1)
+`GET /api/v1/integrations/agent/ycloud/connections/<endpoint_ref>/webhook-secret/` (YC-1)
+`POST /api/v1/integrations/agent/whatsapp/ycloud-account-events/` (YC-1)
 
 View fina: el flag de integración, la auth HMAC, el throttle y el formato de
 respuesta viven acá; la lógica de tenant/idempotencia en
@@ -33,7 +36,8 @@ from .services.receiver import receive_lead_sync
 from .services.receptionist_config import agent_receptionist_config
 from .services.whatsapp_account_events import receive_account_updates
 from .services.whatsapp_credential_rejections import receive_credential_rejection
-from .services.whatsapp_authorizations import agent_whatsapp_credential
+from .services.whatsapp_authorizations import agent_whatsapp_credential, agent_whatsapp_credential_v3
+from .services.ycloud_connections import agent_webhook_secret, receive_ycloud_account_events
 from .throttles import AgentLeadSyncThrottle, FailClosedAgentThrottle
 
 logger = logging.getLogger('apps.leads.receiver')
@@ -200,6 +204,7 @@ class AgentReceptionistConfigView(AgentIntegrationView):
         principal: AgentPrincipal = request.user
         body = agent_receptionist_config(
             principal.agent_instance, phone_number_id=phone_number_id, business_id=int(business_id),
+            credential=principal.credential,
         )
         self._log_result(
             'receptionist_config', 200, extra={
@@ -278,4 +283,74 @@ class AgentWhatsAppCredentialRejectionsView(AgentIntegrationView):
             raise errors.invalid_request('JSON inválido.')
         body = receive_credential_rejection(principal.agent_instance, payload)
         self._log_result('whatsapp_credential_rejections', 200, extra={'result': body['result']})
+        return Response(body)
+
+
+# ── YC-1: contrato v3 y YCloud ───────────────────────────────────────────────
+
+class _V3Gate:
+    """Las rutas v3/YCloud existen solo con AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED
+    (503 como el resto de la integración apagada). El contrato v2 no depende
+    de esta bandera."""
+
+    def initial(self, request, *args, **kwargs):
+        if not getattr(settings, 'AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED', False):
+            self._started = time.monotonic()
+            raise errors.unavailable()
+        super().initial(request, *args, **kwargs)
+
+
+class _NoStoreSecretView(AgentIntegrationView):
+    """Nonce y throttle fail-closed, `Cache-Control: no-store` también en
+    errores. Nunca se loguean secretos."""
+
+    authentication_classes = [FailClosedAgentHmacAuthentication]
+    throttle_classes = [FailClosedAgentThrottle]
+    http_method_names = ['get']
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = 'no-store'
+        response['Pragma'] = 'no-cache'
+        return response
+
+
+class AgentWhatsAppCredentialV3View(_V3Gate, _NoStoreSecretView):
+    """YC-1: credencial del canal discriminada por proveedor (meta | ycloud)."""
+
+    def get(self, request, phone_number_id):
+        principal: AgentPrincipal = request.user
+        body = agent_whatsapp_credential_v3(principal.agent_instance, phone_number_id=phone_number_id)
+        self._log_result('whatsapp_credential_v3', 200, extra={
+            'business_id': body['business_id'], 'phone_number_id': phone_number_id, 'provider': body['provider'],
+        })
+        return Response(body)
+
+
+class AgentYCloudWebhookSecretView(_V3Gate, _NoStoreSecretView):
+    """YC-1: secreto de firma del webhook de una conexión YCloud. `endpoint_ref`
+    solo enruta; autoriza la firma HMAC + la instancia dueña de la conexión."""
+
+    def get(self, request, endpoint_ref):
+        principal: AgentPrincipal = request.user
+        body = agent_webhook_secret(principal.agent_instance, endpoint_ref=endpoint_ref)
+        self._log_result('ycloud_webhook_secret', 200, extra={'business_id': body['business_id']})
+        return Response(body)
+
+
+class AgentYCloudAccountEventsView(_V3Gate, AgentIntegrationView):
+    """YC-1: eventos de cuenta/número de YCloud normalizados por el agente."""
+
+    http_method_names = ['post']
+
+    def post(self, request):
+        principal: AgentPrincipal = request.user
+        try:
+            payload = request.data
+        except drf_exceptions.ParseError:
+            raise errors.invalid_request('JSON inválido.')
+        body = receive_ycloud_account_events(principal.agent_instance, payload)
+        self._log_result('ycloud_account_events', 200, extra={
+            f'n_{key}': value for key, value in sorted(body['results'].items())
+        })
         return Response(body)

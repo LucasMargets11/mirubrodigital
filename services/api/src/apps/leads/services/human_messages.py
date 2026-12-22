@@ -85,6 +85,8 @@ def send_staff_message(lead: Lead, text: str, *, user) -> LeadStaffMessage:
 # agente reintenta acotado y nunca lo envía por otra conexión).
 _CONNECTION_CLOSED = frozenset({
     'channel_not_active', 'whatsapp_authorization_revoked', 'whatsapp_authorization_invalid',
+    # YC-1: conexión YCloud revocada (terminal).
+    'ycloud_connection_revoked',
 })
 CONNECTION_CLOSED_CODE = 'whatsapp_disconnected'
 CONNECTION_CHANGED_CODE = 'connection_changed'

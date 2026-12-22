@@ -30,6 +30,13 @@ ES = {'source': 'embedded_signup'}
 W1, W2, W3, PLATFORM = '1000000001', '1000000002', '1000000003', '1999999999'
 
 
+def _has_display_phone_column() -> bool:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM information_schema.columns WHERE table_name = 'leads_agentchannel' "
+                       "AND column_name = 'display_phone_e164'")
+        return cursor.fetchone() is not None
+
+
 def _sfx():
     return uuid.uuid4().hex[:8]
 
@@ -46,12 +53,20 @@ class _Base(TransactionTestCase):
     # Altas sin pasar por AgentChannel.save() (que ya valida en Python): así se
     # prueba la red de la base, la que cubre update/bulk/SQL directo.
     def channel(self, business, phone, waba='', *, es=False, active=True):
-        [created] = AgentChannel.objects.bulk_create([AgentChannel(
+        obj = AgentChannel(
             agent_instance=self.instance, business=business, phone_number_id=phone, waba_id=waba,
             meta_verification=ES if es else None, is_active=active,
             deactivated_at=None if active else timezone.now(),
-        )])
-        return created
+        )
+        if _has_display_phone_column():
+            [created] = AgentChannel.objects.bulk_create([obj])
+            return created
+        # YC-1: con el esquema revertido a 0021 la columna de 0024 no existe;
+        # el mismo INSERT sin ella (sigue sin pasar por save()).
+        AgentChannel.objects._insert([obj], fields=[
+            f for f in AgentChannel._meta.local_concrete_fields if f.column != 'display_phone_e164'
+        ])
+        return obj
 
     def signup(self, business, *, status='registered', waba=W1, phone='', channel=None):
         return WhatsAppEmbeddedSignup.objects.create(
@@ -577,8 +592,8 @@ class MigrationTests(_Base):
                 self._migrate(None)
             self.assertIn('violaciones preexistentes', str(ctx.exception))
             self.assertEqual(self._triggers(), [])
-            self.assertTrue(AgentChannel.objects.get(pk=foreign.pk).is_active)
-            self.assertTrue(AgentChannel.objects.get(pk=es_a.pk).is_active)
+            active = AgentChannel.objects.filter(pk__in=[foreign.pk, es_a.pk]).values_list('is_active', flat=True)
+            self.assertEqual(list(active), [True, True])
             # Resuelta a mano, la migración aplica.
             AgentChannel.objects.filter(pk=foreign.pk).update(is_active=False, deactivated_at=timezone.now())
         finally:

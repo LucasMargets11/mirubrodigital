@@ -151,6 +151,7 @@ def resume_instance(*, instance_id) -> AgentInstance:
 
 CHANNEL_ACTIVE = 'agent_channel_still_active'
 SAME_INSTANCE = 'agent_channel_same_instance'
+YCLOUD_CHANNEL_IMMUTABLE = 'ycloud_channel_immutable'
 CHANNEL_REASSIGNED_ACTION = 'AGENT_CHANNEL_INSTANCE_REASSIGNED'
 
 
@@ -184,6 +185,12 @@ def reassign_channel(*, channel_id, target_instance_id, actor, reason: str) -> A
             .filter(pk__in=[channel.agent_instance_id, target_instance_id]).order_by('pk')
         }
         source, target = locked[channel.agent_instance_id], locked[target_instance_id]
+        if channel.provider == AgentChannel.Provider.YCLOUD:
+            # YC-1: la conexión YCloud queda atada a su instancia (trigger
+            # `leads_agentchannel_ycloud_guard`); reconectar = canal nuevo.
+            raise AgentInstanceScopeError(
+                YCLOUD_CHANNEL_IMMUTABLE, 'Un canal YCloud no se reasigna: vincular una conexión nueva.',
+            )
         if channel.is_active:
             raise AgentInstanceScopeError(
                 CHANNEL_ACTIVE, 'Desactivar el canal antes de reasignarlo (no se mueve tráfico vivo).',

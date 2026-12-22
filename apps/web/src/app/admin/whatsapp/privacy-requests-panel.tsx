@@ -144,6 +144,7 @@ const DEPENDENCY: Record<string, string> = {
 
 const NOT_COVERED: Record<string, string> = {
   meta_whatsapp: 'Meta / WhatsApp: copia de los mensajes en Meta.',
+  ycloud: 'YCloud: copia de los mensajes del número en YCloud (desconectar no la elimina).',
   ai_provider: 'Proveedor de IA: lo enviado al modelo.',
   database_backups: 'Copias de seguridad de la base.',
   operational_logs: 'Registros operativos (logs).',
@@ -518,6 +519,7 @@ const RESULT_ITEM: Record<string, string> = {
   mirubro_receptionist_data: 'Datos de la Recepcionista IA en Mi Rubro',
   agent_data: 'Datos del sistema del bot',
   meta_whatsapp: 'Meta / WhatsApp',
+  ycloud: 'YCloud',
   ai_provider: 'Proveedor de IA',
   database_backups: 'Copias de seguridad (se eliminan al vencer)',
   operational_logs: 'Registros operativos',

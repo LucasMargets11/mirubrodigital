@@ -37,7 +37,7 @@ from .. import errors
 from ..crypto import AgentSecretEncryptionError
 from ..models import (
     WABA_ID_REGEX, AgentChannel, AgentInstance, WhatsAppAuthorization, WhatsAppEmbeddedSignup, embedded_signup_claim,
-    lock_waba,
+    lock_waba, ycloud_exclusivity_conflict,
 )
 from .receiver import resolve_channel_by_phone
 
@@ -69,6 +69,9 @@ def _fail(code: str, message: str) -> WhatsAppAuthorizationError:
 
 WABA_SHARED = ('waba_shared_with_other_client', 'La WABA alcanza canales que no son de este cliente.')
 SIGNUP_IN_PROGRESS = ('signup_in_progress', 'Hay otra conexión en curso para este número o esta WABA; reintentar luego.')
+YCLOUD_CONNECTION_ACTIVE = (
+    'ycloud_connection_active', 'La WABA o el número están vinculados por una conexión YCloud activa.',
+)
 
 
 def require_waba_isolation(business, waba_id: str, phone_ids, *, strict: bool = True) -> None:
@@ -90,6 +93,12 @@ def require_waba_isolation(business, waba_id: str, phone_ids, *, strict: bool = 
         raise _fail(*WABA_SHARED)
     if claim == 'signup_in_progress':
         raise _fail(*SIGNUP_IN_PROGRESS)
+    # YC-1: exclusión mutua con conexiones YCloud dedicadas, para TODAS las
+    # vías de Meta (asistida, Embedded Signup, `associate_channel`,
+    # `provision_agent`), del mismo comercio o de otro. La WABA de plataforma
+    # compartida entre canales de Meta no cambia.
+    if ycloud_exclusivity_conflict(waba_id, phone_ids, provider=AgentChannel.Provider.WHATSAPP_CLOUD) is not None:
+        raise _fail(*YCLOUD_CONNECTION_ACTIVE)
 
 
 def _require_admin(actor) -> None:
@@ -305,6 +314,11 @@ def channel_credential_problem(channel: AgentChannel | None, now: dt.datetime) -
     """
     if channel is None or not channel.is_active:
         return 'channel_not_active'
+    if channel.provider == AgentChannel.Provider.YCLOUD:
+        # YC-1: credenciales propias (YCloudConnection), nunca una autorización de Meta.
+        from . import ycloud_connections as yc
+
+        return yc.credential_problem(channel)
     authorization = channel.whatsapp_authorization
     if authorization is None:
         return 'whatsapp_authorization_missing'
@@ -402,6 +416,11 @@ def connection_ref(channel: AgentChannel | None) -> str | None:
     canal; no cambia al rotar el token de la misma autorización. Opaca (sha256
     hex, 64): no expone ids internos ni secretos y Mi Rubro la recalcula para
     comparar. `None` si el canal no tiene autorización."""
+    if channel is not None and channel.provider == AgentChannel.Provider.YCLOUD:
+        # YC-1: deriva de (conexión YCloud, generación de credenciales).
+        from . import ycloud_connections as yc
+
+        return yc.connection_ref(channel)
     if channel is None or channel.whatsapp_authorization_id is None:
         return None
     raw = f'mirubro-whatsapp-connection:v1:{channel.pk}:{channel.whatsapp_authorization_id}'
@@ -410,6 +429,7 @@ def connection_ref(channel: AgentChannel | None) -> str | None:
 
 CONNECTION_ORIGIN_EMBEDDED_SIGNUP = 'embedded_signup'
 CONNECTION_ORIGIN_ASSISTED = 'assisted'
+CONNECTION_ORIGIN_YCLOUD = 'ycloud_coexistence'
 
 
 def is_embedded_signup_channel(channel: AgentChannel | None) -> bool:
@@ -427,6 +447,8 @@ def connection_origin(channel: AgentChannel | None) -> str:
     """PROD-14 PR 3.1: origen de la conexión, para la regla de mensajes sin
     `connection_ref` (anteriores a 3.1): en una conexión de Embedded Signup no
     se puede demostrar que sea la misma con la que se escribieron."""
+    if channel is not None and channel.provider == AgentChannel.Provider.YCLOUD:
+        return CONNECTION_ORIGIN_YCLOUD
     return CONNECTION_ORIGIN_EMBEDDED_SIGNUP if is_embedded_signup_channel(channel) else CONNECTION_ORIGIN_ASSISTED
 
 
@@ -439,6 +461,10 @@ def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id:
     que Mi Rubro tiene guardado para este canal.
     """
     channel = resolve_channel_by_phone(agent_instance, phone_number_id)
+    if channel.provider != AgentChannel.Provider.WHATSAPP_CLOUD:
+        # YC-1: el contrato v1/v2 es solo de Meta; un consumidor v2 nunca recibe
+        # (ni interpreta como Meta) una credencial de otro proveedor.
+        raise errors.AgentApiError(403, 'credential_contract_unsupported', 'Este canal requiere el contrato v3.')
     try:
         credential = resolve_channel_whatsapp_credential(channel.pk)
     except WhatsAppAuthorizationError as exc:
@@ -472,6 +498,35 @@ def agent_whatsapp_credential(agent_instance: AgentInstance, *, phone_number_id:
         'connection_ref': connection_ref(resolved),
         'connection_origin': connection_origin(resolved),
     }
+
+
+# YC-1: contrato v3, discriminado por proveedor. Ruta aparte
+# (`.../whatsapp-credential/v3/`) detrás de AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED:
+# la ruta v2 sigue idéntica para los consumidores actuales.
+AGENT_WHATSAPP_CREDENTIAL_CONTRACT_V3 = 3
+
+
+def agent_whatsapp_credential_v3(agent_instance: AgentInstance, *, phone_number_id: str) -> dict:
+    """`provider='meta'`: exactamente el payload v2 + `provider` y versión 3.
+    `provider='ycloud'`: API key de la conexión, solo para la instancia
+    autenticada dueña del canal (ver `ycloud_connections.credential_v3_payload`)."""
+    channel = resolve_channel_by_phone(agent_instance, phone_number_id)
+    if channel.provider == AgentChannel.Provider.YCLOUD:
+        from . import ycloud_connections as yc
+
+        body = yc.credential_v3_payload(channel, contract_version=AGENT_WHATSAPP_CREDENTIAL_CONTRACT_V3)
+        # Contraste: el canal no cambió de instancia, negocio o número en el medio.
+        current = AgentChannel.objects.filter(pk=channel.pk).values(
+            'agent_instance_id', 'business_id', 'phone_number_id', 'is_active',
+        ).first()
+        if (
+            current is None or not current['is_active'] or current['agent_instance_id'] != agent_instance.id
+            or current['business_id'] != channel.business_id or current['phone_number_id'] != channel.phone_number_id
+        ):
+            raise errors.channel_disabled()
+        return body
+    body = agent_whatsapp_credential(agent_instance, phone_number_id=phone_number_id)
+    return {**body, 'contract_version': AGENT_WHATSAPP_CREDENTIAL_CONTRACT_V3, 'provider': 'meta'}
 
 
 # ── PROD-12D: rechazos de credencial que el agente recibió ───────────────────
@@ -714,7 +769,17 @@ def admin_whatsapp_channel(channel: AgentChannel, now: dt.datetime, refusal=_UNS
         # credencial actual (7 días) y si la conexión requiere intervención.
         'credential_refusals': refusal,
         'attention': channel_attention(channel, local_status, verification, refusal, now),
+        # YC-1 (aditivo): estado de la conexión YCloud; `None` en canales de Meta.
+        'ycloud': _ycloud_block(channel),
     }
+
+
+def _ycloud_block(channel: AgentChannel) -> dict | None:
+    if channel.provider != AgentChannel.Provider.YCLOUD:
+        return None
+    from . import ycloud_connections as yc
+
+    return yc.admin_block(channel)
 
 
 def admin_whatsapp_connections(business: Business) -> dict:

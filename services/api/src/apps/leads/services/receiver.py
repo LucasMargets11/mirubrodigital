@@ -2,7 +2,7 @@
 
 Recibe un payload ya autenticado (HMAC) y validado (serializer) y aplica:
 
-1. Tenant: `AgentChannel` activo por `(whatsapp_cloud, phone_number_id)` →
+1. Tenant: `AgentChannel` activo por `phone_number_id` (YC-1: único entre proveedores) →
    misma `AgentInstance` → Business habilitado → `business_id` coincidente.
 2. Idempotencia por `(agent_instance, external_lead_id)` con
    `select_for_update`: created / applied / duplicate / stale /
@@ -74,13 +74,11 @@ def resolve_channel_by_phone(agent_instance: AgentInstance, phone_number_id: str
     Para llamadores que todavía no conocen el negocio (PROD-04C). Mismos
     errores que `resolve_channel`: `channel_disabled`, `business_inactive`.
     """
+    # YC-1: cualquier proveedor. El phone_number_id activo es único entre
+    # proveedores (índice `agent_channel_active_pnid_any_provider_unique`).
     channel = (
         AgentChannel.objects.select_related('business')
-        .filter(
-            provider=AgentChannel.Provider.WHATSAPP_CLOUD,
-            phone_number_id=phone_number_id,
-            is_active=True,
-        )
+        .filter(phone_number_id=phone_number_id, is_active=True)
         .first()
     )
     if channel is None or channel.agent_instance_id != agent_instance.id:

@@ -125,21 +125,37 @@ def _config_block(config: ReceptionistConfig | None) -> dict:
 
 
 def agent_receptionist_config(
-    agent_instance: AgentInstance, *, phone_number_id: str, business_id: int,
+    agent_instance: AgentInstance, *, phone_number_id: str, business_id: int, credential=None,
 ) -> dict:
     """Payload del GET del agente. Solo lectura: no crea ni modifica nada.
 
     `ready` es completitud de la configuración, nunca autorización: el uso de
     IA se sigue autorizando por interacción (`ai-usage/authorize`).
+
+    YC-1: en un canal YCloud la atención automática se REVALIDA en cada
+    entrega (`ycloud_connections.autoreply_block`, con la credencial HMAC que
+    firmó la solicitud): si algo falla se informa `false` y el motivo, aunque
+    la configuración la tenga encendida. Así apagar la bandera piloto, rotar o
+    revocar la conexión, o una restricción, cortan las respuestas automáticas
+    en la próxima lectura del agente. Los canales de Meta no cambian.
     """
     channel, config = _resolve_for_agent(agent_instance, phone_number_id=phone_number_id, business_id=business_id)
-    return {
+    body = {
         'ok': True,
         'contract_version': AGENT_CONFIG_CONTRACT_VERSION,
         'business': _public_business(channel.business),
         'channel': {'provider': channel.provider, 'phone_number_id': channel.phone_number_id},
         'config': _config_block(config),
     }
+    if channel.provider == AgentChannel.Provider.YCLOUD:
+        from . import ycloud_connections as yc
+
+        block = yc.autoreply_block(channel, credential=credential)
+        body['channel']['coexistence'] = True
+        if block is not None:
+            body['config'][ATTENTION_FIELD] = False
+        body['config']['automatic_attention_block'] = block
+    return body
 
 
 def serialize_receptionist_config(config: ReceptionistConfig | None) -> dict:
@@ -261,6 +277,19 @@ def _require_no_coexistence_channel(business: Business) -> None:
             409, 'coexistence_autoreply_not_supported',
             'El comercio tiene un número compartido con la app WhatsApp Business: la atención automática '
             'todavía no está disponible para ese caso.',
+        )
+    # YC-1: todo canal YCloud es coexistencia. Solo se admite con la bandera
+    # piloto, la conexión activa sin restricciones, la aprobación de la
+    # generación actual y la capacidad de echoes atestiguada (la vinculación
+    # YCloud toma el mismo lock de la config, así que no hay carrera).
+    from .ycloud_connections import business_autoreply_block
+
+    block = business_autoreply_block(business.pk)
+    if block is not None:
+        raise ReceptionistConfigError(
+            409, 'coexistence_autoreply_not_supported',
+            'El comercio tiene un número YCloud en coexistencia sin las condiciones para la atención automática.',
+            reason=block,
         )
 
 

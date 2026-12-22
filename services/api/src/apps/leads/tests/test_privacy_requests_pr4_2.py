@@ -395,7 +395,7 @@ class ExecutionTests(_World):
         self.assertEqual(result['scope'], 'receptionist_ai_only')
         self.assertFalse(result['all_personal_data_deleted'])
         self.assertEqual([d['module'] for d in result['preserved_in_other_modules']], ['customers'])
-        self.assertEqual(result['outside_direct_control'], ['meta_whatsapp', 'ai_provider'])
+        self.assertEqual(result['outside_direct_control'], ['meta_whatsapp', 'ycloud', 'ai_provider'])
         self.assertEqual(result['backups_pending_expiry'], ['database_backups'])
         self.assertIsNone(req_obj.execution_lease_until)
         # Ya completada: no se vuelve a ejecutar.

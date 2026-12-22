@@ -87,7 +87,11 @@ IDENTITY_METHODS = {
 OWNER_METHODS = {'business_owner_verified'}
 
 # Lo que esta herramienta NO puede eliminar (sin mecanismo comprobado).
-NOT_COVERED = ('meta_whatsapp', 'ai_provider', 'database_backups', 'operational_logs')
+# YC-1: `ycloud` = YCloud como proveedor de WhatsApp en coexistencia. Recibe y
+# conserva en su plataforma los mensajes del número (aunque no exista un webhook
+# hacia nosotros). Ningún procedimiento de Mi Rubro borra datos en YCloud, y
+# desconectar o revocar la conexión tampoco los elimina allá.
+NOT_COVERED = ('meta_whatsapp', 'ycloud', 'ai_provider', 'database_backups', 'operational_logs')
 
 MIRUBRO_CATEGORIES = (
     'leads', 'agent_messages', 'staff_messages', 'notes', 'activities', 'appointment_proposals',
@@ -562,7 +566,7 @@ def result_summary(req: PrivacyRequest) -> dict:
         'scope': 'receptionist_ai_only',
         'verified_deleted': ['mirubro_receptionist_data', 'agent_data'],
         'preserved_in_other_modules': preserved,
-        'outside_direct_control': ['meta_whatsapp', 'ai_provider'],
+        'outside_direct_control': ['meta_whatsapp', 'ycloud', 'ai_provider'],
         'backups_pending_expiry': ['database_backups'],
         'additional_review': ['operational_logs', 'audit_log_evidence'],
         'all_personal_data_deleted': False,

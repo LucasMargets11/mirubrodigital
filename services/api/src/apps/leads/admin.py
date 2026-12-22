@@ -2,7 +2,8 @@ from django import forms
 from django.contrib import admin
 
 from .models import (
-    AgentChannel, AgentCredential, AgentInstance, ConversationControl, Lead, TakeoverCommand, embedded_signup_claim,
+    AgentCapabilityAttestation, AgentChannel, AgentCredential, AgentInstance, ConversationControl, Lead,
+    TakeoverCommand, YCloudConnection, YCloudConnectionEvent, embedded_signup_claim,
 )
 
 
@@ -55,6 +56,15 @@ class AgentChannelAdminForm(forms.ModelForm):
         model = AgentChannel
         fields = '__all__'
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # YC-1: un canal YCloud nace solo con `ycloud_connection --link` (con su
+        # conexión en la misma transacción); acá no se ofrece el proveedor.
+        if 'provider' in self.fields and (self.instance is None or self.instance._state.adding):
+            self.fields['provider'].choices = [
+                choice for choice in self.fields['provider'].choices if choice[0] != AgentChannel.Provider.YCLOUD
+            ]
+
     def clean(self):
         cleaned = super().clean()
         business = cleaned.get('business')
@@ -74,6 +84,66 @@ class AgentChannelAdmin(admin.ModelAdmin):
     raw_id_fields = ["business"]
     readonly_fields = ["id", "created_at"]
     ordering = ["-created_at"]
+
+    def get_readonly_fields(self, request, obj=None):
+        # YC-1: un canal YCloud no se edita acá (identidad inmutable por trigger;
+        # se revoca con `ycloud_connection --revoke`).
+        if obj is not None and obj.provider == AgentChannel.Provider.YCLOUD:
+            return [field.name for field in self.model._meta.fields]
+        if obj is not None:
+            return [*self.readonly_fields, "provider"]
+        return self.readonly_fields
+
+
+@admin.register(YCloudConnection)
+class YCloudConnectionAdmin(admin.ModelAdmin):
+    """YC-1: solo lectura y SIN secretos (ni cifrados). Todo cambio pasa por
+    `manage.py ycloud_connection` (auditado)."""
+
+    list_display = ["id", "business", "status", "credential_generation", "created_at", "revoked_at"]
+    list_filter = ["status"]
+    fields = [
+        "id", "business", "agent_instance", "channel", "webhook_endpoint_id", "status", "restriction_scope",
+        "restriction_code", "restricted_at", "restriction_cleared_at", "credential_generation",
+        "autoreply_approved_at", "autoreply_approved_generation", "data_processing_authorization_ref",
+        "data_processing_reviewed_at", "history_import", "revoked_at", "revoked_code", "created_at", "updated_at",
+    ]
+    readonly_fields = fields
+    raw_id_fields = ["business", "channel"]
+    ordering = ["-created_at"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(YCloudConnectionEvent)
+class YCloudConnectionEventAdmin(YCloudConnectionAdmin):
+    list_display = ["connection", "kind", "outcome", "effect", "occurred_at", "received_at"]
+    list_filter = ["kind", "outcome"]
+    fields = [
+        "id", "connection", "provider_event_id", "kind", "detail_code", "waba_id", "phone_number_id", "occurred_at",
+        "received_at", "outcome", "effect",
+    ]
+    readonly_fields = fields
+    raw_id_fields = ["connection"]
+    ordering = ["-received_at"]
+
+
+@admin.register(AgentCapabilityAttestation)
+class AgentCapabilityAttestationAdmin(YCloudConnectionAdmin):
+    list_display = ["agent_instance", "credential", "capability", "contract_version", "attested_at", "revoked_at"]
+    list_filter = ["capability"]
+    fields = ["id", "agent_instance", "credential", "capability", "contract_version", "build_ref", "attested_at",
+              "revoked_at"]
+    readonly_fields = fields
+    raw_id_fields = []
+    ordering = ["-attested_at"]
 
 
 @admin.register(Lead)

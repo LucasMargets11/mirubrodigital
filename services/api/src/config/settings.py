@@ -583,6 +583,28 @@ WHATSAPP_PRIVACY_REMOTE_ENABLED = os.getenv('WHATSAPP_PRIVACY_REMOTE_ENABLED', '
 WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED = (
     os.getenv('WHATSAPP_PRIVACY_DELETION_EXECUTION_ENABLED', 'false').strip().lower() == 'true'
 )
+# YC-1 — YCloud como proveedor de WhatsApp en coexistencia. TODO APAGADO por
+# defecto; solo `true` literal enciende cada bandera:
+# - AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED: rutas del contrato de credencial v3
+#   (y el secreto del webhook). Apagada: 503 como el resto de la integración.
+#   El contrato v2 no cambia con ninguna de estas banderas.
+# - WHATSAPP_YCLOUD_ENABLED: vinculación administrativa, entrega de
+#   credenciales YCloud, secreto del webhook y eventos de cuenta YCloud.
+# - WHATSAPP_YCLOUD_AUTOREPLY_PILOT_ENABLED: única puerta global para que un
+#   canal YCloud aprobado pueda tener atención automática.
+# - WHATSAPP_YCLOUD_ECHO_CONTRACTS: versiones del contrato de manejo de echoes
+#   que Mi Rubro admite (lista separada por comas). VACÍA: no existe todavía un
+#   agente compatible, así que no se puede atestiguar ninguno.
+AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED = (
+    os.getenv('AGENT_WHATSAPP_CREDENTIAL_V3_ENABLED', 'false').strip().lower() == 'true'
+)
+WHATSAPP_YCLOUD_ENABLED = os.getenv('WHATSAPP_YCLOUD_ENABLED', 'false').strip().lower() == 'true'
+WHATSAPP_YCLOUD_AUTOREPLY_PILOT_ENABLED = (
+    os.getenv('WHATSAPP_YCLOUD_AUTOREPLY_PILOT_ENABLED', 'false').strip().lower() == 'true'
+)
+WHATSAPP_YCLOUD_ECHO_CONTRACTS = frozenset(
+    int(part) for part in os.getenv('WHATSAPP_YCLOUD_ECHO_CONTRACTS', '').split(',') if part.strip().isdigit()
+)
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
