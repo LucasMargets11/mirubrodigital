@@ -145,6 +145,8 @@ class AdminNotificationChoicesTests(TestCase):
             'security_admin_login_failed', 'security_mfa_disabled',
             'security_suspicious_auth', 'security_multiple_failures',
             'system_error', 'system_info',
+            # PROD-14 PR 4.1: señales operativas de WhatsApp.
+            'whatsapp_operational',
         }
         self.assertEqual(valid_values, expected)
 

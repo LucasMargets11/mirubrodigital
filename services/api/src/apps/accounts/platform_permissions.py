@@ -260,9 +260,11 @@ INTERNAL_ROLE_SECTIONS = {
     'superadmin': [
         'dashboard', 'clientes', 'suscripciones', 'soporte',
         'blog', 'reportes', 'configuracion', 'promociones', 'notificaciones',
+        # PROD-14 PR 4.1: operación centralizada de WhatsApp.
+        'whatsapp',
     ],
     'operations': [
-        'dashboard', 'clientes', 'suscripciones', 'reportes', 'notificaciones',
+        'dashboard', 'clientes', 'suscripciones', 'reportes', 'notificaciones', 'whatsapp',
     ],
     'support_agent': [
         'dashboard', 'soporte', 'notificaciones',

@@ -39,7 +39,8 @@ export type AdminSection =
   | 'reportes'
   | 'configuracion'
   | 'promociones'
-  | 'notificaciones';
+  | 'notificaciones'
+  | 'whatsapp';
 
 // ── Notifications (PR-ADMIN-10B/10C/10D) ──────────────────────────────────
 
@@ -71,7 +72,8 @@ export type AdminNotificationType =
   | 'security_login_failed'
   | 'security_staff_changed'
   | 'system_webhook_failed'
-  | 'system_email_failed';
+  | 'system_email_failed'
+  | 'whatsapp_operational';
 
 export type AdminNotification = {
   id: string;

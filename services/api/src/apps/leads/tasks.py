@@ -72,3 +72,12 @@ def retry_whatsapp_credential_rejections():
     from apps.leads.services.whatsapp_credential_rejections import retry_due_rejections
 
     return retry_due_rejections()
+
+
+@shared_task(name='leads.sync_whatsapp_ops_alerts', acks_late=True)
+def sync_whatsapp_ops_alerts():
+    """PROD-14 PR 4.1: notificaciones del panel (deduplicadas) para las señales
+    operativas de WhatsApp. No hace nada con WHATSAPP_OPS_ALERTS_ENABLED=false."""
+    from apps.leads.services.whatsapp_ops_alerts import sync_admin_notifications
+
+    return sync_admin_notifications()

@@ -48,6 +48,8 @@ class AdminNotification(models.Model):
         # System
         SYSTEM_ERROR              = 'system_error',              'Error del sistema'
         SYSTEM_INFO               = 'system_info',               'Información del sistema'
+        # WhatsApp (PROD-14 PR 4.1): señales operativas deduplicadas por clave
+        WHATSAPP_OPERATIONAL      = 'whatsapp_operational',      'Operación de WhatsApp'
 
     # ── Severity ──────────────────────────────────────────────────────────────
 

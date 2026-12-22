@@ -47,6 +47,7 @@ const NOTIF_TYPE_LABEL: Record<AdminNotificationType, string> = {
   security_staff_changed: 'Staff modificado',
   system_webhook_failed: 'Webhook fallido',
   system_email_failed: 'Email fallido',
+  whatsapp_operational: 'Operación de WhatsApp',
 };
 
 function formatDateTime(iso: string | null): string {
@@ -98,6 +99,7 @@ const TYPE_OPTIONS = [
   { label: 'Seguridad — rol cambiado', value: 'security_role_changed' },
   { label: 'Seguridad — login fallido', value: 'security_login_failed' },
   { label: 'Seguridad — staff modificado', value: 'security_staff_changed' },
+  { label: 'WhatsApp — operación', value: 'whatsapp_operational' },
   { label: 'Sistema — webhook fallido', value: 'system_webhook_failed' },
   { label: 'Sistema — email fallido', value: 'system_email_failed' },
 ];

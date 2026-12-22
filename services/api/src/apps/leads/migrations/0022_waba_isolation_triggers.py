@@ -34,7 +34,9 @@
 
 from django.db import migrations
 
-from apps.leads.waba_isolation_sql import CLASSIFYING, RESERVING, VIOLATIONS_QUERY, channel_is_es
+# PR 4.1: versión FIJA de la regla (inmutable). No importar `waba_isolation_sql`
+# (regla vigente): un cambio futuro de la regla no debe alterar esta migración.
+from apps.leads.waba_isolation_rule_v1 import CLASSIFYING, RESERVING, VIOLATIONS_QUERY, channel_is_es
 
 FUNCTIONS = f"""
 CREATE OR REPLACE FUNCTION leads_channel_is_es(p_channel uuid, p_evidence jsonb)

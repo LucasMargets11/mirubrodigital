@@ -19,6 +19,7 @@ import {
   Tag,
   Bell,
   KeyRound,
+  MessageCircle,
 } from 'lucide-react';
 
 import { NotificationBell } from '@/components/admin/notification-bell';
@@ -44,6 +45,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   { section: 'blog', label: 'Blog', href: '/admin/blog', icon: FileText },
   { section: 'reportes', label: 'Reportes', href: '/admin/reportes', icon: BarChart3 },
   { section: 'promociones', label: 'Promociones', href: '/admin/promociones', icon: Tag },
+  { section: 'whatsapp', label: 'WhatsApp', href: '/admin/whatsapp', icon: MessageCircle },
   { section: 'notificaciones', label: 'Notificaciones', href: '/admin/notificaciones', icon: Bell },
   { section: 'configuracion', label: 'Configuración', href: '/admin/configuracion', icon: Settings },
 ];

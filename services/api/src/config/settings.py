@@ -376,6 +376,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'leads.retry_whatsapp_credential_rejections',
         'schedule': crontab(minute='*/2'),
     },
+    # PROD-14 PR 4.1: notificaciones del panel para las señales operativas de
+    # WhatsApp (deduplicadas). No escribe nada con WHATSAPP_OPS_ALERTS_ENABLED=false.
+    'leads-sync-whatsapp-ops-alerts': {
+        'task': 'leads.sync_whatsapp_ops_alerts',
+        'schedule': crontab(minute='*/10'),
+    },
     'leads-purge-whatsapp-signup-secrets': {
         'task': 'leads.purge_whatsapp_signup_secrets',
         # Cada hora — PROD-14: cierra intentos de Embedded Signup vencidos y
@@ -560,6 +566,12 @@ WHATSAPP_COEXISTENCE_ENABLED = os.getenv('WHATSAPP_COEXISTENCE_ENABLED', 'false'
 # datos). APAGADOS por defecto: con false responden 404. Validan
 # `signed_request` con WHATSAPP_APP_SECRET.
 META_DATA_CALLBACKS_ENABLED = os.getenv('META_DATA_CALLBACKS_ENABLED', 'false').strip().lower() == 'true'
+# PROD-14 PR 4.1 — Señales operativas de WhatsApp (aislamiento, credenciales,
+# webhooks, altas, desconexiones, tareas). APAGADAS por defecto: con false la
+# tarea `leads.sync_whatsapp_ops_alerts` no escribe notificaciones y
+# `receptionist_monitor` no agrega los hallazgos PROD-14 (el monitor del host no
+# los envía por email). La vista de Platform Admin los muestra siempre.
+WHATSAPP_OPS_ALERTS_ENABLED = os.getenv('WHATSAPP_OPS_ALERTS_ENABLED', 'false').strip().lower() == 'true'
 
 # Public frontend URL (used in QR menu URLs and back_urls for MP checkout)
 FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
@@ -811,6 +823,8 @@ REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'].update({
     'whatsapp_embedded_signup': os.getenv('WHATSAPP_EMBEDDED_SIGNUP_THROTTLE_RATE', '5/minute'),
     # PROD-14 PR 3: callbacks públicos de Meta (por IP) y desconexión (por usuario).
     'meta_callbacks': os.getenv('META_CALLBACKS_THROTTLE_RATE', '60/minute'),
+    # PROD-14 PR 4.1: operaciones de Platform Admin › WhatsApp (por usuario).
+    'admin_whatsapp_ops': os.getenv('ADMIN_WHATSAPP_OPS_THROTTLE_RATE', '10/minute'),
 })
 
 # ── DRF throttle scopes for public auth endpoints ───────────────────────────

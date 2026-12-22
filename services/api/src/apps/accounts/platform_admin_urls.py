@@ -82,6 +82,12 @@ from apps.leads.whatsapp_connection_views import (
     AdminClientWhatsAppChannelDeactivateView, AdminClientWhatsAppChannelSubscribeView,
     AdminClientWhatsAppChannelVerifyView, AdminClientWhatsAppConnectionsView,
 )
+from apps.leads.whatsapp_operations_views import (
+    AdminWhatsAppAuditView, AdminWhatsAppChannelsView, AdminWhatsAppCredentialIncidentsView,
+    AdminWhatsAppDeletionRequestsView, AdminWhatsAppDisconnectionCloseView, AdminWhatsAppDisconnectionRetryView,
+    AdminWhatsAppDisconnectionsView, AdminWhatsAppIncidentResolutionView, AdminWhatsAppIsolationCheckView,
+    AdminWhatsAppIsolationView, AdminWhatsAppOverviewView, AdminWhatsAppSignupsView,
+)
 
 urlpatterns = [
     # ── Auth (Phase 1.1 hardening) ───────────────────────────────────────
@@ -148,6 +154,40 @@ urlpatterns = [
         'clients/<int:business_id>/whatsapp-connections/<uuid:channel_id>/deactivate/',
         AdminClientWhatsAppChannelDeactivateView.as_view(), name='platform-admin-client-whatsapp-channel-deactivate',
     ),
+    # ── WhatsApp: operación centralizada (PROD-14 PR 4.1) ──────────────────
+    path('whatsapp/overview/', AdminWhatsAppOverviewView.as_view(), name='platform-admin-whatsapp-overview'),
+    path('whatsapp/channels/', AdminWhatsAppChannelsView.as_view(), name='platform-admin-whatsapp-channels'),
+    path('whatsapp/signups/', AdminWhatsAppSignupsView.as_view(), name='platform-admin-whatsapp-signups'),
+    path(
+        'whatsapp/disconnections/', AdminWhatsAppDisconnectionsView.as_view(),
+        name='platform-admin-whatsapp-disconnections',
+    ),
+    path(
+        'whatsapp/disconnections/<uuid:disconnection_id>/retry/', AdminWhatsAppDisconnectionRetryView.as_view(),
+        name='platform-admin-whatsapp-disconnection-retry',
+    ),
+    path(
+        'whatsapp/disconnections/<uuid:disconnection_id>/close/', AdminWhatsAppDisconnectionCloseView.as_view(),
+        name='platform-admin-whatsapp-disconnection-close',
+    ),
+    path(
+        'whatsapp/credential-incidents/', AdminWhatsAppCredentialIncidentsView.as_view(),
+        name='platform-admin-whatsapp-credential-incidents',
+    ),
+    path(
+        'whatsapp/incidents/resolution/', AdminWhatsAppIncidentResolutionView.as_view(),
+        name='platform-admin-whatsapp-incident-resolution',
+    ),
+    path('whatsapp/isolation/', AdminWhatsAppIsolationView.as_view(), name='platform-admin-whatsapp-isolation'),
+    path(
+        'whatsapp/isolation/check/', AdminWhatsAppIsolationCheckView.as_view(),
+        name='platform-admin-whatsapp-isolation-check',
+    ),
+    path(
+        'whatsapp/deletion-requests/', AdminWhatsAppDeletionRequestsView.as_view(),
+        name='platform-admin-whatsapp-deletion-requests',
+    ),
+    path('whatsapp/audit/', AdminWhatsAppAuditView.as_view(), name='platform-admin-whatsapp-audit'),
     # ── Subscriptions (Phase 2) ──────────────────────────────────────────
     path('subscriptions/', AdminSubscriptionListView.as_view(), name='platform-admin-subscriptions'),
     path('subscriptions/kpis/', AdminSubscriptionKPIsView.as_view(), name='platform-admin-subscriptions-kpis'),

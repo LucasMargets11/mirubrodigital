@@ -316,3 +316,23 @@ export type {
   AdminQRReviewsConfigPatch,
   AdminClientProvisioningOptions,
 };
+
+// ── PROD-14 PR 4.1: WhatsApp (operación centralizada) ───────────────────────
+
+export async function getAdminWhatsAppOverview(): Promise<import('./whatsapp').WhatsAppOpsOverview | null> {
+  try {
+    return await serverApiFetch('/api/v1/platform-admin/whatsapp/overview/');
+  } catch {
+    return null;
+  }
+}
+
+/** Datos de una pestaña de Platform Admin › WhatsApp (null si falla). */
+export async function getAdminWhatsAppList<T>(endpoint: string, params: Record<string, string> = {}): Promise<T | null> {
+  try {
+    const qs = new URLSearchParams(params).toString();
+    return await serverApiFetch<T>(`/api/v1/platform-admin/whatsapp/${endpoint}/${qs ? `?${qs}` : ''}`);
+  } catch {
+    return null;
+  }
+}

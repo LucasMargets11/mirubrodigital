@@ -214,5 +214,14 @@ def evaluate_receptionist_health(now: dt.datetime | None = None) -> list[Finding
             'las interacciones se rechazan',
         ))
     findings += _ai_failure_findings(now)
+    # PROD-14 PR 4.1: señales operativas de WhatsApp (aislamiento, credenciales
+    # para revisión, webhooks, altas, desconexiones, tareas). Detrás de
+    # WHATSAPP_OPS_ALERTS_ENABLED (apagada por defecto).
+    from django.conf import settings
+
+    if getattr(settings, 'WHATSAPP_OPS_ALERTS_ENABLED', False):
+        from apps.leads.services.whatsapp_operations import whatsapp_operational_findings
+
+        findings += whatsapp_operational_findings(now)
     order = {severity: i for i, severity in enumerate(SEVERITIES)}
     return sorted(findings, key=lambda f: (order[f.severity], f.key))
